@@ -59,6 +59,11 @@ export const router = createRouter({
       component: () => import('@/views/KnowledgeView.vue'),
     },
     {
+      path: '/knowledge-clean',
+      name: 'knowledge-clean',
+      component: () => import('@/views/KnowledgeCleanView.vue'),
+    },
+    {
       path: '/knowledge-sets',
       redirect: '/knowledge',
     },

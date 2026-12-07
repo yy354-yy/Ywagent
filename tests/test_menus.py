@@ -96,6 +96,12 @@ def test_nav_filters_by_permission(client):
     assert {r["code"] for r in nav3} == {"assistant-config"}
     assert next(r for r in nav3 if r["code"] == "assistant-config")["label"] == "智能体配置"
 
+    client.holder["codes"] = {"knowledge:read"}
+    perm_cache.clear()
+    nav4 = client.get("/api/v1/menus/nav", headers=_auth()).json()["data"]
+    assert {"knowledge", "knowledge-clean"} <= {r["code"] for r in nav4}
+    assert next(r for r in nav4 if r["code"] == "knowledge-clean")["label"] == "知识加工"
+
 
 def test_toggle_visibility_and_validation(client):
     rows = client.get("/api/v1/menus", headers=_auth()).json()["data"]

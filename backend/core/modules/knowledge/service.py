@@ -28,9 +28,17 @@ from backend.core.modules.authorization.service import AuthorizationService
 from backend.core.modules.knowledge.pipeline import (
     ERR_DOC_NOT_FOUND,
     ERR_DOC_STATE,
+    CLEAN_STRATEGY_STRATEGY,
+    LLM_FAILURE_FALLBACK,
+    LLM_FAILURE_POLICIES,
     chunk_options,
+    clean_step_options,
+    clean_steps_summary,
     doc_type_for,
     normalize_chunk_config,
+    normalize_clean_config,
+    normalize_clean_steps,
+    preview_clean_text,
     upload_payload_hash,
 )
 from backend.core.modules.knowledge.search import KnowledgeSearchService
@@ -157,12 +165,14 @@ class KnowledgeService:
         title: str | None = None, owner_org: str | None = None,
         knowledge_set_ids: list[int] | None = None, created_by: str = "api",
         chunk_config: dict[str, Any] | None = None,
+        clean_config: dict[str, Any] | None = None,
     ) -> dict:
         """文件入 MinIO 原件桶 → 建 knowledge_document + document_version(UPLOADED)
         →（事务内）TaskEngine.submit document.process。返回文档/版本标识。
 
         chunk_config：分段配置（模式/分隔符/块大小/重叠），落
-        document_version.parse_meta_json；缺省沿用父子分段 M1 口径。"""
+        document_version.parse_meta_json；缺省沿用父子分段 M1 口径。
+        clean_config：清洗策略（strategy + custom_rules + exclude_patterns）。"""
         from backend.core.engines.task.engine import TaskEngine
         from backend.core.modules.knowledge.models import (
             DocumentVersion,
@@ -173,6 +183,7 @@ class KnowledgeService:
         doc_type = doc_type_for(filename)
         title = title or filename.rsplit(".", 1)[0]
         chunk_cfg = normalize_chunk_config(chunk_config)
+        clean_cfg = self.resolve_clean_config(session, clean_config)
         doc = KnowledgeDocument(
             public_id=new_public_id(), title=title, doc_type=doc_type,
             source="UPLOAD", owner_org=owner_org, created_by=created_by,
@@ -183,7 +194,8 @@ class KnowledgeService:
         version = DocumentVersion(
             public_id=new_public_id(), document_id=doc.doc_id, version=1,
             minio_key=f"knowledge/{doc.public_id}/v1", file_hash=upload_payload_hash(data),
-            status="UPLOADED", parse_meta_json={"chunk_config": chunk_cfg},
+            status="UPLOADED",
+            parse_meta_json={"chunk_config": chunk_cfg, "clean_config": clean_cfg},
             created_by=created_by, updated_by=created_by,
         )
         session.add(version)
@@ -239,6 +251,237 @@ class KnowledgeService:
             requeue=True,
         )
         return {"doc_version_id": version.doc_version_id, "from_step": version.process_step}
+
+    # ---- 知识加工策略（M4-39）：可维护的清洗 / 语义分段步骤 ------------------
+    def resolve_clean_config(self, session: Any, raw: Any) -> dict[str, Any]:
+        """归一化清洗配置；引用策略库时把步骤快照进版本元数据（可复现）。"""
+        from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
+
+        cfg = normalize_clean_config(raw)
+        if cfg["strategy"] != CLEAN_STRATEGY_STRATEGY:
+            return cfg
+        if cfg.get("steps"):
+            return cfg
+        strategy_id = cfg.get("strategy_id")
+        if not strategy_id:
+            raise ApiError("COMMON-0422", details={
+                "field": "clean_config.strategy_id", "reason": "required"})
+        row = session.get(KnowledgeCleanStrategy, int(strategy_id))
+        if row is None:
+            raise ApiError("COMMON-0404", details={
+                "resource": "clean_strategy", "clean_strategy_id": strategy_id})
+        if row.status != "ACTIVE":
+            raise ApiError("COMMON-0422", details={
+                "field": "clean_config.strategy_id", "reason": "disabled"})
+        return normalize_clean_config({
+            "strategy": CLEAN_STRATEGY_STRATEGY,
+            "strategy_id": int(row.clean_strategy_id),
+            "strategy_name": row.name,
+            "steps": row.steps_json or [],
+            "llm_failure_policy": row.llm_failure_policy or LLM_FAILURE_FALLBACK,
+        })
+
+    @staticmethod
+    def _clean_strategy_view(row: Any) -> dict[str, Any]:
+        steps = normalize_clean_steps(row.steps_json or [])
+        return {
+            "clean_strategy_id": int(row.clean_strategy_id),
+            "public_id": row.public_id,
+            "name": row.name,
+            "description": row.description,
+            "steps": steps,
+            "step_summary": clean_steps_summary(steps),
+            "llm_failure_policy": row.llm_failure_policy or LLM_FAILURE_FALLBACK,
+            "status": row.status,
+            "revision": int(row.revision or 1),
+            "created_at": row.created_at,
+            "created_by": row.created_by,
+            "updated_at": row.updated_at,
+            "updated_by": row.updated_by,
+        }
+
+    @staticmethod
+    def _get_clean_strategy(session: Any, strategy_id: int) -> Any:
+        from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
+
+        row = session.get(KnowledgeCleanStrategy, int(strategy_id))
+        if row is None:
+            raise ApiError("COMMON-0404", details={
+                "resource": "clean_strategy", "clean_strategy_id": strategy_id})
+        return row
+
+    def list_clean_strategies(self, session: Any) -> list[dict[str, Any]]:
+        from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
+
+        rows = session.execute(
+            select(KnowledgeCleanStrategy).order_by(
+                KnowledgeCleanStrategy.status,
+                KnowledgeCleanStrategy.clean_strategy_id.desc())
+        ).scalars().all()
+        return [self._clean_strategy_view(r) for r in rows]
+
+    def get_clean_strategy(self, session: Any, strategy_id: int) -> dict[str, Any]:
+        return self._clean_strategy_view(self._get_clean_strategy(session, strategy_id))
+
+    def create_clean_strategy(
+        self, session: Any, *, name: str, description: str | None = None,
+        steps: Any = None, llm_failure_policy: str = LLM_FAILURE_FALLBACK,
+        status: str = "ACTIVE", created_by: str = "api",
+    ) -> dict[str, Any]:
+        from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
+
+        clean_name = _require_strategy_name(name)
+        self._assert_strategy_name_unique(session, clean_name)
+        normalized_steps = normalize_clean_steps(steps)
+        if not normalized_steps:
+            raise ApiError("COMMON-0422", details={
+                "field": "steps", "reason": "empty"})
+        policy = str(llm_failure_policy or LLM_FAILURE_FALLBACK).upper()
+        if policy not in LLM_FAILURE_POLICIES:
+            raise ApiError("COMMON-0422", details={
+                "field": "llm_failure_policy", "allowed": list(LLM_FAILURE_POLICIES)})
+        row = KnowledgeCleanStrategy(
+            public_id=new_public_id(), name=clean_name,
+            description=(description or None), steps_json=normalized_steps,
+            llm_failure_policy=policy, status=_normalize_strategy_status(status),
+            created_by=created_by, updated_by=created_by,
+        )
+        session.add(row)
+        session.flush()
+        record(
+            session, event_code="knowledge_clean_strategy_created",
+            subject_type="KNOWLEDGE", subject_id=str(row.clean_strategy_id),
+            object_type="clean_strategy", object_id=str(row.clean_strategy_id),
+            detail={"name": row.name, "steps": len(normalized_steps)},
+            created_by=created_by,
+        )
+        return self._clean_strategy_view(row)
+
+    def update_clean_strategy(
+        self, session: Any, strategy_id: int, *, patch: dict[str, Any],
+        expected_revision: int | None = None, updated_by: str = "api",
+    ) -> dict[str, Any]:
+        row = self._get_clean_strategy(session, strategy_id)
+        if expected_revision is not None and int(row.revision or 1) != int(expected_revision):
+            raise ApiError("COMMON-1409", details={
+                "resource": "clean_strategy", "clean_strategy_id": strategy_id,
+                "expected_revision": expected_revision,
+                "current_revision": int(row.revision or 1)})
+        if patch.get("name") is not None:
+            clean_name = _require_strategy_name(patch["name"])
+            self._assert_strategy_name_unique(session, clean_name, exclude_id=strategy_id)
+            row.name = clean_name
+        if "description" in patch:
+            row.description = (str(patch.get("description") or "").strip() or None)
+        if patch.get("steps") is not None:
+            normalized_steps = normalize_clean_steps(patch["steps"])
+            if not normalized_steps:
+                raise ApiError("COMMON-0422", details={
+                    "field": "steps", "reason": "empty"})
+            row.steps_json = normalized_steps
+        if patch.get("llm_failure_policy") is not None:
+            policy = str(patch["llm_failure_policy"]).upper()
+            if policy not in LLM_FAILURE_POLICIES:
+                raise ApiError("COMMON-0422", details={
+                    "field": "llm_failure_policy",
+                    "allowed": list(LLM_FAILURE_POLICIES)})
+            row.llm_failure_policy = policy
+        if patch.get("status") is not None:
+            row.status = _normalize_strategy_status(patch["status"])
+        row.revision = int(row.revision or 1) + 1
+        row.updated_at = utcnow()
+        row.updated_by = updated_by
+        session.flush()
+        record(
+            session, event_code="knowledge_clean_strategy_updated",
+            subject_type="KNOWLEDGE", subject_id=str(row.clean_strategy_id),
+            object_type="clean_strategy", object_id=str(row.clean_strategy_id),
+            detail={"name": row.name, "revision": int(row.revision)},
+            created_by=updated_by,
+        )
+        return self._clean_strategy_view(row)
+
+    def delete_clean_strategy(
+        self, session: Any, strategy_id: int, *, updated_by: str = "api",
+    ) -> dict[str, Any]:
+        """物理删除策略；已上传版本保存的是步骤快照，不受影响。"""
+        row = self._get_clean_strategy(session, strategy_id)
+        name = row.name
+        session.delete(row)
+        session.flush()
+        record(
+            session, event_code="knowledge_clean_strategy_deleted",
+            subject_type="KNOWLEDGE", subject_id=str(strategy_id),
+            object_type="clean_strategy", object_id=str(strategy_id),
+            detail={"name": name}, created_by=updated_by,
+        )
+        return {"clean_strategy_id": int(strategy_id), "deleted": True}
+
+    def preview_clean(
+        self, session: Any, *, text: str, steps: Any = None,
+        strategy_id: int | None = None, llm_failure_policy: str | None = None,
+    ) -> dict[str, Any]:
+        """策略试运行：未传 steps 时按 strategy_id 载入（草稿可只传 steps）。"""
+        policy = llm_failure_policy or LLM_FAILURE_FALLBACK
+        if steps is None and strategy_id is not None:
+            row = self._get_clean_strategy(session, strategy_id)
+            steps = row.steps_json or []
+            policy = llm_failure_policy or row.llm_failure_policy or LLM_FAILURE_FALLBACK
+        if not normalize_clean_steps(steps or []):
+            raise ApiError("COMMON-0422", details={
+                "field": "steps", "reason": "empty"})
+        return preview_clean_text(text, steps, llm_failure_policy=policy)
+
+    def clean_strategy_options(self, session: Any) -> dict[str, Any]:
+        """策略编辑器选项：步骤类型 + 可用对话模型路由 + LLM 失败策略。"""
+        from backend.core.modules.model.service import ModelQuotaService
+
+        routes: list[dict[str, Any]] = []
+        try:
+            for row in ModelQuotaService().list_routes(session, capability="CHAT"):
+                if not row.get("enabled"):
+                    continue
+                routes.append({
+                    "route_key": row.get("route_key"),
+                    "label": ("平台默认" if not row.get("route_key")
+                              else str(row.get("route_key"))),
+                    "model_name": row.get("model_name"),
+                    "provider": row.get("provider"),
+                })
+        except Exception as exc:  # noqa: BLE001 — 模型未配置不阻断策略编辑
+            logger.warning("clean strategy route options degraded: %s", exc)
+        deduped: dict[str, dict[str, Any]] = {}
+        for item in routes:
+            key = str(item["route_key"] or "")
+            deduped.setdefault(key, item)
+        route_options = list(deduped.values())
+        if not route_options:
+            route_options = [{"route_key": None, "label": "平台默认",
+                              "model_name": None, "provider": None}]
+        return {
+            "step_types": clean_step_options(),
+            "model_routes": route_options,
+            "llm_failure_policies": [
+                {"value": LLM_FAILURE_FALLBACK, "label": "回退继续（推荐）",
+                 "desc": "大模型失败时保留规则清洗结果，文档继续入库"},
+                {"value": "FAIL", "label": "整篇失败",
+                 "desc": "大模型失败时文档标记失败，修正后可重试"},
+            ],
+        }
+
+    @staticmethod
+    def _assert_strategy_name_unique(
+        session: Any, name: str, *, exclude_id: int | None = None,
+    ) -> None:
+        from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
+
+        stmt = select(KnowledgeCleanStrategy.clean_strategy_id).where(
+            KnowledgeCleanStrategy.name == name)
+        if exclude_id is not None:
+            stmt = stmt.where(KnowledgeCleanStrategy.clean_strategy_id != int(exclude_id))
+        if session.execute(stmt).first() is not None:
+            raise ApiError("COMMON-1409", details={
+                "resource": "clean_strategy", "reason": "name_exists", "name": name})
 
     # ---- 分段配置（M3-04 增强：上传前向导 / 失败后调整重切） ------------------
     def get_chunk_config(self, session: Any, doc_version_id: int) -> dict:
@@ -531,6 +774,87 @@ class KnowledgeService:
     def chunk_options() -> dict:
         """分段模式/分隔符预设/默认值与约束（前端向导单一来源）。"""
         return chunk_options()
+
+    # ---- 清洗配置（M4-39：已失败/可重切版本改策略后重跑） --------------------
+    def get_clean_config(self, session: Any, doc_version_id: int) -> dict:
+        from backend.core.modules.knowledge.models import DocumentVersion
+
+        version = session.get(DocumentVersion, int(doc_version_id))
+        if version is None:
+            raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
+        meta = version.parse_meta_json if isinstance(version.parse_meta_json, dict) else {}
+        cfg = normalize_clean_config(meta.get("clean_config"))
+        return {
+            "doc_version_id": int(doc_version_id),
+            "status": version.status,
+            "clean_config": cfg,
+            "step_summary": (clean_steps_summary(cfg.get("steps"))
+                             if cfg["strategy"] == CLEAN_STRATEGY_STRATEGY else ""),
+        }
+
+    def update_clean_config(
+        self, session: Any, doc_version_id: int, clean_config: Any,
+        *, created_by: str = "api",
+    ) -> dict:
+        """改清洗策略并重新入队（清空旧 chunk/term；仅未发布状态可改）。"""
+        from backend.core.engines.task.engine import TaskEngine
+        from backend.core.modules.knowledge.models import (
+            Chunk,
+            ChunkTerm,
+            DocumentVersion,
+        )
+
+        version = session.get(DocumentVersion, int(doc_version_id))
+        if version is None:
+            raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
+        editable = ("FAILED", "MANUAL_REVIEW", "INDEX_STALE")
+        if version.status not in editable:
+            raise ApiError(ERR_DOC_STATE, details={
+                "doc_version_id": int(doc_version_id), "status": version.status,
+                "reason": "clean_config_not_editable",
+                "editable_statuses": list(editable),
+                "hint": "已发布文档请上传新版本后再调整清洗策略",
+            })
+        cfg = self.resolve_clean_config(session, clean_config)
+        meta = dict(version.parse_meta_json or {})
+        meta["clean_config"] = cfg
+        version.parse_meta_json = meta
+
+        chunk_ids = select(Chunk.chunk_id).where(
+            Chunk.document_version_id == int(doc_version_id))
+        session.execute(delete(ChunkTerm).where(ChunkTerm.chunk_id.in_(chunk_ids)))
+        session.execute(delete(Chunk).where(
+            Chunk.document_version_id == int(doc_version_id)))
+        version.status = "INDEX_STALE"
+        version.process_step = None
+        version.error_summary = None
+        version.revision = int(version.revision or 1) + 1
+        version.updated_by = created_by
+
+        payload: dict[str, Any] = {"doc_version_id": int(doc_version_id)}
+        if version.embedding_collection:
+            payload["rebuild_collection"] = version.embedding_collection
+        TaskEngine(session).submit(
+            "document.process",
+            business_key=f"knowledge:{version.doc_version_id}",
+            payload=payload,
+            idempotency_key=(
+                f"document.process:{version.doc_version_id}:clean:{version.revision}"),
+            queue=QUEUE_DOCUMENT,
+            session=session,
+        )
+        record(
+            session, event_code="knowledge_clean_config_updated",
+            subject_type="KNOWLEDGE", subject_id=str(doc_version_id),
+            object_type="document_version", object_id=str(doc_version_id),
+            detail={"strategy": cfg.get("strategy"),
+                    "strategy_id": cfg.get("strategy_id")},
+            created_by=created_by,
+        )
+        return {
+            "doc_version_id": int(doc_version_id), "status": version.status,
+            "clean_config": cfg,
+        }
 
     # ---- 列表（状态查询）-----------------------------------------------------
     def list_documents(
@@ -1483,6 +1807,27 @@ def _normalize_grade(grade: Any) -> str:
     if value not in KS_GRADES:
         raise ApiError("COMMON-0422", details={
             "field": "grade", "allowed": list(KS_GRADES)})
+    return value
+
+
+CLEAN_STRATEGY_STATUSES = ("ACTIVE", "DISABLED")
+
+
+def _require_strategy_name(name: Any) -> str:
+    value = str(name or "").strip()
+    if not value:
+        raise ApiError("COMMON-0422", details={"field": "name", "reason": "empty"})
+    if len(value) > 128:
+        raise ApiError("COMMON-0422", details={
+            "field": "name", "reason": "too_long", "max": 128})
+    return value
+
+
+def _normalize_strategy_status(status: Any) -> str:
+    value = str(status or "ACTIVE").strip().upper()
+    if value not in CLEAN_STRATEGY_STATUSES:
+        raise ApiError("COMMON-0422", details={
+            "field": "status", "allowed": list(CLEAN_STRATEGY_STATUSES)})
     return value
 
 

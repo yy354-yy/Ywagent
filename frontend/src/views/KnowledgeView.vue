@@ -29,6 +29,7 @@ import {
   deprecateKnowledgeDocument,
   downloadKnowledgeAttachment,
   fetchChunkOptions,
+  fetchCleanStrategies,
   fetchCredentials,
   fetchDocumentChunkConfig,
   fetchDocumentChunkGroups,
@@ -55,6 +56,7 @@ import type {
   ChunkConfigDetailDto,
   ChunkConfigDto,
   ChunkOptionsDto,
+  CleanStrategyDto,
   CredentialDto,
   KnowledgeChunkDto,
   KnowledgeChunkGroupDto,
@@ -576,11 +578,49 @@ const chunkForm = reactive<ChunkConfigDto>({
 })
 const customSeparator = ref('')
 
+/* 清洗策略 */
+const cleanStrategy = ref('STANDARD')
+const cleanStrategyId = ref<number | null>(null)
+const cleanLibrary = ref<CleanStrategyDto[]>([])
+const customCleanRules = ref<{ pattern: string; replacement: string }[]>([])
+const excludePatterns = ref('')  /* 逗号分隔的排除行正则 */
+const cleanStrategies = ref<{ value: string; label: string; desc: string }[]>([])
+
+function loadCleanOptions(): void {
+  const clean = (chunkOptions.value as any)?.clean
+  if (clean?.strategies) cleanStrategies.value = clean.strategies
+  if (clean?.default) cleanStrategy.value = clean.default
+}
+
+async function loadCleanLibrary(): Promise<void> {
+  try {
+    cleanLibrary.value = await fetchCleanStrategies()
+  } catch {
+    /* 策略库加载失败时仍可用内置清洗口径，不阻断上传 */
+  }
+}
+
+const usableCleanLibrary = computed(() =>
+  cleanLibrary.value.filter((s) => s.status === 'ACTIVE'),
+)
+
+const cleanSummary = computed(() => {
+  if (cleanStrategy.value === 'STRATEGY') {
+    const picked = cleanLibrary.value.find(
+      (s) => s.cleanStrategyId === cleanStrategyId.value,
+    )
+    return picked ? `自定义策略：${picked.name}` : '自定义策略（未选择）'
+  }
+  const s = cleanStrategies.value.find((x) => x.value === cleanStrategy.value)
+  return s?.label ?? '标准清洗（推荐）'
+})
+
 async function loadChunkOptions(): Promise<void> {
   if (chunkOptions.value) return
   try {
     chunkOptions.value = await fetchChunkOptions()
     applyDefaults(chunkOptions.value.defaults)
+    loadCleanOptions()
   } catch {
     /* 选项接口失败时保留本地默认值，不阻断上传 */
   }
@@ -634,6 +674,7 @@ function openUpload(): void {
     : (sets.value[0] ? String(sets.value[0].ksId) : '')
   uploadError.value = ''
   void loadChunkOptions()
+  void loadCleanLibrary()
 }
 
 function nextUploadStep(): void {
@@ -645,6 +686,10 @@ function nextUploadStep(): void {
     }
     if (chunkForm.overlap < 0 || chunkForm.overlap > Math.floor(chunkForm.chunkSize / 2)) {
       uploadError.value = `重叠字数不能超过每段字数的一半（≤ ${Math.floor(chunkForm.chunkSize / 2)}）`
+      return
+    }
+    if (cleanStrategy.value === 'STRATEGY' && !cleanStrategyId.value) {
+      uploadError.value = '请选择一个自定义清洗策略，或切换回内置清洗口径'
       return
     }
     onCustomSeparator()
@@ -697,8 +742,15 @@ async function doUpload(): Promise<void> {
       title: uploadTitle.value.trim() || undefined,
       knowledgeSetIds: parseIds(uploadKs.value),
       chunkConfig: { ...chunkForm, separator: chunkForm.separator || '\n\n' },
+      cleanConfig: cleanStrategy.value === 'STRATEGY'
+        ? { strategy: 'STRATEGY', strategyId: cleanStrategyId.value }
+        : {
+            strategy: cleanStrategy.value,
+            customRules: customCleanRules.value.filter((r) => r.pattern),
+            excludePatterns: excludePatterns.value.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
+          },
     })
-    toast.success(`已上传：版本 #${out.docVersionId}，${chunkSummary.value}；后台正在解析与索引，状态会自动更新`)
+    toast.success(`已上传：版本 #${out.docVersionId}，${chunkSummary.value}，清洗策略：${cleanSummary.value}；后台正在解析与索引`)
     uploadOpen.value = false
     await loadDocs()
   } catch (e) {
@@ -1636,6 +1688,57 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
             </label>
           </div>
           <p class="hint">{{ chunkSummary }}</p>
+
+          <div class="clean-section">
+            <label class="field-inline">
+              <span class="label">清洗策略</span>
+              <select v-model="cleanStrategy">
+                <option v-for="s in cleanStrategies" :key="s.value" :value="s.value">
+                  {{ s.label }}
+                </option>
+                <option value="STRATEGY">自定义策略库（在「知识加工」维护）</option>
+              </select>
+            </label>
+            <p class="hint">{{ cleanStrategies.find((s) => s.value === cleanStrategy)?.desc ?? '' }}</p>
+
+            <template v-if="cleanStrategy === 'STRATEGY'">
+              <label class="field-inline">
+                <span class="label">选择清洗策略</span>
+                <select v-model="cleanStrategyId">
+                  <option :value="null" disabled>请选择清洗策略</option>
+                  <option
+                    v-for="s in usableCleanLibrary"
+                    :key="s.cleanStrategyId"
+                    :value="s.cleanStrategyId"
+                  >
+                    {{ s.name }} · {{ s.stepSummary }}
+                  </option>
+                </select>
+              </label>
+              <p v-if="!usableCleanLibrary.length" class="hint">
+                还没有可用的自定义策略，先在「管理中心 → 知识加工」创建；也可以切换回内置清洗口径。
+              </p>
+              <p v-else class="hint">
+                步骤：{{ usableCleanLibrary.find((s) => s.cleanStrategyId === cleanStrategyId)?.stepSummary ?? '未选择' }}
+              </p>
+            </template>
+
+            <template v-if="cleanStrategy === 'CUSTOM'">
+              <div class="field-inline">
+                <span class="label">自定义替换规则（正则 → 替换为）</span>
+                <div v-for="(rule, idx) in customCleanRules" :key="idx" class="clean-rule-row">
+                  <input v-model="rule.pattern" class="text-input" placeholder="正则表达式" />
+                  <input v-model="rule.replacement" class="text-input" placeholder="替换为（可空）" />
+                  <button type="button" class="btn-ghost" @click="customCleanRules.splice(idx, 1)">删除</button>
+                </div>
+                <button type="button" class="btn-ghost" @click="customCleanRules.push({ pattern: '', replacement: '' })">+ 添加规则</button>
+              </div>
+              <label class="field-inline">
+                <span class="label">排除行模式（逗号分隔的正则，命中行被删除）</span>
+                <input v-model="excludePatterns" class="text-input" placeholder="例如：^目录$,^附录" />
+              </label>
+            </template>
+          </div>
         </template>
 
         <template v-else-if="uploadStep === 2">
@@ -2277,6 +2380,30 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
 }
 
 /* 上传向导 / 分段配置 */
+.clean-section {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+.clean-rule-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 6px;
+  align-items: center;
+}
+.clean-rule-row .text-input { flex: 1; }
+.btn-ghost {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt-3);
+  cursor: pointer;
+  font-size: 12px;
+}
+.btn-ghost:hover { color: var(--txt); border-color: var(--acc); }
 .wizard-steps {
   display: flex;
   gap: 8px;

@@ -58,6 +58,7 @@ const runtimeItems: NavItem[] = [
 ]
 const knowledgeItems: NavItem[] = [
   { label: '知识库', to: '/knowledge', icon: 'doc', routes: ['knowledge'] },
+  { label: '知识加工', to: '/knowledge-clean', icon: 'git', routes: ['knowledge-clean'] },
   { label: '模型配置', to: '/models', icon: 'brain', routes: ['models'] },
   { label: '智能体配置', to: '/assistant-config', icon: 'send', routes: ['assistant-config'] },
 ]

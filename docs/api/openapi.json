@@ -5469,7 +5469,7 @@
           "probe"
         ],
         "summary": "Revoke Probe",
-        "description": "吊销探针（凭证同事务置 REVOKED，04 §10）。",
+        "description": "吊销探针；默认同时通过 SSH 卸载目标机上的探针程序（04 §10）。",
         "operationId": "revoke_probe_api_v1_probes__probe_id__revoke_post",
         "parameters": [
           {
@@ -5482,6 +5482,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProbeRevokeIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5491,6 +5508,61 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Revoke Probe Api V1 Probes  Probe Id  Revoke Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/probes/{probe_id}/reinstall": {
+      "post": {
+        "tags": [
+          "probe"
+        ],
+        "summary": "Reinstall Probe",
+        "description": "一键重装（SSH）：上传当前部署包 → 注册 → 重启 → `--once` 采集自检。",
+        "operationId": "reinstall_probe_api_v1_probes__probe_id__reinstall_post",
+        "parameters": [
+          {
+            "name": "probe_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Probe Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeReinstallIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Reinstall Probe Api V1 Probes  Probe Id  Reinstall Post"
                 }
               }
             }
@@ -7855,7 +7927,7 @@
           "knowledge"
         ],
         "summary": "Get Chunk Options",
-        "description": "分段向导选项：模式说明、分隔符预设、默认值与取值约束。",
+        "description": "分段向导选项 + 清洗策略选项：模式说明、分隔符预设、默认值与取值约束。",
         "operationId": "get_chunk_options_api_v1_knowledge_chunk_options_get",
         "responses": {
           "200": {
@@ -7866,6 +7938,538 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Get Chunk Options Api V1 Knowledge Chunk Options Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/clean-strategies": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "List Clean Strategies",
+        "description": "知识加工策略列表（含步骤摘要，供上传向导下拉）。",
+        "operationId": "list_clean_strategies_api_v1_knowledge_clean_strategies_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Clean Strategies Api V1 Knowledge Clean Strategies Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Create Clean Strategy",
+        "description": "新建清洗策略。",
+        "operationId": "create_clean_strategy_api_v1_knowledge_clean_strategies_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleanStrategyIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Create Clean Strategy Api V1 Knowledge Clean Strategies Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/clean-strategies/options": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Clean Strategy Options",
+        "description": "策略编辑器选项：步骤类型、可用对话模型路由、LLM 失败策略。",
+        "operationId": "clean_strategy_options_api_v1_knowledge_clean_strategies_options_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Clean Strategy Options Api V1 Knowledge Clean Strategies Options Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/clean-strategies/preview": {
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Preview Clean Strategy",
+        "description": "策略试运行（不入库）：返回每步字符变化、分段结果与警告。",
+        "operationId": "preview_clean_strategy_api_v1_knowledge_clean_strategies_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleanPreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Preview Clean Strategy Api V1 Knowledge Clean Strategies Preview Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/clean-strategies/{strategy_id}": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Get Clean Strategy",
+        "description": "策略详情。",
+        "operationId": "get_clean_strategy_api_v1_knowledge_clean_strategies__strategy_id__get",
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Clean Strategy Api V1 Knowledge Clean Strategies  Strategy Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Update Clean Strategy",
+        "description": "更新策略（字段级 + revision CAS）。",
+        "operationId": "update_clean_strategy_api_v1_knowledge_clean_strategies__strategy_id__patch",
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleanStrategyPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Clean Strategy Api V1 Knowledge Clean Strategies  Strategy Id  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Delete Clean Strategy",
+        "description": "删除策略（已上传版本使用步骤快照，不受影响）。",
+        "operationId": "delete_clean_strategy_api_v1_knowledge_clean_strategies__strategy_id__delete",
+        "parameters": [
+          {
+            "name": "strategy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Strategy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Clean Strategy Api V1 Knowledge Clean Strategies  Strategy Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/documents/{doc_version_id}/clean-config": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Get Document Clean Config",
+        "description": "读取版本清洗配置（内置枚举或策略快照摘要）。",
+        "operationId": "get_document_clean_config_api_v1_knowledge_documents__doc_version_id__clean_config_get",
+        "parameters": [
+          {
+            "name": "doc_version_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Doc Version Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Document Clean Config Api V1 Knowledge Documents  Doc Version Id  Clean Config Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Update Document Clean Config",
+        "description": "修改清洗配置并重新入库（清空旧 chunk/term，重新入队）；仅未发布状态可改。",
+        "operationId": "update_document_clean_config_api_v1_knowledge_documents__doc_version_id__clean_config_put",
+        "parameters": [
+          {
+            "name": "doc_version_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Doc Version Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocumentCleanConfigBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Document Clean Config Api V1 Knowledge Documents  Doc Version Id  Clean Config Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/userdict": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "List Userdict",
+        "description": "列出用户词典条目。",
+        "operationId": "list_userdict_api_v1_knowledge_userdict_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Userdict Api V1 Knowledge Userdict Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Replace Userdict",
+        "description": "全量替换用户词典（body.items = [{word, freq?, tag?}]）。",
+        "operationId": "replace_userdict_api_v1_knowledge_userdict_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Replace Userdict Api V1 Knowledge Userdict Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/userdict/words": {
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Add Userdict Word",
+        "description": "追加一个词条（body = {word, freq?, tag?}；已存在则更新词频）。",
+        "operationId": "add_userdict_word_api_v1_knowledge_userdict_words_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Add Userdict Word Api V1 Knowledge Userdict Words Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/userdict/words/{word}": {
+      "delete": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Delete Userdict Word",
+        "description": "删除一个词条。",
+        "operationId": "delete_userdict_word_api_v1_knowledge_userdict_words__word__delete",
+        "parameters": [
+          {
+            "name": "word",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Word"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Userdict Word Api V1 Knowledge Userdict Words  Word  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -9862,6 +10466,201 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Update Policy Api V1 Conversations  Conversation Id  Policy Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/audit/conversations": {
+      "get": {
+        "tags": [
+          "conversation-audit"
+        ],
+        "summary": "List All Conversations",
+        "description": "跨用户会话留存列表；keyword 匹配会话标识 / 用户名 / 显示名。",
+        "operationId": "list_all_conversations_api_v1_audit_conversations_get",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 20,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "keyword",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Keyword"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List All Conversations Api V1 Audit Conversations Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/audit/conversations/{conversation_id}": {
+      "get": {
+        "tags": [
+          "conversation-audit"
+        ],
+        "summary": "Get Conversation Audit",
+        "description": "审计视角会话详情（含生效策略），不做归属校验。",
+        "operationId": "get_conversation_audit_api_v1_audit_conversations__conversation_id__get",
+        "parameters": [
+          {
+            "name": "conversation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conversation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Conversation Audit Api V1 Audit Conversations  Conversation Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/audit/conversations/{conversation_id}/messages": {
+      "get": {
+        "tags": [
+          "conversation-audit"
+        ],
+        "summary": "List Messages Audit",
+        "description": "审计视角会话消息（只读，不做归属校验）。",
+        "operationId": "list_messages_audit_api_v1_audit_conversations__conversation_id__messages_get",
+        "parameters": [
+          {
+            "name": "conversation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conversation Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Messages Audit Api V1 Audit Conversations  Conversation Id  Messages Get"
                 }
               }
             }
@@ -13991,6 +14790,11 @@
             "type": "string",
             "title": "Chunk Config",
             "default": ""
+          },
+          "clean_config": {
+            "type": "string",
+            "title": "Clean Config",
+            "default": ""
           }
         },
         "type": "object",
@@ -14087,6 +14891,185 @@
         ],
         "title": "ChunkUpdateBody",
         "description": "人工修改分段正文。"
+      },
+      "CleanPreviewIn": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 50000,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
+          },
+          "strategy_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strategy Id"
+          },
+          "llm_failure_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llm Failure Policy"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "CleanPreviewIn",
+        "description": "策略试运行：样本文本 + 草稿步骤或已保存的 strategy_id。"
+      },
+      "CleanStrategyIn": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "steps": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "llm_failure_policy": {
+            "type": "string",
+            "maxLength": 16,
+            "title": "Llm Failure Policy",
+            "default": "FALLBACK"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "CleanStrategyIn",
+        "description": "新建清洗策略：名称 + 有序步骤 + LLM 失败策略。"
+      },
+      "CleanStrategyPatch": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
+          },
+          "llm_failure_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llm Failure Policy"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
+          }
+        },
+        "type": "object",
+        "title": "CleanStrategyPatch",
+        "description": "更新清洗策略（仅提交字段生效；expected_revision 做 CAS）。"
       },
       "ConfigIn": {
         "properties": {
@@ -14697,6 +15680,60 @@
         ],
         "title": "DisableBody"
       },
+      "DocumentCleanConfigBody": {
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "maxLength": 16,
+            "title": "Strategy",
+            "default": "STANDARD"
+          },
+          "strategy_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strategy Id"
+          },
+          "custom_rules": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Rules"
+          },
+          "exclude_patterns": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Patterns"
+          }
+        },
+        "type": "object",
+        "title": "DocumentCleanConfigBody",
+        "description": "版本级清洗配置（内置枚举或策略库引用）。"
+      },
       "DraftBody": {
         "properties": {
           "body": {
@@ -14907,6 +15944,18 @@
               }
             ],
             "title": "Load Summary"
+          },
+          "agent_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Version"
           }
         },
         "type": "object",
@@ -14914,7 +15963,7 @@
           "probe_id"
         ],
         "title": "HeartbeatIn",
-        "description": "心跳（任务卡口径：probe_id + dropped_count + ts；M4-24 增加 load_summary）。"
+        "description": "心跳（任务卡口径：probe_id + dropped_count + ts；M4-24 增加 load_summary）。\n\n0.2.2 起心跳附带 `agent_version`：重装/升级后即使注册步骤失败（沿用原身份），\n平台也能反映服务器上真正运行的版本，而不是停留在上次注册时的版本。"
       },
       "ImportYamlBody": {
         "properties": {
@@ -15839,6 +16888,127 @@
         "title": "ProbeRegisterIn",
         "description": "注册请求（07 §2.5：register_token + host_info）。"
       },
+      "ProbeReinstallIn": {
+        "properties": {
+          "platform_base_url": {
+            "type": "string",
+            "maxLength": 512,
+            "title": "Platform Base Url"
+          },
+          "host": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host"
+          },
+          "port": {
+            "type": "integer",
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "default": 22
+          },
+          "username": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Username",
+            "default": "root"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "private_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16384
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Private Key"
+          },
+          "passphrase": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Passphrase"
+          },
+          "sudo_password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sudo Password"
+          },
+          "allow_unknown_host_key": {
+            "type": "boolean",
+            "title": "Allow Unknown Host Key",
+            "default": false
+          },
+          "save_credential": {
+            "type": "boolean",
+            "title": "Save Credential",
+            "default": true
+          },
+          "selftest": {
+            "type": "boolean",
+            "title": "Selftest",
+            "default": true
+          },
+          "arch": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arch"
+          },
+          "environment": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Environment",
+            "default": "prod"
+          }
+        },
+        "type": "object",
+        "required": [
+          "platform_base_url"
+        ],
+        "title": "ProbeReinstallIn",
+        "description": "把当前平台包重装到该探针所在服务器：复用探针记录，装完重启并采集自检。"
+      },
       "ProbeResignIn": {
         "properties": {
           "token_ttl_s": {
@@ -15858,6 +17028,84 @@
         "type": "object",
         "title": "ProbeResignIn",
         "description": "重签一次性凭证（可选有效期）。"
+      },
+      "ProbeRevokeIn": {
+        "properties": {
+          "uninstall": {
+            "type": "boolean",
+            "title": "Uninstall",
+            "default": true
+          },
+          "port": {
+            "type": "integer",
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "default": 22
+          },
+          "username": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Username",
+            "default": "root"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "private_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16384
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Private Key"
+          },
+          "passphrase": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Passphrase"
+          },
+          "sudo_password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sudo Password"
+          },
+          "allow_unknown_host_key": {
+            "type": "boolean",
+            "title": "Allow Unknown Host Key",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ProbeRevokeIn",
+        "description": "吊销选项：默认按已保存的部署凭据自动卸载服务器上的探针。\n\n未保存凭据时可在本次请求里一次性提供 SSH 密码/私钥（仅本次使用）。"
       },
       "ProbeRollbackIn": {
         "properties": {
@@ -17479,6 +18727,12 @@
               }
             ],
             "title": "Token Ttl S"
+          },
+          "save_credential": {
+            "type": "boolean",
+            "title": "Save Credential",
+            "description": "加密保存 SSH 凭据，用于后续一键重装/吊销自动卸载",
+            "default": true
           }
         },
         "type": "object",

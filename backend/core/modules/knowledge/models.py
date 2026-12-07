@@ -146,6 +146,32 @@ class KnowledgeSetMember(KnowledgeBase):
     updated_by: Mapped[str] = mapped_column(default="system")
 
 
+class KnowledgeCleanStrategy(KnowledgeBase):
+    """knowledge_clean_strategy（M4-39；可维护的文档清洗 / 语义分段策略）。
+
+    steps_json 为**有序**步骤数组，逐条作用于解析后的章节文本：
+    NORMALIZE / HTML_MD / EXCLUDE_LINES / REGEX_REPLACE / LLM_CLEAN / LLM_SPLIT。
+    上传文档时按 strategy_id 解析并把 steps 快照写进 document_version.parse_meta_json，
+    保证同一版本重跑（reprocess）结果可复现，策略后续修改不影响历史版本。
+    """
+
+    __tablename__ = "knowledge_clean_strategy"
+
+    clean_strategy_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    description: Mapped[str | None] = mapped_column(String(512))
+    steps_json: Mapped[list | None] = mapped_column(JSON, default=list)
+    # LLM 步骤失败时的处理：FALLBACK=保留规则清洗结果继续入库；FAIL=整篇失败可重试
+    llm_failure_policy: Mapped[str] = mapped_column(String(16), default="FALLBACK")
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE/DISABLED
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")
+
+
 class KnowledgeWikiSource(KnowledgeBase):
     """knowledge_wiki_source（M3-04；Wiki 增量同步源与水位）。"""
 

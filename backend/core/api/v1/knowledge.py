@@ -15,6 +15,7 @@ import json
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from pydantic import BaseModel, Field
 
+from backend.shared.common.errors import ApiError
 from backend.shared.persistence.base import transactional
 from backend.shared.security.deps import AuthContext, require_permission
 
@@ -118,6 +119,45 @@ class ChunkConfigBody(BaseModel):
     parent_size: int = Field(default=512, ge=0)
 
 
+# ---- 知识加工策略（M4-39）：清洗 / 语义分段策略库 -----------------------------
+class CleanStrategyIn(BaseModel):
+    """新建清洗策略：名称 + 有序步骤 + LLM 失败策略。"""
+
+    name: str = Field(min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    steps: list[dict] = Field(default_factory=list)
+    llm_failure_policy: str = Field(default="FALLBACK", max_length=16)
+
+
+class CleanStrategyPatch(BaseModel):
+    """更新清洗策略（仅提交字段生效；expected_revision 做 CAS）。"""
+
+    name: str | None = Field(default=None, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    steps: list[dict] | None = None
+    llm_failure_policy: str | None = Field(default=None, max_length=16)
+    status: str | None = Field(default=None, max_length=16)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class CleanPreviewIn(BaseModel):
+    """策略试运行：样本文本 + 草稿步骤或已保存的 strategy_id。"""
+
+    text: str = Field(min_length=1, max_length=50000)
+    steps: list[dict] | None = None
+    strategy_id: int | None = Field(default=None, ge=1)
+    llm_failure_policy: str | None = Field(default=None, max_length=16)
+
+
+class DocumentCleanConfigBody(BaseModel):
+    """版本级清洗配置（内置枚举或策略库引用）。"""
+
+    strategy: str = Field(default="STANDARD", max_length=16)
+    strategy_id: int | None = Field(default=None, ge=1)
+    custom_rules: list[dict] | None = None
+    exclude_patterns: list[str] | None = None
+
+
 def _operator(user: AuthContext) -> str:
     return user.username or "api"
 
@@ -154,6 +194,7 @@ def upload_document(
     owner_org: str | None = Form(default=None),
     knowledge_set_ids: str = Form(default=""),   # 逗号分隔
     chunk_config: str = Form(default=""),       # JSON 字符串；空 = 默认父子分段
+    clean_config: str = Form(default=""),       # JSON；空 = 默认标准清洗
     user: AuthContext = Depends(require_permission("knowledge:manage")),
 ) -> dict:
     """multipart 上传：文件入 MinIO 原件桶 + 建 UPLOADED 版本 → q.document 管道。"""
@@ -175,6 +216,18 @@ def upload_document(
         if not isinstance(parsed_config, dict):
             raise ApiError("COMMON-0422", details={
                 "field": "chunk_config", "reason": "must be object"})
+    parsed_clean: dict | None = None
+    if clean_config.strip():
+        from backend.shared.common.errors import ApiError
+
+        try:
+            parsed_clean = json.loads(clean_config)
+        except json.JSONDecodeError as exc:
+            raise ApiError("COMMON-0422", details={
+                "field": "clean_config", "reason": "invalid_json"}) from exc
+        if not isinstance(parsed_clean, dict):
+            raise ApiError("COMMON-0422", details={
+                "field": "clean_config", "reason": "must be object"})
 
     @transactional()
     def _run() -> dict:
@@ -184,6 +237,7 @@ def upload_document(
             current_session(), filename=file.filename or "upload.md", data=data,
             title=title, owner_org=owner_org, knowledge_set_ids=ks_ids,
             created_by=user.username or "api", chunk_config=parsed_config,
+            clean_config=parsed_clean,
         )
 
     return {"data": _run()}
@@ -193,8 +247,229 @@ def upload_document(
 def get_chunk_options(
     user: AuthContext = Depends(require_permission("knowledge:read")),
 ) -> dict:
-    """分段向导选项：模式说明、分隔符预设、默认值与取值约束。"""
-    return {"data": _svc().chunk_options()}
+    """分段向导选项 + 清洗策略选项：模式说明、分隔符预设、默认值与取值约束。"""
+    from backend.core.modules.knowledge.pipeline import clean_options
+
+    data = _svc().chunk_options()
+    data["clean"] = clean_options()
+    return {"data": data}
+
+
+@router.get("/clean-strategies")
+def list_clean_strategies(
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """知识加工策略列表（含步骤摘要，供上传向导下拉）。"""
+
+    @transactional()
+    def _run() -> list[dict]:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_clean_strategies(current_session())
+
+    return {"data": _run()}
+
+
+@router.get("/clean-strategies/options")
+def clean_strategy_options(
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """策略编辑器选项：步骤类型、可用对话模型路由、LLM 失败策略。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().clean_strategy_options(current_session())
+
+    return {"data": _run()}
+
+
+@router.post("/clean-strategies/preview")
+def preview_clean_strategy(
+    body: CleanPreviewIn,
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """策略试运行（不入库）：返回每步字符变化、分段结果与警告。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().preview_clean(
+            current_session(), text=body.text, steps=body.steps,
+            strategy_id=body.strategy_id,
+            llm_failure_policy=body.llm_failure_policy,
+        )
+
+    return {"data": _run()}
+
+
+@router.post("/clean-strategies")
+def create_clean_strategy(
+    body: CleanStrategyIn,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """新建清洗策略。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().create_clean_strategy(
+            current_session(), name=body.name, description=body.description,
+            steps=body.steps, llm_failure_policy=body.llm_failure_policy,
+            created_by=user.username or "api",
+        )
+
+    return {"data": _run()}
+
+
+@router.get("/clean-strategies/{strategy_id}")
+def get_clean_strategy(
+    strategy_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """策略详情。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().get_clean_strategy(current_session(), strategy_id)
+
+    return {"data": _run()}
+
+
+@router.patch("/clean-strategies/{strategy_id}")
+def update_clean_strategy(
+    strategy_id: int,
+    body: CleanStrategyPatch,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """更新策略（字段级 + revision CAS）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        patch = body.model_dump(exclude_unset=True)
+        expected = patch.pop("expected_revision", None)
+        return _svc().update_clean_strategy(
+            current_session(), strategy_id, patch=patch,
+            expected_revision=expected, updated_by=user.username or "api")
+
+    return {"data": _run()}
+
+
+@router.delete("/clean-strategies/{strategy_id}")
+def delete_clean_strategy(
+    strategy_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """删除策略（已上传版本使用步骤快照，不受影响）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().delete_clean_strategy(
+            current_session(), strategy_id, updated_by=user.username or "api")
+
+    return {"data": _run()}
+
+
+@router.get("/documents/{doc_version_id}/clean-config")
+def get_document_clean_config(
+    doc_version_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """读取版本清洗配置（内置枚举或策略快照摘要）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().get_clean_config(current_session(), doc_version_id)
+
+    return {"data": _run()}
+
+
+@router.put("/documents/{doc_version_id}/clean-config")
+def update_document_clean_config(
+    doc_version_id: int,
+    body: DocumentCleanConfigBody,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """修改清洗配置并重新入库（清空旧 chunk/term，重新入队）；仅未发布状态可改。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().update_clean_config(
+            current_session(), doc_version_id, body.model_dump(exclude_unset=True),
+            created_by=user.username or "api",
+        )
+
+    return {"data": _run()}
+
+
+# ---- jieba 用户词典管理（热加载；运维自助加词不用改代码） ----
+
+@router.get("/userdict")
+def list_userdict(
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """列出用户词典条目。"""
+    from backend.core.infrastructure.search import read_userdict
+
+    return {"data": {"items": read_userdict()}}
+
+
+@router.put("/userdict")
+def replace_userdict(
+    body: dict,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """全量替换用户词典（body.items = [{word, freq?, tag?}]）。"""
+    from backend.core.infrastructure.search import write_userdict
+
+    items = body.get("items") or []
+    count = write_userdict(items)
+    return {"data": {"count": count}}
+
+
+@router.post("/userdict/words")
+def add_userdict_word(
+    body: dict,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """追加一个词条（body = {word, freq?, tag?}；已存在则更新词频）。"""
+    from backend.core.infrastructure.search import read_userdict, write_userdict
+
+    word = str(body.get("word") or "").strip()
+    if not word:
+        raise ApiError("COMMON-0422", details={"field": "word", "reason": "required"})
+    entries = read_userdict()
+    entries = [e for e in entries if e["word"] != word]
+    entries.append({"word": word, "freq": str(body.get("freq") or "1000"),
+                    "tag": body.get("tag") or "n"})
+    write_userdict(entries)
+    return {"data": {"word": word, "total": len(entries)}}
+
+
+@router.delete("/userdict/words/{word}")
+def delete_userdict_word(
+    word: str,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """删除一个词条。"""
+    from backend.core.infrastructure.search import read_userdict, write_userdict
+
+    entries = [e for e in read_userdict() if e["word"] != word]
+    write_userdict(entries)
+    return {"data": {"deleted": word, "total": len(entries)}}
 
 
 @router.get("/documents/{doc_version_id}/chunks")

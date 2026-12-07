@@ -401,6 +401,15 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM public.incident WHERE biz_no LIKE 'TESTWO%' OR public_id LIKE 'TESTWO%' OR created_by = 'pytest-m1wo'",
         "DELETE FROM audit_log WHERE created_by = 'pytest-m1wo' OR event_code = 'work_order_transition'",
         "DELETE FROM biz_no_seq WHERE prefix = 'TCK'",
+        # M4-39 知识加工清洗策略（TESTSCC / pytest-clean）
+        "DELETE FROM chunk_term WHERE chunk_id IN (SELECT chunk_id FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE created_by = 'pytest-clean'))",
+        "DELETE FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE created_by = 'pytest-clean')",
+        "DELETE FROM knowledge_set_member WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE created_by = 'pytest-clean')",
+        "DELETE FROM job WHERE business_key IN (SELECT 'knowledge:' || doc_version_id FROM document_version WHERE created_by = 'pytest-clean')",
+        "DELETE FROM document_version WHERE created_by = 'pytest-clean'",
+        "DELETE FROM knowledge_document WHERE created_by = 'pytest-clean'",
+        "DELETE FROM knowledge_clean_strategy WHERE name LIKE 'TESTSCC%' OR created_by = 'pytest-clean'",
+        "DELETE FROM audit_log WHERE created_by = 'pytest-clean'",
     ]
     with kingbase_engine.begin() as conn:
         for stmt in stmts:

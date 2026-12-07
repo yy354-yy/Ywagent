@@ -827,8 +827,7 @@ export interface KnowledgeDocumentRowDto {
   ksIds?: number[]
 }
 
-/** 分段配置（GET/PUT /knowledge/documents/{id}/chunk-config） */
-export interface ChunkConfigDto {
+/** 分段配置（GET/PUT /knowledge/documents/{id}/chunk-config） */export interface ChunkConfigDto {
   mode: 'GENERAL' | 'PARENT_CHILD'
   separatorPreset: string
   separator: string
@@ -856,6 +855,90 @@ export interface ChunkConfigDetailDto {
   chunkTotal: number
   parentChunks: number
   childChunks: number
+}
+
+/* ---------- 知识加工策略（M4-39）：清洗 / 语义分段 ---------- */
+export type CleanStepType =
+  | 'NORMALIZE'
+  | 'HTML_MD'
+  | 'EXCLUDE_LINES'
+  | 'REGEX_REPLACE'
+  | 'LLM_CLEAN'
+  | 'LLM_SPLIT'
+  | 'OCR'
+
+export interface CleanStepDto {
+  type: CleanStepType
+  /** EXCLUDE_LINES：整行排除的正则清单 */
+  patterns?: string[]
+  /** REGEX_REPLACE */
+  pattern?: string
+  replacement?: string
+  isRegex?: boolean
+  /** LLM_CLEAN / LLM_SPLIT：null=平台默认对话路由 */
+  routeKey?: string | null
+  instruction?: string
+  /** LLM_CLEAN 单次送入模型的最大字符数 */
+  maxChars?: number
+  /** LLM_SPLIT 目标语义段长度 */
+  targetChars?: number
+}
+
+export interface CleanStrategyDto {
+  cleanStrategyId: number
+  publicId: string
+  name: string
+  description: string | null
+  steps: CleanStepDto[]
+  stepSummary: string
+  llmFailurePolicy: string
+  status: string
+  revision: number
+  createdAt?: string | null
+  createdBy?: string | null
+  updatedAt?: string | null
+  updatedBy?: string | null
+}
+
+export interface CleanStepTypeOptionDto {
+  type: string
+  label: string
+  description: string
+  disabled: boolean
+}
+
+export interface CleanModelRouteOptionDto {
+  routeKey: string | null
+  label: string
+  modelName: string | null
+  provider: string | null
+}
+
+export interface CleanStrategyOptionsDto {
+  stepTypes: CleanStepTypeOptionDto[]
+  modelRoutes: CleanModelRouteOptionDto[]
+  llmFailurePolicies: { value: string; label: string; desc: string }[]
+}
+
+export interface CleanPreviewTraceDto {
+  type: string
+  label: string
+  durationMs: number
+  charsBefore: number
+  charsAfter: number
+  sectionCount: number
+  warnings: string[]
+}
+
+export interface CleanPreviewDto {
+  before: string
+  after: string
+  charsBefore: number
+  charsAfter: number
+  sectionCount: number
+  sections: { sectionPath: string; chars: number; preview: string }[]
+  trace: CleanPreviewTraceDto[]
+  warnings: string[]
 }
 
 /** GET /knowledge/documents/{id}/chunks 单条分段 */

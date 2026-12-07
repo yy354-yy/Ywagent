@@ -11,6 +11,10 @@ import type {
   ChunkConfigDetailDto,
   ChunkConfigDto,
   ChunkOptionsDto,
+  CleanPreviewDto,
+  CleanStepDto,
+  CleanStrategyDto,
+  CleanStrategyOptionsDto,
   ConversationPolicySchemaDto,
   ConversationPolicyViewDto,
   CredentialCreateBody,
@@ -567,6 +571,14 @@ export function fetchGraphView(buildId?: number, limit = 500): Promise<GraphView
 }
 
 /* ---------- M3-04 知识库 / Wiki 增量同步 / 案例入库 ---------- */
+export interface CleanConfigDto {
+  strategy: string
+  /** 策略库引用（strategy=STRATEGY 时生效） */
+  strategyId?: number | null
+  customRules?: { pattern: string; replacement?: string; isRegex?: boolean }[]
+  excludePatterns?: string[]
+}
+
 export function uploadKnowledgeDocument(
   file: File,
   body: {
@@ -574,6 +586,7 @@ export function uploadKnowledgeDocument(
     ownerOrg?: string
     knowledgeSetIds?: number[]
     chunkConfig?: ChunkConfigDto
+    cleanConfig?: CleanConfigDto
   },
 ): Promise<{ docId: number; docPublicId: string; docVersionId: number; status: string }> {
   const form = new FormData()
@@ -584,6 +597,7 @@ export function uploadKnowledgeDocument(
     form.append('knowledge_set_ids', body.knowledgeSetIds.join(','))
   }
   if (body.chunkConfig) form.append('chunk_config', JSON.stringify(serialize(body.chunkConfig)))
+  if (body.cleanConfig) form.append('clean_config', JSON.stringify(serialize(body.cleanConfig)))
   return requestForm(`/api/v1/knowledge/documents`, form)
 }
 
@@ -602,6 +616,76 @@ export function updateDocumentChunkConfig(
   config: ChunkConfigDto,
 ): Promise<{ docVersionId: number; status: string; chunkConfig: ChunkConfigDto }> {
   return request(`/api/v1/knowledge/documents/${docVersionId}/chunk-config`, {
+    method: 'PUT',
+    body: config,
+  })
+}
+
+/* ---------- 知识加工策略（M4-39）：清洗 / 语义分段策略库 ---------- */
+export function fetchCleanStrategies(): Promise<CleanStrategyDto[]> {
+  return request<CleanStrategyDto[]>(`/api/v1/knowledge/clean-strategies`)
+}
+
+export function fetchCleanStrategyOptions(): Promise<CleanStrategyOptionsDto> {
+  return request<CleanStrategyOptionsDto>(`/api/v1/knowledge/clean-strategies/options`)
+}
+
+export function createCleanStrategy(body: {
+  name: string
+  description?: string | null
+  steps: CleanStepDto[]
+  llmFailurePolicy?: string
+}): Promise<CleanStrategyDto> {
+  return request<CleanStrategyDto>(`/api/v1/knowledge/clean-strategies`, {
+    method: 'POST',
+    body,
+  })
+}
+
+export function updateCleanStrategy(
+  id: number,
+  body: {
+    name?: string
+    description?: string | null
+    steps?: CleanStepDto[]
+    llmFailurePolicy?: string
+    status?: string
+    expectedRevision?: number
+  },
+): Promise<CleanStrategyDto> {
+  return request<CleanStrategyDto>(`/api/v1/knowledge/clean-strategies/${id}`, {
+    method: 'PATCH',
+    body,
+  })
+}
+
+export function deleteCleanStrategy(id: number): Promise<{ deleted: boolean }> {
+  return request(`/api/v1/knowledge/clean-strategies/${id}`, { method: 'DELETE' })
+}
+
+export function previewCleanStrategy(body: {
+  text: string
+  steps?: CleanStepDto[]
+  strategyId?: number
+  llmFailurePolicy?: string
+}): Promise<CleanPreviewDto> {
+  return request<CleanPreviewDto>(`/api/v1/knowledge/clean-strategies/preview`, {
+    method: 'POST',
+    body,
+  })
+}
+
+export function fetchDocumentCleanConfig(
+  docVersionId: number,
+): Promise<{ docVersionId: number; status: string; cleanConfig: CleanConfigDto; stepSummary: string }> {
+  return request(`/api/v1/knowledge/documents/${docVersionId}/clean-config`)
+}
+
+export function updateDocumentCleanConfig(
+  docVersionId: number,
+  config: CleanConfigDto,
+): Promise<{ docVersionId: number; status: string }> {
+  return request(`/api/v1/knowledge/documents/${docVersionId}/clean-config`, {
     method: 'PUT',
     body: config,
   })

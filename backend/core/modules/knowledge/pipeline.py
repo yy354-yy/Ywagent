@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -188,6 +189,566 @@ def parse_document(doc_type: str, data: bytes) -> list[Section]:
     except Exception as exc:
         raise ApiError(ERR_PARSE_FAILED, details={"reason": str(exc)[:200]}) from exc
     raise ApiError(ERR_PARSE_FAILED, details={"reason": f"unsupported doc_type {doc_type}"})
+
+
+# ---- 文本清洗（parse → chunk 之间的加工步骤；提升切分与检索精度） ----
+
+# 页码/页眉页脚模式
+_PAGE_NO_RE = re.compile(
+    r"^\s*[-—–—]?\s*(?:第\s*\d+\s*页|Page\s*\d+|\d+\s*/\s*\d+|-{0,2}\s*\d+\s*-{0,2})\s*[-—–—]?\s*$")
+# 连续空白（3+ 空行 → 2 行）
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+# 行内多余空格
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+# HTML 残留标签
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+# HTML 实体
+_HTML_ENTITY_RE = re.compile(r"&[a-zA-Z]+;|&#\d+;")
+# Markdown 链接只保留文字
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+# 图片标记
+_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+# 全角空格 / 不可见字符
+_INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00a0]")
+
+
+# ---- 清洗策略 ----
+
+CLEAN_STRATEGY_NONE = "NONE"           # 不清洗，原样入库
+CLEAN_STRATEGY_BASIC = "BASIC"         # 基础：去页码、空白归一化、不可见字符
+CLEAN_STRATEGY_STANDARD = "STANDARD"   # 标准：基础 + HTML残留 + Markdown链接/图片
+CLEAN_STRATEGY_CUSTOM = "CUSTOM"       # 自定义：用户配置正则替换与排除行
+
+CLEAN_STRATEGIES = (CLEAN_STRATEGY_NONE, CLEAN_STRATEGY_BASIC,
+                    CLEAN_STRATEGY_STANDARD, CLEAN_STRATEGY_CUSTOM)
+
+DEFAULT_CLEAN_STRATEGY = CLEAN_STRATEGY_STANDARD
+
+
+def normalize_clean_config(raw: Any) -> dict[str, Any]:
+    """归一化清洗配置（非法输入回退标准清洗）。
+
+    - 内置口径：{"strategy": NONE|BASIC|STANDARD|CUSTOM, custom_rules, exclude_patterns}
+    - 策略库口径（M4-39）：{"strategy": "STRATEGY", strategy_id, strategy_name,
+      steps: [...], llm_failure_policy}；steps 是上传时的快照，重跑可复现。
+    """
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    strategy = str(cfg.get("strategy") or DEFAULT_CLEAN_STRATEGY).upper()
+    if strategy not in CLEAN_STRATEGIES + (CLEAN_STRATEGY_STRATEGY,):
+        strategy = DEFAULT_CLEAN_STRATEGY
+    rules = cfg.get("custom_rules")
+    if not isinstance(rules, list):
+        rules = []
+    excludes = cfg.get("exclude_patterns")
+    if not isinstance(excludes, list):
+        excludes = []
+    out: dict[str, Any] = {
+        "strategy": strategy, "custom_rules": rules, "exclude_patterns": excludes,
+    }
+    if strategy == CLEAN_STRATEGY_STRATEGY:
+        try:
+            strategy_id = int(cfg.get("strategy_id"))
+        except (TypeError, ValueError):
+            strategy_id = None
+        out["strategy_id"] = strategy_id
+        out["strategy_name"] = str(cfg.get("strategy_name") or "")[:128]
+        out["steps"] = normalize_clean_steps(cfg.get("steps"))
+        policy = str(cfg.get("llm_failure_policy") or LLM_FAILURE_FALLBACK).upper()
+        out["llm_failure_policy"] = (
+            policy if policy in LLM_FAILURE_POLICIES else LLM_FAILURE_FALLBACK)
+    return out
+
+
+def clean_options() -> dict[str, Any]:
+    """清洗策略选项（上传向导下拉）。"""
+    return {
+        "strategies": [
+            {"value": CLEAN_STRATEGY_NONE,
+             "label": "不清洗", "desc": "原文入库，不做任何处理"},
+            {"value": CLEAN_STRATEGY_BASIC,
+             "label": "基础清洗", "desc": "去页码/页眉页脚、空白归一化、去不可见字符"},
+            {"value": CLEAN_STRATEGY_STANDARD,
+             "label": "标准清洗（推荐）",
+             "desc": "基础清洗 + 去HTML残留 + Markdown链接转文字 + 图片标记移除"},
+            {"value": CLEAN_STRATEGY_CUSTOM,
+             "label": "自定义规则",
+             "desc": "在基础清洗之上，配置正则替换与排除行模式"},
+        ],
+        "default": DEFAULT_CLEAN_STRATEGY,
+    }
+
+
+def _apply_custom_rules(text: str, rules: list[dict[str, Any]]) -> str:
+    """应用自定义规则：[{pattern, replacement, is_regex}, {exclude_pattern}]"""
+    for rule in rules:
+        pattern = str(rule.get("pattern") or "")
+        if not pattern:
+            continue
+        replacement = str(rule.get("replacement") or "")
+        try:
+            if rule.get("is_regex", True):
+                t = re.sub(pattern, replacement, text)
+            else:
+                t = text.replace(pattern, replacement)
+        except re.error:
+            continue
+    return t
+
+
+def _apply_exclude_lines(text: str, patterns: list[str]) -> str:
+    """排除匹配行。"""
+    if not patterns:
+        return text
+    compiled = []
+    for p in patterns:
+        try:
+            compiled.append(re.compile(p))
+        except re.error:
+            continue
+    if not compiled:
+        return text
+    lines = text.splitlines()
+    kept = [ln for ln in lines if not any(rx.search(ln) for rx in compiled)]
+    return "\n".join(kept)
+
+
+def clean_section_text(text: str, *, strategy: str = DEFAULT_CLEAN_STRATEGY,
+                       custom_rules: list[dict[str, Any]] | None = None,
+                       exclude_patterns: list[str] | None = None) -> str:
+    """按策略清洗单个章节文本。"""
+    if not text or strategy == CLEAN_STRATEGY_NONE:
+        return text
+
+    # 基础清洗（所有策略共享，CUSTOM 也包含）
+    t = _INVISIBLE_RE.sub(" ", text)
+    cleaned_lines = []
+    for line in t.splitlines():
+        line = line.rstrip()
+        if _PAGE_NO_RE.match(line):
+            continue
+        line = _MULTI_SPACE_RE.sub(" ", line)
+        cleaned_lines.append(line)
+    t = "\n".join(cleaned_lines)
+    t = _MULTI_BLANK_RE.sub("\n\n", t)
+
+    # 标准清洗追加项
+    if strategy in (CLEAN_STRATEGY_STANDARD, CLEAN_STRATEGY_CUSTOM):
+        t = _HTML_TAG_RE.sub("", t)
+        t = _HTML_ENTITY_RE.sub(" ", t)
+        t = _MD_IMG_RE.sub("", t)
+        t = _MD_LINK_RE.sub(r"\1", t)
+
+    # 自定义规则
+    if strategy == CLEAN_STRATEGY_CUSTOM and custom_rules:
+        t = _apply_custom_rules(t, custom_rules)
+    if strategy == CLEAN_STRATEGY_CUSTOM and exclude_patterns:
+        t = _apply_exclude_lines(t, exclude_patterns)
+
+    return t.strip()
+
+
+def clean_sections(sections: list[Section], *,
+                   strategy: str = DEFAULT_CLEAN_STRATEGY,
+                   custom_rules: list[dict[str, Any]] | None = None,
+                   exclude_patterns: list[str] | None = None) -> list[Section]:
+    """按策略批量清洗章节文本（去零长度段落）。"""
+    if strategy == CLEAN_STRATEGY_NONE:
+        return sections
+    out: list[Section] = []
+    for sec in sections:
+        cleaned = clean_section_text(sec.text, strategy=strategy,
+                                     custom_rules=custom_rules,
+                                     exclude_patterns=exclude_patterns)
+        if cleaned:
+            out.append(Section(section_path=sec.section_path, text=cleaned,
+                               page_no=sec.page_no))
+    return out
+
+
+DEFAULT_CLEAN_STRATEGY = CLEAN_STRATEGY_STANDARD
+
+# ---- 知识加工策略库（M4-39）：策略引用 + 有序步骤 -----------------------------
+CLEAN_STRATEGY_STRATEGY = "STRATEGY"   # 引用策略库（steps 快照写进版本元数据）
+
+LLM_SPLIT_MARKER = "@@YWSPLIT@@"
+LLM_FAILURE_FALLBACK = "FALLBACK"      # LLM 失败保留规则清洗结果继续入库
+LLM_FAILURE_FAIL = "FAIL"              # LLM 失败整篇 FAILED（可重试）
+LLM_FAILURE_POLICIES = (LLM_FAILURE_FALLBACK, LLM_FAILURE_FAIL)
+
+CLEAN_STEP_NORMALIZE = "NORMALIZE"          # 页码/空白/不可见字符归一化
+CLEAN_STEP_HTML_MD = "HTML_MD"              # HTML 残留 + Markdown 链接/图片
+CLEAN_STEP_EXCLUDE_LINES = "EXCLUDE_LINES"  # 删除匹配行
+CLEAN_STEP_REGEX_REPLACE = "REGEX_REPLACE"  # 正则/文本替换
+CLEAN_STEP_LLM_CLEAN = "LLM_CLEAN"          # 大模型清洗（去噪/纠错/断行修复）
+CLEAN_STEP_LLM_SPLIT = "LLM_SPLIT"          # 大模型语义分段（插入切分边界）
+CLEAN_STEP_OCR = "OCR"                      # 预留位：OCR 服务尚未接入
+
+CLEAN_STEP_TYPES: tuple[str, ...] = (
+    CLEAN_STEP_NORMALIZE, CLEAN_STEP_HTML_MD, CLEAN_STEP_EXCLUDE_LINES,
+    CLEAN_STEP_REGEX_REPLACE, CLEAN_STEP_LLM_CLEAN, CLEAN_STEP_LLM_SPLIT,
+    CLEAN_STEP_OCR,
+)
+
+STEP_LABELS: dict[str, str] = {
+    CLEAN_STEP_NORMALIZE: "基础归一化",
+    CLEAN_STEP_HTML_MD: "HTML/Markdown 清理",
+    CLEAN_STEP_EXCLUDE_LINES: "排除指定行",
+    CLEAN_STEP_REGEX_REPLACE: "正则/文本替换",
+    CLEAN_STEP_LLM_CLEAN: "大模型清洗",
+    CLEAN_STEP_LLM_SPLIT: "大模型语义分段",
+    CLEAN_STEP_OCR: "OCR 识别（未接入）",
+}
+
+_MAX_CLEAN_STEPS = 20
+_LLM_PIECE_MIN_CHARS = 20
+_LLM_SPLIT_MAX_CHARS = 12000      # 单章节超长时不再交给 LLM（成本/上下文护栏）
+_LLM_SPLIT_KEEP_RATIO = 0.4       # LLM 输出比原文短于该比例视为改写，回退机械切分
+
+
+def clean_step_options() -> list[dict[str, Any]]:
+    """策略编辑器用的步骤类型清单（前端按 type 渲染不同表单）。"""
+    return [
+        {"type": CLEAN_STEP_NORMALIZE, "label": STEP_LABELS[CLEAN_STEP_NORMALIZE],
+         "description": "删除页码/页眉页脚、压缩连续空行与行内空格、去除不可见字符",
+         "disabled": False},
+        {"type": CLEAN_STEP_HTML_MD, "label": STEP_LABELS[CLEAN_STEP_HTML_MD],
+         "description": "删除 HTML 残留标签与实体，Markdown 图片标记移除、链接只留文字",
+         "disabled": False},
+        {"type": CLEAN_STEP_EXCLUDE_LINES, "label": STEP_LABELS[CLEAN_STEP_EXCLUDE_LINES],
+         "description": "按正则匹配整行删除（如目录占位、导航栏、页脚声明），每行一条",
+         "disabled": False},
+        {"type": CLEAN_STEP_REGEX_REPLACE, "label": STEP_LABELS[CLEAN_STEP_REGEX_REPLACE],
+         "description": "按正则或纯文本做替换（如把全角标点统一、删除水印串）",
+         "disabled": False},
+        {"type": CLEAN_STEP_LLM_CLEAN, "label": STEP_LABELS[CLEAN_STEP_LLM_CLEAN],
+         "description": "调用对话模型清洗正文：去噪声、修复 OCR 断行、统一格式，不改写含义",
+         "disabled": False},
+        {"type": CLEAN_STEP_LLM_SPLIT, "label": STEP_LABELS[CLEAN_STEP_LLM_SPLIT],
+         "description": "调用对话模型在语义完整处插入分段边界，长章节拆成多个语义段后再切分",
+         "disabled": False},
+        {"type": CLEAN_STEP_OCR, "label": STEP_LABELS[CLEAN_STEP_OCR],
+         "description": "扫描件/图片文字识别；平台尚未接入 OCR 服务，当前步骤会被跳过",
+         "disabled": True},
+    ]
+
+
+def normalize_clean_steps(raw: Any) -> list[dict[str, Any]]:
+    """校验并归一化策略步骤；非法项抛 COMMON-0422（带步骤序号与字段）。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ApiError("COMMON-0422", details={
+            "field": "steps", "reason": "must be list"})
+    if len(raw) > _MAX_CLEAN_STEPS:
+        raise ApiError("COMMON-0422", details={
+            "field": "steps", "reason": "too_many", "max": _MAX_CLEAN_STEPS})
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        field = f"steps[{idx}]"
+        if not isinstance(item, dict):
+            raise ApiError("COMMON-0422", details={
+                "field": field, "reason": "must be object"})
+        stype = str(item.get("type") or "").upper()
+        if stype not in CLEAN_STEP_TYPES:
+            raise ApiError("COMMON-0422", details={
+                "field": f"{field}.type", "allowed": list(CLEAN_STEP_TYPES)})
+        step: dict[str, Any] = {"type": stype}
+        if stype == CLEAN_STEP_EXCLUDE_LINES:
+            patterns: list[str] = []
+            for p in item.get("patterns") or []:
+                text = str(p).strip()
+                if not text:
+                    continue
+                if len(text) > 300:
+                    raise ApiError("COMMON-0422", details={
+                        "field": f"{field}.patterns", "reason": "too_long", "max": 300})
+                try:
+                    re.compile(text)
+                except re.error as exc:
+                    raise ApiError("COMMON-0422", details={
+                        "field": f"{field}.patterns", "reason": f"invalid_regex: {exc}"})
+                patterns.append(text)
+            step["patterns"] = patterns[:50]
+        elif stype == CLEAN_STEP_REGEX_REPLACE:
+            pattern = str(item.get("pattern") or "").strip()
+            if not pattern:
+                raise ApiError("COMMON-0422", details={
+                    "field": f"{field}.pattern", "reason": "empty"})
+            if len(pattern) > 500:
+                raise ApiError("COMMON-0422", details={
+                    "field": f"{field}.pattern", "reason": "too_long", "max": 500})
+            is_regex = bool(item.get("is_regex", True))
+            if is_regex:
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise ApiError("COMMON-0422", details={
+                        "field": f"{field}.pattern", "reason": f"invalid_regex: {exc}"})
+            step["pattern"] = pattern
+            step["replacement"] = str(item.get("replacement") or "")[:500]
+            step["is_regex"] = is_regex
+        elif stype in (CLEAN_STEP_LLM_CLEAN, CLEAN_STEP_LLM_SPLIT):
+            route_key = item.get("route_key")
+            step["route_key"] = str(route_key).strip()[:64] if route_key else None
+            step["instruction"] = str(item.get("instruction") or "")[:1000]
+            if stype == CLEAN_STEP_LLM_SPLIT:
+                try:
+                    target = int(item.get("target_chars") or 1200)
+                except (TypeError, ValueError):
+                    target = 1200
+                step["target_chars"] = max(200, min(target, 4000))
+            else:
+                try:
+                    max_chars = int(item.get("max_chars") or 3000)
+                except (TypeError, ValueError):
+                    max_chars = 3000
+                step["max_chars"] = max(500, min(max_chars, 6000))
+        out.append(step)
+    return out
+
+
+def clean_steps_summary(steps: Any) -> str:
+    """步骤中文摘要（列表页/上传向导展示）。"""
+    normalized = normalize_clean_steps(steps)
+    if not normalized:
+        return "未配置步骤"
+    return " → ".join(STEP_LABELS.get(s["type"], s["type"]) for s in normalized)
+
+
+def _strip_code_fence(text: str) -> str:
+    t = (text or "").strip()
+    if t.startswith("```"):
+        lines = t.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        t = "\n".join(lines)
+    return t.strip()
+
+
+def _llm_complete(route_key: str | None, messages: list[dict[str, str]]) -> str:
+    """调用对话模型（route_key=None 走平台默认 CHAT 路由）；失败抛 ApiError。"""
+    from backend.core.engines.model_gateway.engine import ModelGateway
+
+    result = ModelGateway().chat(
+        messages, route_key=route_key, max_tokens=4096, temperature=0.1)
+    return str(result.get("content") or "")
+
+
+def _llm_clean_text(text: str, step: dict[str, Any]) -> str:
+    """按 max_chars 分段调用大模型清洗，超短片段原样保留。"""
+    max_chars = int(step.get("max_chars") or 3000)
+    system = (
+        "你是知识库文本清洗助手。只输出清洗后的正文，不要解释、不要加代码围栏。"
+        "要求：保留章节标题、表格文字、术语与数值；删除页眉页脚、页码、导航、广告、"
+        "水印、乱码与重复行；修复明显的 OCR 断行与多余空格；不要总结、不要改写含义。"
+    )
+    instruction = str(step.get("instruction") or "").strip()
+    if instruction:
+        system = f"{system}\n补充要求：{instruction}"
+    pieces = _split_text(text, max_chars, "\n\n", 0) or [text]
+    cleaned: list[str] = []
+    for piece in pieces:
+        if len(piece) < _LLM_PIECE_MIN_CHARS:
+            cleaned.append(piece)
+            continue
+        content = _llm_complete(step.get("route_key"), [
+            {"role": "system", "content": system},
+            {"role": "user", "content": piece},
+        ])
+        content = _strip_code_fence(content)
+        cleaned.append(content or piece)
+    return "\n\n".join(cleaned)
+
+
+def _llm_split_section(sec: Section, step: dict[str, Any]) -> list[Section]:
+    """大模型语义分段：在语义完整处插入标记，拆成多个 Section。"""
+    target = int(step.get("target_chars") or 1200)
+    text = sec.text or ""
+    if len(text) <= target:
+        return [sec]
+    if len(text) > _LLM_SPLIT_MAX_CHARS:
+        # 超长章节机械回退，避免把整章塞进模型上下文
+        return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
+                        page_no=sec.page_no)
+                for i, piece in enumerate(_split_text(text, target, "\n\n", 0))]
+    system = (
+        "你是知识库文本分段助手。请在语义完整、主题切换的位置插入独占一行的标记 "
+        f"{LLM_SPLIT_MARKER}，不要改动、增删、总结任何其他文字，不要加代码围栏。"
+    )
+    instruction = str(step.get("instruction") or "").strip()
+    if instruction:
+        system = f"{system}\n补充要求：{instruction}"
+    content = _strip_code_fence(_llm_complete(step.get("route_key"), [
+        {"role": "system", "content": system},
+        {"role": "user", "content": text},
+    ]))
+    parts = [p.strip() for p in (content or "").split(LLM_SPLIT_MARKER) if p.strip()]
+    if len(parts) <= 1 or sum(len(p) for p in parts) < len(text) * _LLM_SPLIT_KEEP_RATIO:
+        # 模型没插入标记或明显改写/截断：回退机械切分，保证不丢内容
+        parts = _split_text(text, target, "\n\n", 0)
+    return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
+                    page_no=sec.page_no)
+            for i, piece in enumerate(parts) if piece.strip()]
+
+
+def _apply_html_md(text: str) -> str:
+    t = _HTML_TAG_RE.sub("", text)
+    t = _HTML_ENTITY_RE.sub(" ", t)
+    t = _MD_IMG_RE.sub("", t)
+    t = _MD_LINK_RE.sub(r"\1", t)
+    return t
+
+
+def _apply_text_step(text: str, step: dict[str, Any], warnings: list[str],
+                     policy: str) -> str:
+    """执行单个纯文本步骤（LLM_CLEAN 失败按 policy 回退或上抛）。"""
+    stype = step["type"]
+    if stype == CLEAN_STEP_NORMALIZE:
+        return clean_section_text(text, strategy=CLEAN_STRATEGY_BASIC)
+    if stype == CLEAN_STEP_HTML_MD:
+        return _apply_html_md(text)
+    if stype == CLEAN_STEP_EXCLUDE_LINES:
+        return _apply_exclude_lines(text, list(step.get("patterns") or []))
+    if stype == CLEAN_STEP_REGEX_REPLACE:
+        return _apply_custom_rules(text, [step])
+    if stype == CLEAN_STEP_LLM_CLEAN:
+        try:
+            return _llm_clean_text(text, step)
+        except ApiError as exc:
+            if policy == LLM_FAILURE_FAIL:
+                raise
+            warnings.append(
+                f"大模型清洗失败（{exc.code}），该段保留规则清洗结果：{exc.message}")
+            return text
+        except Exception as exc:  # noqa: BLE001 — 网关/网络异常同口径
+            if policy == LLM_FAILURE_FAIL:
+                raise ApiError(ERR_PARSE_FAILED,
+                               details={"reason": f"llm_clean: {exc}"}) from exc
+            warnings.append(f"大模型清洗异常，该段保留规则清洗结果：{str(exc)[:120]}")
+            return text
+    return text
+
+
+def apply_clean_strategy(
+    sections: list[Section], steps: Any, *,
+    llm_failure_policy: str = LLM_FAILURE_FALLBACK,
+) -> tuple[list[Section], list[str]]:
+    """按有序步骤执行清洗/语义分段；返回（章节列表, 警告列表）。"""
+    normalized = normalize_clean_steps(steps)
+    policy = (llm_failure_policy if llm_failure_policy in LLM_FAILURE_POLICIES
+              else LLM_FAILURE_FALLBACK)
+    warnings: list[str] = []
+    current = list(sections)
+    for step in normalized:
+        stype = step["type"]
+        if stype == CLEAN_STEP_OCR:
+            warnings.append("OCR 步骤尚未接入（平台无 OCR 服务），本次已跳过")
+            continue
+        if stype == CLEAN_STEP_LLM_SPLIT:
+            nxt: list[Section] = []
+            for sec in current:
+                try:
+                    nxt.extend(_llm_split_section(sec, step))
+                except ApiError as exc:
+                    if policy == LLM_FAILURE_FAIL:
+                        raise
+                    warnings.append(
+                        f"大模型语义分段失败（{exc.code}），该章节保留原切分：{exc.message}")
+                    nxt.append(sec)
+                except Exception as exc:  # noqa: BLE001
+                    if policy == LLM_FAILURE_FAIL:
+                        raise ApiError(ERR_PARSE_FAILED,
+                                       details={"reason": f"llm_split: {exc}"}) from exc
+                    warnings.append(f"大模型语义分段异常，该章节保留原切分：{str(exc)[:120]}")
+                    nxt.append(sec)
+            current = nxt
+            continue
+        nxt = []
+        for sec in current:
+            cleaned = _apply_text_step(sec.text, step, warnings, policy)
+            if cleaned.strip():
+                nxt.append(Section(section_path=sec.section_path, text=cleaned,
+                                   page_no=sec.page_no))
+        current = nxt
+    if not current:
+        raise ApiError(ERR_PARSE_FAILED, details={"reason": "清洗后无有效内容"})
+    return current, warnings
+
+
+def preview_clean_text(
+    text: str, steps: Any, *, llm_failure_policy: str = LLM_FAILURE_FALLBACK,
+    max_chars: int = 20000,
+) -> dict[str, Any]:
+    """策略试运行：对一段样本文本逐步执行，返回每步字符变化与段落结果。
+
+    只用于「知识加工」页预览，不入库、不调用切分/向量化。
+    """
+    normalized = normalize_clean_steps(steps)
+    policy = (llm_failure_policy if llm_failure_policy in LLM_FAILURE_POLICIES
+              else LLM_FAILURE_FALLBACK)
+    source = (text or "")[:max(500, min(int(max_chars or 20000), 50000))]
+    if not source.strip():
+        raise ApiError("COMMON-0422", details={"field": "text", "reason": "empty"})
+    current = [Section(section_path="预览原文", text=source)]
+    warnings: list[str] = []
+    trace: list[dict[str, Any]] = []
+    for step in normalized:
+        stype = step["type"]
+        before_chars = sum(len(s.text) for s in current)
+        started = time.monotonic()
+        warning_start = len(warnings)
+        try:
+            if stype == CLEAN_STEP_OCR:
+                warnings.append("OCR 步骤尚未接入（平台无 OCR 服务），本次已跳过")
+            elif stype == CLEAN_STEP_LLM_SPLIT:
+                nxt: list[Section] = []
+                for sec in current:
+                    nxt.extend(_llm_split_section(sec, step))
+                current = nxt
+            else:
+                nxt = []
+                for sec in current:
+                    cleaned = _apply_text_step(sec.text, step, warnings, policy)
+                    if cleaned.strip():
+                        nxt.append(Section(section_path=sec.section_path,
+                                           text=cleaned, page_no=sec.page_no))
+                current = nxt
+        except ApiError as exc:
+            if policy == LLM_FAILURE_FAIL:
+                raise
+            warnings.append(f"{STEP_LABELS.get(stype, stype)} 失败（{exc.code}）：{exc.message}")
+        except Exception as exc:  # noqa: BLE001
+            if policy == LLM_FAILURE_FAIL:
+                raise ApiError(ERR_PARSE_FAILED,
+                               details={"reason": f"preview: {exc}"}) from exc
+            warnings.append(f"{STEP_LABELS.get(stype, stype)} 异常：{str(exc)[:120]}")
+        after_chars = sum(len(s.text) for s in current)
+        trace.append({
+            "type": stype,
+            "label": STEP_LABELS.get(stype, stype),
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "chars_before": before_chars,
+            "chars_after": after_chars,
+            "section_count": len(current),
+            "warnings": warnings[warning_start:],
+        })
+    sections = [{
+        "section_path": sec.section_path,
+        "chars": len(sec.text),
+        "preview": sec.text[:200],
+    } for sec in current[:60]]
+    return {
+        "before": source,
+        "after": "\n\n".join(sec.text for sec in current),
+        "chars_before": len(source),
+        "chars_after": sum(len(sec.text) for sec in current),
+        "section_count": len(current),
+        "sections": sections,
+        "trace": trace,
+        "warnings": warnings,
+    }
 
 
 def _parse_text(content: str) -> list[Section]:
@@ -477,10 +1038,28 @@ def process_document(
         return "PUBLISHED"
     meta = _load_for_parse(doc_version_id)  # (doc_id, doc_type, minio_key)
 
-    # ---- parse ----
+    # ---- parse + 清洗（按上传时选定的策略） ----
     try:
         raw = _load_object(meta[2])
         sections = parse_document(meta[1], raw)
+        parse_meta = _load_parse_meta(doc_version_id)
+        clean_cfg = parse_meta.get("clean_config") if isinstance(parse_meta, dict) else None
+        clean_cfg = normalize_clean_config(clean_cfg)
+        if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
+            sections, clean_warnings = apply_clean_strategy(
+                sections, clean_cfg.get("steps"),
+                llm_failure_policy=clean_cfg.get("llm_failure_policy")
+                or LLM_FAILURE_FALLBACK)
+            for warning in clean_warnings:
+                logger.warning("knowledge clean warning doc_version=%s: %s",
+                               doc_version_id, warning)
+        else:
+            sections = clean_sections(
+                sections, strategy=clean_cfg["strategy"],
+                custom_rules=clean_cfg["custom_rules"],
+                exclude_patterns=clean_cfg["exclude_patterns"])
+        if not sections:
+            raise ApiError(ERR_PARSE_FAILED, details={"reason": "清洗后无有效内容"})
     except ApiError as exc:
         _mark_failed(doc_version_id, "PARSE", exc.code, str(exc.details or exc.message))
         return "FAILED"
@@ -595,6 +1174,12 @@ def _load_for_parse(doc_version_id: int) -> tuple[int, str, str]:
 
 def _load_chunk_config(doc_version_id: int) -> dict[str, Any]:
     """读版本级分段配置（parse_meta_json.chunk_config），缺省走 M1 口径。"""
+    meta = _load_parse_meta(doc_version_id)
+    return normalize_chunk_config(meta.get("chunk_config"))
+
+
+def _load_parse_meta(doc_version_id: int) -> dict[str, Any]:
+    """读版本级 parse_meta_json（chunk_config + clean_config）。"""
     from backend.shared.persistence.base import transactional
 
     @transactional()
@@ -608,8 +1193,7 @@ def _load_chunk_config(doc_version_id: int) -> dict[str, Any]:
         ).first()
         if row is None:
             raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
-        meta = row[0] if isinstance(row[0], dict) else {}
-        return normalize_chunk_config(meta.get("chunk_config"))
+        return row[0] if isinstance(row[0], dict) else {}
 
     return _run()
 
