@@ -23,6 +23,7 @@ import type {
   CleanPreviewDto,
   CleanStepDto,
   CleanStepType,
+  CleanStepTypeOptionDto,
   CleanStrategyDto,
   CleanStrategyOptionsDto,
 } from '@/api/types'
@@ -33,6 +34,7 @@ const toast = useToastStore()
 const strategies = ref<CleanStrategyDto[]>([])
 const options = ref<CleanStrategyOptionsDto>({
   stepTypes: [],
+  separatorPresets: [],
   modelRoutes: [],
   llmFailurePolicies: [],
 })
@@ -103,9 +105,21 @@ function nextKey(): number {
   return stepSeq
 }
 
+function stepOption(type: string): CleanStepTypeOptionDto | undefined {
+  return options.value.stepTypes.find((s) => s.type === type)
+}
+
 function stepTypeMeta(type: string): { label: string; description: string; disabled: boolean } {
-  const found = options.value.stepTypes.find((s) => s.type === type)
+  const found = stepOption(type)
   return found ?? { label: type, description: '', disabled: false }
+}
+
+function llmDefaults(type: CleanStepType): { system: string; prompt: string } {
+  const meta = stepOption(type)
+  return {
+    system: meta?.defaultSystemPrompt ?? '',
+    prompt: meta?.defaultPromptTemplate ?? '{{text}}',
+  }
 }
 
 function defaultStep(type: CleanStepType): EditableStep {
@@ -116,15 +130,23 @@ function defaultStep(type: CleanStepType): EditableStep {
     base.replacement = ''
     base.isRegex = true
   }
+  if (type === 'SPLIT_SEPARATOR') {
+    base.separator = options.value.separatorPresets[0]?.value ?? '\n\n'
+    base.keepSeparator = false
+  }
   if (type === 'LLM_CLEAN') {
     base.routeKey = null
     base.instruction = ''
     base.maxChars = 3000
+    base.systemPrompt = llmDefaults(type).system
+    base.promptTemplate = llmDefaults(type).prompt
   }
   if (type === 'LLM_SPLIT') {
     base.routeKey = null
     base.instruction = ''
     base.targetChars = 1200
+    base.systemPrompt = llmDefaults(type).system
+    base.promptTemplate = llmDefaults(type).prompt
   }
   return base
 }
@@ -143,6 +165,29 @@ const draft = reactive({
   steps: [] as EditableStep[],
 })
 
+/* 画布交互：选中节点、拖拽排序、缩放 */
+const selectedKey = ref<number | null>(null)
+const dragIndex = ref<number | null>(null)
+const dragOverKey = ref<number | null>(null)
+const canvasZoom = ref(1)
+const selectedStep = computed(
+  () => draft.steps.find((s) => s.key === selectedKey.value) ?? null,
+)
+const activeStep = computed<EditableStep>(
+  () => selectedStep.value ?? ({ key: -1, type: 'NORMALIZE' } as EditableStep),
+)
+const selectedIndex = computed(
+  () => draft.steps.findIndex((s) => s.key === selectedKey.value),
+)
+
+function selectStep(step: EditableStep): void {
+  selectedKey.value = step.key
+}
+
+function zoomBy(delta: number): void {
+  canvasZoom.value = Math.min(1.2, Math.max(0.7, Math.round((canvasZoom.value + delta) * 10) / 10))
+}
+
 const editorTitle = computed(() => (editingId.value ? '编辑清洗策略' : '新建清洗策略'))
 
 function resetDraft(): void {
@@ -150,6 +195,10 @@ function resetDraft(): void {
   draft.description = ''
   draft.llmFailurePolicy = 'FALLBACK'
   draft.steps = []
+  selectedKey.value = null
+  dragIndex.value = null
+  dragOverKey.value = null
+  canvasZoom.value = 1
   formError.value = ''
   preview.value = null
   previewError.value = ''
@@ -160,6 +209,7 @@ function openCreate(): void {
   editingRevision.value = null
   resetDraft()
   draft.steps = [defaultStep('NORMALIZE'), defaultStep('HTML_MD')]
+  selectedKey.value = draft.steps[0]?.key ?? null
   editorOpen.value = true
 }
 
@@ -170,11 +220,23 @@ function openEdit(row: CleanStrategyDto): void {
   draft.name = row.name
   draft.description = row.description ?? ''
   draft.llmFailurePolicy = row.llmFailurePolicy || 'FALLBACK'
-  draft.steps = row.steps.map((s) => ({
-    ...s,
-    key: nextKey(),
-    patternsText: (s.patterns ?? []).join('\n'),
-  }))
+  draft.steps = row.steps.map((s) => {
+    const item: EditableStep = {
+      ...s,
+      key: nextKey(),
+      patternsText: (s.patterns ?? []).join('\n'),
+    }
+    if (s.type === 'LLM_CLEAN' || s.type === 'LLM_SPLIT') {
+      const defaults = llmDefaults(s.type)
+      item.systemPrompt = s.systemPrompt || defaults.system
+      item.promptTemplate = s.promptTemplate || defaults.prompt
+    }
+    if (s.type === 'SPLIT_SEPARATOR') {
+      item.keepSeparator = s.keepSeparator === true
+    }
+    return item
+  })
+  selectedKey.value = draft.steps[0]?.key ?? null
   editorOpen.value = true
 }
 
@@ -183,19 +245,72 @@ function addStep(type: string): void {
     toast.error(`${stepTypeMeta(type).label}尚未接入，当前不可选`)
     return
   }
-  draft.steps.push(defaultStep(type as CleanStepType))
-}
-
-function moveStep(index: number, delta: number): void {
-  const target = index + delta
-  if (target < 0 || target >= draft.steps.length) return
-  const rows = draft.steps
-  const [item] = rows.splice(index, 1)
-  rows.splice(target, 0, item)
+  const step = defaultStep(type as CleanStepType)
+  draft.steps.push(step)
+  selectedKey.value = step.key
 }
 
 function removeStep(index: number): void {
-  draft.steps.splice(index, 1)
+  const [removed] = draft.steps.splice(index, 1)
+  if (removed && selectedKey.value === removed.key) {
+    selectedKey.value = draft.steps[Math.min(index, draft.steps.length - 1)]?.key ?? null
+  }
+}
+
+function onDragStart(index: number): void {
+  dragIndex.value = index
+}
+
+function onDragOver(step: EditableStep): void {
+  dragOverKey.value = step.key
+}
+
+function onDrop(targetIndex: number): void {
+  const from = dragIndex.value
+  dragIndex.value = null
+  dragOverKey.value = null
+  if (from === null || from === targetIndex) return
+  const rows = draft.steps
+  const [item] = rows.splice(from, 1)
+  rows.splice(targetIndex, 0, item)
+}
+
+function resetPrompt(step: EditableStep): void {
+  const defaults = llmDefaults(step.type)
+  step.systemPrompt = defaults.system
+  step.promptTemplate = defaults.prompt
+}
+
+function separatorLabel(value?: string): string {
+  if (!value) return '未设置'
+  return JSON.stringify(value)
+}
+
+function routeLabel(step: EditableStep): string {
+  const found = options.value.modelRoutes.find(
+    (r) => String(r.routeKey ?? '') === String(step.routeKey ?? ''),
+  )
+  if (!found) return '平台默认'
+  return found.modelName ? `${found.label} · ${found.modelName}` : found.label
+}
+
+function stepSummary(step: EditableStep): string {
+  switch (step.type) {
+    case 'EXCLUDE_LINES':
+      return `${(step.patternsText ?? '').split('\n').filter((v) => v.trim()).length} 条排除规则`
+    case 'REGEX_REPLACE':
+      return `${step.isRegex === false ? '文本' : '正则'}：${step.pattern || '未设置'}`
+    case 'SPLIT_SEPARATOR':
+      return `分隔符 ${separatorLabel(step.separator)}${step.keepSeparator ? ' · 保留分隔符' : ''}`
+    case 'LLM_CLEAN':
+      return `${routeLabel(step)} · 每次 ${step.maxChars ?? 3000} 字`
+    case 'LLM_SPLIT':
+      return `${routeLabel(step)} · 目标 ${step.targetChars ?? 1200} 字`
+    case 'OCR':
+      return 'OCR 服务未接入'
+    default:
+      return '无需参数'
+  }
 }
 
 function toSaveSteps(): CleanStepDto[] {
@@ -212,9 +327,15 @@ function toSaveSteps(): CleanStepDto[] {
       out.replacement = s.replacement ?? ''
       out.isRegex = s.isRegex !== false
     }
+    if (s.type === 'SPLIT_SEPARATOR') {
+      out.separator = s.separator ?? ''
+      out.keepSeparator = s.keepSeparator === true
+    }
     if (s.type === 'LLM_CLEAN' || s.type === 'LLM_SPLIT') {
       out.routeKey = s.routeKey ?? null
       out.instruction = s.instruction ?? ''
+      out.systemPrompt = s.systemPrompt ?? ''
+      out.promptTemplate = s.promptTemplate ?? ''
       if (s.type === 'LLM_CLEAN') out.maxChars = Number(s.maxChars) || 3000
       else out.targetChars = Number(s.targetChars) || 1200
     }
@@ -232,6 +353,18 @@ function validateDraft(): string {
     }
     if (step.type === 'REGEX_REPLACE' && !(step.pattern ?? '').trim()) {
       return `${label}还没有填写匹配内容`
+    }
+    if (step.type === 'SPLIT_SEPARATOR' && !(step.separator ?? '')) {
+      return `${label}还没有填写分隔符`
+    }
+    if (step.type === 'LLM_CLEAN' || step.type === 'LLM_SPLIT') {
+      const prompt = step.promptTemplate ?? ''
+      if (!prompt.includes('{{text}}')) {
+        return `${label}的用户提示词必须包含 {{text}} 变量`
+      }
+      if (step.type === 'LLM_SPLIT' && !prompt.includes('{{marker}}')) {
+        return `${label}的用户提示词必须包含 {{marker}} 分段标记`
+      }
     }
     if (step.type === 'LLM_CLEAN') {
       const value = Number(step.maxChars)
@@ -491,118 +624,184 @@ async function runQuick(): Promise<void> {
         <section class="editor__section">
           <header class="editor__section-head">
             <div>
-              <strong>清洗步骤</strong>
-              <span class="caption">共 {{ draft.steps.length }} 步 · 从上到下执行</span>
+              <strong>流程画布</strong>
+              <span class="caption">共 {{ draft.steps.length }} 个节点 · 从上到下执行，拖拽节点可排序</span>
+            </div>
+            <div class="canvas-tools">
+              <button type="button" class="icon-btn" title="缩小" @click="zoomBy(-0.1)">−</button>
+              <span class="caption">{{ Math.round(canvasZoom * 100) }}%</span>
+              <button type="button" class="icon-btn" title="放大" @click="zoomBy(0.1)">＋</button>
             </div>
           </header>
 
-          <div v-if="!draft.steps.length" class="step-empty">
-            还没有步骤，从下方「添加步骤」开始；建议先「基础归一化」再按需叠加。
-          </div>
-
-          <div v-for="(step, index) in draft.steps" :key="step.key" class="step-row">
-            <div class="step-row__head">
-              <span class="step-row__index">{{ index + 1 }}</span>
-              <div class="step-row__name">
-                <b>{{ stepTypeMeta(step.type).label }}</b>
-                <span class="caption">{{ stepTypeMeta(step.type).description }}</span>
-              </div>
-              <div class="step-row__ops">
-                <button type="button" class="icon-btn" :disabled="index === 0" title="上移" @click="moveStep(index, -1)">↑</button>
-                <button type="button" class="icon-btn" :disabled="index === draft.steps.length - 1" title="下移" @click="moveStep(index, 1)">↓</button>
-                <button type="button" class="icon-btn icon-btn--danger" title="删除该步骤" @click="removeStep(index)">×</button>
-              </div>
-            </div>
-
-            <div v-if="step.type === 'EXCLUDE_LINES'" class="step-row__body">
-              <label class="field">
-                <span class="field__label">整行排除规则（每行一条正则）</span>
-                <textarea
-                  v-model="step.patternsText"
-                  class="textarea"
-                  rows="3"
-                  placeholder="^目\s*录$&#10;^第\s*\d+\s*页$&#10;内部资料.*请勿外传"
-                />
-                <span class="field__hint">整行匹配成功即删除该行；例如目录占位、页脚声明、水印行。</span>
-              </label>
-            </div>
-
-            <div v-else-if="step.type === 'REGEX_REPLACE'" class="step-row__body form-grid">
-              <label class="field">
-                <span class="field__label">匹配内容</span>
-                <input v-model="step.pattern" class="input mono" placeholder="例如：\s{2,}" />
-              </label>
-              <label class="field">
-                <span class="field__label">替换为</span>
-                <input v-model="step.replacement" class="input mono" placeholder="留空表示删除" />
-              </label>
-              <label class="checkbox">
-                <input v-model="step.isRegex" type="checkbox" />
-                <span>按正则匹配（取消则按纯文本替换）</span>
-              </label>
-            </div>
-
-            <div v-else-if="step.type === 'LLM_CLEAN'" class="step-row__body form-grid">
-              <label class="field">
-                <span class="field__label">模型路由</span>
-                <select v-model="step.routeKey" class="select">
-                  <option v-for="r in options.modelRoutes" :key="String(r.routeKey)" :value="r.routeKey">
-                    {{ r.label }}<template v-if="r.modelName"> · {{ r.modelName }}</template>
-                  </option>
-                </select>
-                <span class="field__hint">只列出已启用的对话模型路由；「平台默认」即模型配置里的默认对话路由。</span>
-              </label>
-              <label class="field">
-                <span class="field__label">单次送入字符数</span>
-                <input v-model.number="step.maxChars" class="input" type="number" min="500" max="6000" step="100" />
-                <span class="field__hint">超长章节会按段落切开分多次调用，500 ~ 6000。</span>
-              </label>
-              <label class="field field--wide">
-                <span class="field__label">补充要求（可选）</span>
-                <textarea v-model="step.instruction" class="textarea" rows="2" placeholder="例如：保留表格行，删除所有英文页脚" />
-              </label>
-            </div>
-
-            <div v-else-if="step.type === 'LLM_SPLIT'" class="step-row__body form-grid">
-              <label class="field">
-                <span class="field__label">模型路由</span>
-                <select v-model="step.routeKey" class="select">
-                  <option v-for="r in options.modelRoutes" :key="String(r.routeKey)" :value="r.routeKey">
-                    {{ r.label }}<template v-if="r.modelName"> · {{ r.modelName }}</template>
-                  </option>
-                </select>
-              </label>
-              <label class="field">
-                <span class="field__label">目标段长（字）</span>
-                <input v-model.number="step.targetChars" class="input" type="number" min="200" max="4000" step="100" />
-                <span class="field__hint">章节超过该长度才调用模型分段；模型异常时自动回退机械切分。</span>
-              </label>
-              <label class="field field--wide">
-                <span class="field__label">分段要求（可选）</span>
-                <textarea v-model="step.instruction" class="textarea" rows="2" placeholder="例如：按主题分段，同一个操作步骤不要拆开" />
-              </label>
-            </div>
-
-            <div v-else class="step-row__body">
-              <span class="caption">该步骤无需参数，直接按顺序执行。</span>
-            </div>
-          </div>
-
-          <div class="add-steps">
-            <span class="caption">添加步骤</span>
-            <div class="add-steps__row">
+          <div class="workbench">
+            <aside class="palette">
+              <span class="palette__title">步骤库</span>
               <button
                 v-for="t in options.stepTypes"
                 :key="t.type"
                 type="button"
-                class="add-chip"
+                class="palette-item"
                 :class="{ 'is-disabled': t.disabled }"
                 :title="t.description"
+                :disabled="t.disabled"
                 @click="addStep(t.type)"
               >
-                + {{ t.label }}
+                <b>＋ {{ t.label }}</b>
+                <small>{{ t.description }}</small>
               </button>
+            </aside>
+
+            <div class="canvas" :style="{ zoom: canvasZoom }">
+              <div v-if="!draft.steps.length" class="canvas-empty">
+                画布还是空的。从左侧步骤库点击节点，按「归一化 → 规则清洗 → 大模型 → 分段」的顺序搭建。
+              </div>
+              <div v-else class="flow">
+                <template v-for="(step, index) in draft.steps" :key="step.key">
+                  <div
+                    class="canvas-node"
+                    :class="{
+                      'is-selected': selectedKey === step.key,
+                      'is-dragging': dragIndex === index,
+                      'is-over': dragOverKey === step.key && dragIndex !== index,
+                    }"
+                    draggable="true"
+                    @click="selectStep(step)"
+                    @dragstart="onDragStart(index)"
+                    @dragover.prevent="onDragOver(step)"
+                    @drop.prevent="onDrop(index)"
+                    @dragend="dragIndex = null; dragOverKey = null"
+                  >
+                    <div class="canvas-node__head">
+                      <span class="drag-handle" title="拖拽排序">⠿</span>
+                      <span class="node-index">{{ index + 1 }}</span>
+                      <div class="node-title">
+                        <b>{{ stepTypeMeta(step.type).label }}</b>
+                        <small>{{ stepSummary(step) }}</small>
+                      </div>
+                      <button type="button" class="node-del" title="删除节点" @click.stop="removeStep(index)">×</button>
+                    </div>
+                    <p class="node-desc">{{ stepTypeMeta(step.type).description }}</p>
+                  </div>
+                  <div v-if="index < draft.steps.length - 1" class="canvas-link">
+                    <span></span>
+                  </div>
+                </template>
+              </div>
             </div>
+
+            <aside class="inspector">
+              <template v-if="selectedStep">
+                <header class="inspector__head">
+                  <span class="node-index">{{ selectedIndex + 1 }}</span>
+                  <div>
+                    <b>{{ stepTypeMeta(activeStep.type).label }}</b>
+                    <small>{{ stepTypeMeta(activeStep.type).description }}</small>
+                  </div>
+                </header>
+
+                <div v-if="activeStep.type === 'EXCLUDE_LINES'" class="inspector__body">
+                  <label class="field">
+                    <span class="field__label">整行排除规则（每行一条正则）</span>
+                    <textarea
+                      v-model="activeStep.patternsText"
+                      class="textarea"
+                      rows="6"
+                      placeholder="^目\s*录$&#10;^第\s*\d+\s*页$&#10;内部资料.*请勿外传"
+                    />
+                    <span class="field__hint">整行匹配成功即删除该行；例如目录占位、页脚声明、水印行。</span>
+                  </label>
+                </div>
+
+                <div v-else-if="activeStep.type === 'REGEX_REPLACE'" class="inspector__body">
+                  <label class="field">
+                    <span class="field__label">匹配内容</span>
+                    <input v-model="activeStep.pattern" class="input mono" placeholder="例如：\s{2,}" />
+                  </label>
+                  <label class="field">
+                    <span class="field__label">替换为</span>
+                    <input v-model="activeStep.replacement" class="input mono" placeholder="留空表示删除" />
+                  </label>
+                  <label class="checkbox">
+                    <input v-model="activeStep.isRegex" type="checkbox" />
+                    <span>按正则匹配（取消则按纯文本替换）</span>
+                  </label>
+                </div>
+
+                <div v-else-if="activeStep.type === 'SPLIT_SEPARATOR'" class="inspector__body">
+                  <label class="field">
+                    <span class="field__label">分隔符</span>
+                    <input v-model="activeStep.separator" class="input mono" placeholder="例如：\n\n 或 ---" />
+                    <span class="field__hint">支持 \n、\t 转义；最长 32 字符。未命中的章节保持原样。</span>
+                  </label>
+                  <div class="preset-row">
+                    <button
+                      v-for="p in stepOption('SPLIT_SEPARATOR')?.separatorPresets ?? options.separatorPresets"
+                      :key="p.label"
+                      type="button"
+                      class="preset-chip"
+                      :class="{ active: activeStep.separator === p.value }"
+                      @click="activeStep.separator = p.value"
+                    >
+                      {{ p.label }}
+                    </button>
+                  </div>
+                  <label class="checkbox">
+                    <input v-model="activeStep.keepSeparator" type="checkbox" />
+                    <span>分段后保留分隔符（例如保留句号）</span>
+                  </label>
+                </div>
+
+                <div v-else-if="activeStep.type === 'LLM_CLEAN' || activeStep.type === 'LLM_SPLIT'" class="inspector__body">
+                  <label class="field">
+                    <span class="field__label">模型路由</span>
+                    <select v-model="activeStep.routeKey" class="select">
+                      <option v-for="r in options.modelRoutes" :key="String(r.routeKey)" :value="r.routeKey">
+                        {{ r.label }}<template v-if="r.modelName"> · {{ r.modelName }}</template>
+                      </option>
+                    </select>
+                    <span class="field__hint">只列已启用的对话模型路由；「平台默认」即模型配置里的默认对话路由。</span>
+                  </label>
+                  <label v-if="activeStep.type === 'LLM_CLEAN'" class="field">
+                    <span class="field__label">单次送入字符数</span>
+                    <input v-model.number="activeStep.maxChars" class="input" type="number" min="500" max="6000" step="100" />
+                    <span class="field__hint">超长章节会按段落切开分多次调用，500 ~ 6000。</span>
+                  </label>
+                  <label v-else class="field">
+                    <span class="field__label">目标段长（字）</span>
+                    <input v-model.number="activeStep.targetChars" class="input" type="number" min="200" max="4000" step="100" />
+                    <span class="field__hint">章节超过该长度才调用模型分段；模型异常时自动回退机械切分。</span>
+                  </label>
+
+                  <label class="field">
+                    <span class="field__label">系统提示词</span>
+                    <textarea v-model="activeStep.systemPrompt" class="textarea mono" rows="5" />
+                    <span class="field__hint">
+                      完整替换内置系统提示词。可用变量：
+                      <code v-for="v in stepOption(activeStep.type)?.promptVariables ?? []" :key="v" v-text="'{{' + v + '}}'"></code>
+                    </span>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">用户提示词模板</span>
+                    <textarea v-model="activeStep.promptTemplate" class="textarea mono" rows="6" />
+                    <span class="field__hint">
+                      必须包含 <code v-text="'{{text}}'"></code><template v-if="activeStep.type === 'LLM_SPLIT'">，并包含 <code v-text="'{{marker}}'"></code> 分段标记</template>。
+                    </span>
+                  </label>
+                  <button type="button" class="link-btn" @click="resetPrompt(activeStep)">恢复默认提示词</button>
+
+                  <label class="field">
+                    <span class="field__label">补充要求（可选，追加到系统提示词）</span>
+                    <input v-model="activeStep.instruction" class="input" placeholder="例如：保留表格行，删除所有英文页脚" />
+                  </label>
+                </div>
+
+                <div v-else class="inspector__body">
+                  <p class="caption">该节点无需参数，按顺序执行。</p>
+                </div>
+              </template>
+              <div v-else class="inspector-empty">点击画布节点后，在这里配置参数和提示词。</div>
+            </aside>
           </div>
         </section>
 
@@ -962,56 +1161,289 @@ async function runQuick(): Promise<void> {
   color: var(--txt);
   margin-right: 8px;
 }
-.step-empty {
-  padding: 18px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 11px;
-  color: var(--txt-3);
-  font-size: 12px;
-  text-align: center;
+/* ---------- 流程画布 ---------- */
+.workbench {
+  display: grid;
+  grid-template-columns: 172px minmax(0, 1fr) 318px;
+  gap: 10px;
+  align-items: stretch;
 }
-.step-row {
+.palette {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
   border: 1px solid var(--glass-line-soft);
   border-radius: 12px;
-  background: rgba(11, 15, 21, 0.55);
-  overflow: hidden;
+  background: rgba(11, 15, 21, 0.5);
+  max-height: 540px;
+  overflow: auto;
 }
-.step-row__head {
+.palette__title {
+  padding: 2px 4px 4px;
+  font-size: 10.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--txt-3);
+}
+.palette-item {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 11px;
-  border-bottom: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.022);
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 9px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease;
 }
-.step-row__index {
+.palette-item b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--txt);
+}
+.palette-item small {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--txt-3);
+}
+.palette-item:hover:not(:disabled) {
+  border-color: var(--acc);
+  background: rgba(145, 168, 204, 0.1);
+}
+.palette-item.is-disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.canvas {
+  position: relative;
+  overflow: auto;
+  max-height: 540px;
+  padding: 18px 16px;
+  border: 1px solid var(--glass-line-soft);
+  border-radius: 12px;
+  background:
+    radial-gradient(120% 80% at 18% 0%, rgba(145, 168, 204, 0.075), transparent 62%),
+    repeating-linear-gradient(0deg, transparent 0 23px, rgba(187, 188, 203, 0.045) 23px 24px),
+    repeating-linear-gradient(90deg, transparent 0 23px, rgba(187, 188, 203, 0.045) 23px 24px),
+    rgba(6, 9, 13, 0.62);
+}
+.canvas-empty {
   display: grid;
   place-items: center;
+  min-height: 240px;
+  padding: 28px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.85;
+  color: var(--txt-3);
+}
+.flow {
+  display: flex;
+  flex-direction: column;
+  max-width: 470px;
+  margin: 0 auto;
+}
+.canvas-node {
+  position: relative;
+  padding: 10px 12px;
+  border: 1px solid var(--glass-line-soft);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(30, 37, 49, 0.94), rgba(16, 21, 29, 0.94));
+  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  cursor: grab;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.canvas-node:hover {
+  border-color: rgba(187, 188, 203, 0.26);
+}
+.canvas-node.is-selected {
+  border-color: var(--acc);
+  box-shadow: 0 0 0 1px rgba(145, 168, 204, 0.42), 0 12px 26px rgba(0, 0, 0, 0.42);
+}
+.canvas-node.is-dragging {
+  opacity: 0.4;
+}
+.canvas-node.is-over::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: -6px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--acc);
+  box-shadow: 0 0 8px rgba(145, 168, 204, 0.7);
+}
+.canvas-node__head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.drag-handle {
+  flex: none;
+  color: var(--txt-3);
+  font-size: 13px;
+  letter-spacing: -1px;
+  cursor: grab;
+  user-select: none;
+}
+.node-index {
+  display: grid;
+  place-items: center;
+  flex: none;
   width: 20px;
   height: 20px;
-  flex: none;
   border-radius: 50%;
   background: rgba(145, 168, 204, 0.14);
   color: var(--acc);
-  font-size: 11px;
+  font-size: 10.5px;
 }
-.step-row__name {
+.node-title {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
   flex: 1;
   min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
 }
-.step-row__name b {
+.node-title b {
   font-size: 12.5px;
   font-weight: 620;
   color: var(--txt);
 }
-.step-row__ops {
-  display: flex;
-  gap: 4px;
+.node-title small {
+  font-size: 10.5px;
+  color: var(--txt-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-del {
   flex: none;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt-3);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.node-del:hover {
+  background: var(--sev-bg);
+  color: var(--sev);
+}
+.node-desc {
+  margin: 6px 0 0 29px;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--txt-3);
+}
+.canvas-link {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  height: 26px;
+}
+.canvas-link::before {
+  content: '';
+  width: 1px;
+  height: 100%;
+  background: linear-gradient(180deg, rgba(187, 188, 203, 0.35), rgba(145, 168, 204, 0.55));
+}
+.canvas-link span {
+  position: absolute;
+  bottom: 0;
+  width: 7px;
+  height: 7px;
+  border-right: 1px solid rgba(145, 168, 204, 0.75);
+  border-bottom: 1px solid rgba(145, 168, 204, 0.75);
+  transform: rotate(45deg);
+}
+.inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--glass-line-soft);
+  border-radius: 12px;
+  background: rgba(11, 15, 21, 0.5);
+  max-height: 540px;
+  overflow: auto;
+}
+.inspector__head {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.inspector__head b {
+  display: block;
+  font-size: 12.5px;
+  color: var(--txt);
+}
+.inspector__head small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--txt-3);
+}
+.inspector__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.inspector-empty {
+  display: grid;
+  place-items: center;
+  padding: 30px 14px;
+  text-align: center;
+  font-size: 11.5px;
+  line-height: 1.8;
+  color: var(--txt-3);
+}
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: -4px;
+}
+.preset-chip {
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--txt-2);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.preset-chip:hover {
+  border-color: var(--acc);
+  color: var(--txt);
+}
+.preset-chip.active {
+  border-color: var(--acc);
+  background: rgba(145, 168, 204, 0.16);
+  color: var(--txt);
+}
+.link-btn {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--acc);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.link-btn:hover {
+  color: var(--txt);
 }
 .icon-btn {
   width: 26px;
@@ -1039,41 +1471,10 @@ async function runQuick(): Promise<void> {
   border-color: var(--sev);
   background: var(--sev-bg);
 }
-.step-row__body {
-  padding: 11px;
+.canvas-tools {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.add-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding-top: 4px;
-}
-.add-steps__row {
-  display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
-}
-.add-chip {
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--txt-2);
-  font-size: 11.5px;
-  cursor: pointer;
-  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
-}
-.add-chip:hover {
-  border-color: var(--acc);
-  color: var(--txt);
-  background: rgba(145, 168, 204, 0.1);
-}
-.add-chip.is-disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
 }
 .sample {
   min-height: 120px;
@@ -1254,6 +1655,11 @@ async function runQuick(): Promise<void> {
   line-height: 1.75;
   color: var(--txt-2);
 }
+@media (max-width: 1080px) {
+  .workbench {
+    grid-template-columns: 150px minmax(0, 1fr) 270px;
+  }
+}
 @media (max-width: 860px) {
   .form-grid,
   .diff {
@@ -1261,6 +1667,24 @@ async function runQuick(): Promise<void> {
   }
   .preview__stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .palette {
+    flex-direction: row;
+    flex-wrap: wrap;
+    max-height: none;
+  }
+  .palette__title {
+    width: 100%;
+  }
+  .palette-item {
+    flex: 1 1 140px;
+  }
+  .canvas,
+  .inspector {
+    max-height: none;
   }
 }
 </style>

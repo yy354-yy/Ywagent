@@ -25,6 +25,7 @@ from backend.core.modules.knowledge.pipeline import (
     CLEAN_STEP_NORMALIZE,
     CLEAN_STEP_OCR,
     CLEAN_STEP_REGEX_REPLACE,
+    CLEAN_STEP_SPLIT_SEPARATOR,
     CLEAN_STRATEGY_STRATEGY,
     clean_step_options,
     normalize_clean_config,
@@ -32,8 +33,6 @@ from backend.core.modules.knowledge.pipeline import (
     preview_clean_text,
 )
 from backend.shared.common.errors import ApiError
-
-pytestmark = pytest.mark.usefixtures("kingbase_engine")
 
 RULES = [
     {"type": CLEAN_STEP_NORMALIZE},
@@ -69,12 +68,29 @@ def test_step_options_are_chinese_and_ocr_disabled() -> None:
     opts = {o["type"]: o for o in clean_step_options()}
     assert set(opts) == {
         CLEAN_STEP_NORMALIZE, CLEAN_STEP_HTML_MD, CLEAN_STEP_EXCLUDE_LINES,
-        CLEAN_STEP_REGEX_REPLACE, CLEAN_STEP_LLM_CLEAN, CLEAN_STEP_LLM_SPLIT,
-        CLEAN_STEP_OCR,
+        CLEAN_STEP_REGEX_REPLACE, CLEAN_STEP_SPLIT_SEPARATOR,
+        CLEAN_STEP_LLM_CLEAN, CLEAN_STEP_LLM_SPLIT, CLEAN_STEP_OCR,
     }
+    assert opts[CLEAN_STEP_SPLIT_SEPARATOR]["label"] == "按分隔符分段"
     assert opts[CLEAN_STEP_LLM_SPLIT]["label"] == "大模型语义分段"
     assert opts[CLEAN_STEP_OCR]["disabled"] is True
     assert all(o["label"] != o["type"] for o in opts.values())
+
+
+def test_llm_prompt_defaults_and_variables_exposed() -> None:
+    opts = {o["type"]: o for o in clean_step_options()}
+    clean = opts[CLEAN_STEP_LLM_CLEAN]
+    split = opts[CLEAN_STEP_LLM_SPLIT]
+    assert clean["default_prompt_template"] == "{{text}}"
+    assert clean["default_system_prompt"]
+    assert "{{marker}}" in split["default_system_prompt"]
+    assert "{{marker}}" in split["default_prompt_template"]
+    assert "text" not in clean["prompt_variables"]
+    assert {"max_chars", "instruction"} <= set(clean["prompt_variables"])
+    assert {"target_chars", "marker", "instruction"} <= set(split["prompt_variables"])
+    presets = opts[CLEAN_STEP_SPLIT_SEPARATOR]["separator_presets"]
+    assert len(presets) >= 3
+    assert all(p["label"] and p["value"] for p in presets)
 
 
 @pytest.mark.parametrize("bad", [
@@ -103,6 +119,60 @@ def test_normalize_steps_accepts_and_clamps() -> None:
     assert steps[0]["target_chars"] == 200          # 下限收敛
     assert steps[1]["max_chars"] == 6000            # 上限收敛
     assert steps[2]["is_regex"] is False
+
+
+def test_normalize_separator_step_decodes_escapes() -> None:
+    steps = normalize_clean_steps([
+        {"type": "split_separator", "separator": "\\n\\n", "keep_separator": True},
+    ])
+    assert steps[0]["type"] == CLEAN_STEP_SPLIT_SEPARATOR
+    assert steps[0]["separator"] == "\n\n"
+    assert steps[0]["keep_separator"] is True
+
+
+@pytest.mark.parametrize("sep", ["", "x" * 33])
+def test_normalize_separator_rejects(sep: str) -> None:
+    with pytest.raises(ApiError) as err:
+        normalize_clean_steps([{"type": CLEAN_STEP_SPLIT_SEPARATOR, "separator": sep}])
+    assert err.value.code == "COMMON-0422"
+
+
+def test_normalize_llm_prompt_accepts_custom_template() -> None:
+    steps = normalize_clean_steps([{
+        "type": CLEAN_STEP_LLM_SPLIT,
+        "system_prompt": "请分段，标记是 {{marker}}，目标 {{target_chars}} 字",
+        "prompt_template": "目标长度 {{target_chars}}\n{{marker}}\n---\n{{text}}",
+    }])
+    assert "{{marker}}" in steps[0]["system_prompt"]
+    assert steps[0]["prompt_template"].startswith("目标长度")
+
+
+@pytest.mark.parametrize("step", [
+    {"type": CLEAN_STEP_LLM_CLEAN, "system_prompt": "未知变量 {{unknown}}"},
+    {"type": CLEAN_STEP_LLM_CLEAN, "prompt_template": "没有正文变量"},
+    {"type": CLEAN_STEP_LLM_SPLIT, "prompt_template": "{{text}} 缺少分段标记"},
+    {"type": CLEAN_STEP_LLM_CLEAN, "system_prompt": "x" * 4001},
+])
+def test_normalize_llm_prompt_rejects(step: dict) -> None:
+    with pytest.raises(ApiError) as err:
+        normalize_clean_steps([step])
+    assert err.value.code == "COMMON-0422"
+
+
+def test_preview_split_separator_keeps_marker() -> None:
+    out = preview_clean_text("甲。乙。丙", [
+        {"type": CLEAN_STEP_SPLIT_SEPARATOR, "separator": "。", "keep_separator": True},
+    ])
+    assert out["section_count"] == 3
+    assert out["after"] == "甲。\n\n乙。\n\n丙"
+
+
+def test_preview_split_separator_without_hit_keeps_section() -> None:
+    out = preview_clean_text("没有分隔符", [
+        {"type": CLEAN_STEP_SPLIT_SEPARATOR, "separator": "。"},
+    ])
+    assert out["section_count"] == 1
+    assert out["after"] == "没有分隔符"
 
 
 def test_normalize_clean_config_keeps_strategy_reference() -> None:

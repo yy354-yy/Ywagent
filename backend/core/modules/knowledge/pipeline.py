@@ -193,9 +193,9 @@ def parse_document(doc_type: str, data: bytes) -> list[Section]:
 
 # ---- 文本清洗（parse → chunk 之间的加工步骤；提升切分与检索精度） ----
 
-# 页码/页眉页脚模式
+# 页码/页眉页脚模式（收紧：只匹配带明确页码标记的行，不误删裸数字内容行）
 _PAGE_NO_RE = re.compile(
-    r"^\s*[-—–—]?\s*(?:第\s*\d+\s*页|Page\s*\d+|\d+\s*/\s*\d+|-{0,2}\s*\d+\s*-{0,2})\s*[-—–—]?\s*$")
+    r"^\s*[-—–—]{0,2}\s*(?:第\s*\d+\s*页(?:\s*[,，]\s*共\s*\d+\s*页)?|Page\s+\d+(?:\s+of\s+\d+)?|\d+\s*/\s*\d+)\s*[-—–—]{0,2}\s*$")
 # 连续空白（3+ 空行 → 2 行）
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 # 行内多余空格
@@ -315,16 +315,40 @@ def _apply_exclude_lines(text: str, patterns: list[str]) -> str:
 def clean_section_text(text: str, *, strategy: str = DEFAULT_CLEAN_STRATEGY,
                        custom_rules: list[dict[str, Any]] | None = None,
                        exclude_patterns: list[str] | None = None) -> str:
-    """按策略清洗单个章节文本。"""
+    """按策略清洗单个章节文本。
+
+    保护性跳过（所有策略）：``` 代码块内部（不归一化缩进）、Markdown 表格行
+    （不归一化列对齐空格）、Markdown 标题行（只去行尾空白）。
+    """
     if not text or strategy == CLEAN_STRATEGY_NONE:
         return text
 
     # 基础清洗（所有策略共享，CUSTOM 也包含）
-    t = _INVISIBLE_RE.sub(" ", text)
-    cleaned_lines = []
+    t = _INVISIBLE_RE.sub("", text)  # 不可见字符直接移除（不替换空格，避免词粘连）
+    cleaned_lines: list[str] = []
+    in_code_block = False
     for line in t.splitlines():
+        stripped = line.strip()
+        # 代码块围栏切开关（``` 或 ~~~）
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_code_block = not in_code_block
+            cleaned_lines.append(line.rstrip())
+            continue
+        if in_code_block:
+            # 代码块内部只去行尾空白，保留缩进
+            cleaned_lines.append(line.rstrip())
+            continue
+        # Markdown 表格行：保留列对齐空格
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cleaned_lines.append(line.rstrip())
+            continue
         line = line.rstrip()
+        # 页码行：收紧为必须带上下文标记（"第X页"/"Page X"/"X/Y"），不再误删裸数字
         if _PAGE_NO_RE.match(line):
+            continue
+        # Markdown 标题行只去行尾空白
+        if stripped.startswith("#"):
+            cleaned_lines.append(line)
             continue
         line = _MULTI_SPACE_RE.sub(" ", line)
         cleaned_lines.append(line)
@@ -379,14 +403,15 @@ CLEAN_STEP_NORMALIZE = "NORMALIZE"          # 页码/空白/不可见字符归�
 CLEAN_STEP_HTML_MD = "HTML_MD"              # HTML 残留 + Markdown 链接/图片
 CLEAN_STEP_EXCLUDE_LINES = "EXCLUDE_LINES"  # 删除匹配行
 CLEAN_STEP_REGEX_REPLACE = "REGEX_REPLACE"  # 正则/文本替换
+CLEAN_STEP_SPLIT_SEPARATOR = "SPLIT_SEPARATOR"  # 按自定义分隔符机械分段
 CLEAN_STEP_LLM_CLEAN = "LLM_CLEAN"          # 大模型清洗（去噪/纠错/断行修复）
 CLEAN_STEP_LLM_SPLIT = "LLM_SPLIT"          # 大模型语义分段（插入切分边界）
 CLEAN_STEP_OCR = "OCR"                      # 预留位：OCR 服务尚未接入
 
 CLEAN_STEP_TYPES: tuple[str, ...] = (
     CLEAN_STEP_NORMALIZE, CLEAN_STEP_HTML_MD, CLEAN_STEP_EXCLUDE_LINES,
-    CLEAN_STEP_REGEX_REPLACE, CLEAN_STEP_LLM_CLEAN, CLEAN_STEP_LLM_SPLIT,
-    CLEAN_STEP_OCR,
+    CLEAN_STEP_REGEX_REPLACE, CLEAN_STEP_SPLIT_SEPARATOR, CLEAN_STEP_LLM_CLEAN,
+    CLEAN_STEP_LLM_SPLIT, CLEAN_STEP_OCR,
 )
 
 STEP_LABELS: dict[str, str] = {
@@ -394,10 +419,41 @@ STEP_LABELS: dict[str, str] = {
     CLEAN_STEP_HTML_MD: "HTML/Markdown 清理",
     CLEAN_STEP_EXCLUDE_LINES: "排除指定行",
     CLEAN_STEP_REGEX_REPLACE: "正则/文本替换",
+    CLEAN_STEP_SPLIT_SEPARATOR: "按分隔符分段",
     CLEAN_STEP_LLM_CLEAN: "大模型清洗",
     CLEAN_STEP_LLM_SPLIT: "大模型语义分段",
     CLEAN_STEP_OCR: "OCR 识别（未接入）",
 }
+
+# LLM 步骤的默认提示词（前端通过 /clean-strategies/options 读取，可改可恢复）
+DEFAULT_LLM_CLEAN_SYSTEM = (
+    "你是知识库文本清洗助手。只输出清洗后的正文，不要解释、不要加代码围栏。"
+    "要求：保留章节标题、表格文字、术语与数值；删除页眉页脚、页码、导航、广告、"
+    "水印、乱码与重复行；修复明显的 OCR 断行与多余空格；不要总结、不要改写含义。"
+)
+DEFAULT_LLM_CLEAN_PROMPT = "{{text}}"
+DEFAULT_LLM_SPLIT_SYSTEM = (
+    "你是知识库文本分段助手。请在语义完整、主题切换的位置插入独占一行的标记 "
+    "{{marker}}，不要改动、增删、总结任何其他文字，不要加代码围栏。"
+)
+DEFAULT_LLM_SPLIT_PROMPT = (
+    "请对下面的正文做语义分段：在主题切换处插入独占一行的 {{marker}}；"
+    "不要修改、增删或总结原文。\n\n{{text}}"
+)
+
+CLEAN_SEPARATOR_PRESETS: tuple[dict[str, str], ...] = (
+    {"value": "\n\n", "label": "空行（段落）"},
+    {"value": "\n", "label": "换行"},
+    {"value": "。", "label": "句号"},
+    {"value": "；", "label": "分号"},
+    {"value": "\n---\n", "label": "Markdown 分隔线 ---"},
+)
+
+_PROMPT_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+_LLM_CLEAN_VARS = ("max_chars", "instruction")
+_LLM_SPLIT_VARS = ("target_chars", "marker", "instruction")
+_MAX_PROMPT_CHARS = 4000
+_MAX_SEPARATOR_CHARS = 32
 
 _MAX_CLEAN_STEPS = 20
 _LLM_PIECE_MIN_CHARS = 20
@@ -420,16 +476,64 @@ def clean_step_options() -> list[dict[str, Any]]:
         {"type": CLEAN_STEP_REGEX_REPLACE, "label": STEP_LABELS[CLEAN_STEP_REGEX_REPLACE],
          "description": "按正则或纯文本做替换（如把全角标点统一、删除水印串）",
          "disabled": False},
+        {"type": CLEAN_STEP_SPLIT_SEPARATOR,
+         "label": STEP_LABELS[CLEAN_STEP_SPLIT_SEPARATOR],
+         "description": "按自定义分隔符把长章节切成多段（如空行、换行、句号、---）",
+         "disabled": False,
+         "separator_presets": [dict(p) for p in CLEAN_SEPARATOR_PRESETS]},
         {"type": CLEAN_STEP_LLM_CLEAN, "label": STEP_LABELS[CLEAN_STEP_LLM_CLEAN],
          "description": "调用对话模型清洗正文：去噪声、修复 OCR 断行、统一格式，不改写含义",
-         "disabled": False},
+         "disabled": False,
+         "default_system_prompt": DEFAULT_LLM_CLEAN_SYSTEM,
+         "default_prompt_template": DEFAULT_LLM_CLEAN_PROMPT,
+         "prompt_variables": list(_LLM_CLEAN_VARS)},
         {"type": CLEAN_STEP_LLM_SPLIT, "label": STEP_LABELS[CLEAN_STEP_LLM_SPLIT],
          "description": "调用对话模型在语义完整处插入分段边界，长章节拆成多个语义段后再切分",
-         "disabled": False},
+         "disabled": False,
+         "default_system_prompt": DEFAULT_LLM_SPLIT_SYSTEM,
+         "default_prompt_template": DEFAULT_LLM_SPLIT_PROMPT,
+         "prompt_variables": list(_LLM_SPLIT_VARS)},
         {"type": CLEAN_STEP_OCR, "label": STEP_LABELS[CLEAN_STEP_OCR],
          "description": "扫描件/图片文字识别；平台尚未接入 OCR 服务，当前步骤会被跳过",
          "disabled": True},
     ]
+
+
+def _decode_separator(value: Any) -> str:
+    """把用户输入的 \\n / \\t 等转义还原为真实字符。"""
+    text = str(value or "")
+    return (text.replace("\\r\\n", "\r\n").replace("\\n", "\n")
+            .replace("\\r", "\r").replace("\\t", "\t"))
+
+
+def _prompt_variables(template: str) -> set[str]:
+    return set(_PROMPT_VAR_RE.findall(template or ""))
+
+
+def _validate_prompt(template: Any, allowed: tuple[str, ...], field: str) -> str:
+    """校验提示词长度与变量名；未知变量直接拒绝，避免运行时静默失效。"""
+    text = str(template or "")
+    if len(text) > _MAX_PROMPT_CHARS:
+        raise ApiError("COMMON-0422", details={
+            "field": field, "reason": "too_long", "max": _MAX_PROMPT_CHARS})
+    unknown = sorted(_prompt_variables(text) - set(allowed))
+    if unknown:
+        raise ApiError("COMMON-0422", details={
+            "field": field, "reason": "unknown_variables",
+            "unknown": unknown, "allowed": list(allowed)})
+    return text
+
+
+def _render_prompt(template: str, values: dict[str, Any]) -> str:
+    """渲染 {{text}} / {{marker}} 等变量；未知变量在归一化阶段已拦截。"""
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in values:
+            raise ApiError("COMMON-0422", details={
+                "field": "prompt_template", "reason": f"unknown_variable: {key}"})
+        return str(values[key])
+
+    return _PROMPT_VAR_RE.sub(_replace, template or "")
 
 
 def normalize_clean_steps(raw: Any) -> list[dict[str, Any]]:
@@ -487,10 +591,39 @@ def normalize_clean_steps(raw: Any) -> list[dict[str, Any]]:
             step["pattern"] = pattern
             step["replacement"] = str(item.get("replacement") or "")[:500]
             step["is_regex"] = is_regex
+        elif stype == CLEAN_STEP_SPLIT_SEPARATOR:
+            separator = _decode_separator(item.get("separator"))
+            if not separator:
+                raise ApiError("COMMON-0422", details={
+                    "field": f"{field}.separator", "reason": "empty"})
+            if len(separator) > _MAX_SEPARATOR_CHARS:
+                raise ApiError("COMMON-0422", details={
+                    "field": f"{field}.separator", "reason": "too_long",
+                    "max": _MAX_SEPARATOR_CHARS})
+            step["separator"] = separator
+            step["keep_separator"] = bool(item.get("keep_separator", False))
         elif stype in (CLEAN_STEP_LLM_CLEAN, CLEAN_STEP_LLM_SPLIT):
             route_key = item.get("route_key")
             step["route_key"] = str(route_key).strip()[:64] if route_key else None
             step["instruction"] = str(item.get("instruction") or "")[:1000]
+            allowed = (_LLM_SPLIT_VARS if stype == CLEAN_STEP_LLM_SPLIT
+                       else _LLM_CLEAN_VARS)
+            step["system_prompt"] = _validate_prompt(
+                item.get("system_prompt"), allowed, f"{field}.system_prompt")
+            prompt_template = _validate_prompt(
+                item.get("prompt_template"), allowed + ("text",),
+                f"{field}.prompt_template")
+            variables = _prompt_variables(prompt_template)
+            if prompt_template and "text" not in variables:
+                raise ApiError("COMMON-0422", details={
+                    "field": f"{field}.prompt_template",
+                    "reason": "missing_variable", "variable": "text"})
+            if (stype == CLEAN_STEP_LLM_SPLIT and prompt_template
+                    and "marker" not in variables):
+                raise ApiError("COMMON-0422", details={
+                    "field": f"{field}.prompt_template",
+                    "reason": "missing_variable", "variable": "marker"})
+            step["prompt_template"] = prompt_template
             if stype == CLEAN_STEP_LLM_SPLIT:
                 try:
                     target = int(item.get("target_chars") or 1200)
@@ -539,23 +672,30 @@ def _llm_complete(route_key: str | None, messages: list[dict[str, str]]) -> str:
 def _llm_clean_text(text: str, step: dict[str, Any]) -> str:
     """按 max_chars 分段调用大模型清洗，超短片段原样保留。"""
     max_chars = int(step.get("max_chars") or 3000)
-    system = (
-        "你是知识库文本清洗助手。只输出清洗后的正文，不要解释、不要加代码围栏。"
-        "要求：保留章节标题、表格文字、术语与数值；删除页眉页脚、页码、导航、广告、"
-        "水印、乱码与重复行；修复明显的 OCR 断行与多余空格；不要总结、不要改写含义。"
-    )
     instruction = str(step.get("instruction") or "").strip()
+    system = str(step.get("system_prompt") or "").strip() or DEFAULT_LLM_CLEAN_SYSTEM
     if instruction:
         system = f"{system}\n补充要求：{instruction}"
+    system = _render_prompt(system, {
+        "marker": LLM_SPLIT_MARKER, "max_chars": max_chars,
+        "target_chars": max_chars, "instruction": instruction,
+    })
+    user_template = (str(step.get("prompt_template") or "").strip()
+                     or DEFAULT_LLM_CLEAN_PROMPT)
     pieces = _split_text(text, max_chars, "\n\n", 0) or [text]
     cleaned: list[str] = []
     for piece in pieces:
         if len(piece) < _LLM_PIECE_MIN_CHARS:
             cleaned.append(piece)
             continue
+        user_prompt = _render_prompt(user_template, {
+            "text": piece, "max_chars": max_chars,
+            "target_chars": max_chars, "instruction": instruction,
+            "marker": LLM_SPLIT_MARKER,
+        })
         content = _llm_complete(step.get("route_key"), [
             {"role": "system", "content": system},
-            {"role": "user", "content": piece},
+            {"role": "user", "content": user_prompt},
         ])
         content = _strip_code_fence(content)
         cleaned.append(content or piece)
@@ -573,16 +713,21 @@ def _llm_split_section(sec: Section, step: dict[str, Any]) -> list[Section]:
         return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
                         page_no=sec.page_no)
                 for i, piece in enumerate(_split_text(text, target, "\n\n", 0))]
-    system = (
-        "你是知识库文本分段助手。请在语义完整、主题切换的位置插入独占一行的标记 "
-        f"{LLM_SPLIT_MARKER}，不要改动、增删、总结任何其他文字，不要加代码围栏。"
-    )
     instruction = str(step.get("instruction") or "").strip()
+    system = str(step.get("system_prompt") or "").strip() or DEFAULT_LLM_SPLIT_SYSTEM
     if instruction:
         system = f"{system}\n补充要求：{instruction}"
+    values = {
+        "marker": LLM_SPLIT_MARKER, "target_chars": target,
+        "max_chars": target, "instruction": instruction,
+    }
+    system = _render_prompt(system, values)
+    user_template = (str(step.get("prompt_template") or "").strip()
+                     or DEFAULT_LLM_SPLIT_PROMPT)
+    user_prompt = _render_prompt(user_template, {**values, "text": text})
     content = _strip_code_fence(_llm_complete(step.get("route_key"), [
         {"role": "system", "content": system},
-        {"role": "user", "content": text},
+        {"role": "user", "content": user_prompt},
     ]))
     parts = [p.strip() for p in (content or "").split(LLM_SPLIT_MARKER) if p.strip()]
     if len(parts) <= 1 or sum(len(p) for p in parts) < len(text) * _LLM_SPLIT_KEEP_RATIO:
@@ -631,6 +776,24 @@ def _apply_text_step(text: str, step: dict[str, Any], warnings: list[str],
     return text
 
 
+def _split_sections_by_separator(
+    sec: Section, separator: str, keep_separator: bool,
+) -> list[Section]:
+    """按自定义分隔符机械分段；未命中分隔符时原样返回。"""
+    text = sec.text or ""
+    if not separator or separator not in text:
+        return [sec]
+    parts = text.split(separator)
+    if keep_separator:
+        parts = [p + separator for p in parts[:-1]] + [parts[-1]]
+    parts = [p.strip() for p in parts if p.strip()]
+    if len(parts) <= 1:
+        return [sec]
+    return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
+                    page_no=sec.page_no)
+            for i, piece in enumerate(parts)]
+
+
 def apply_clean_strategy(
     sections: list[Section], steps: Any, *,
     llm_failure_policy: str = LLM_FAILURE_FALLBACK,
@@ -645,6 +808,14 @@ def apply_clean_strategy(
         stype = step["type"]
         if stype == CLEAN_STEP_OCR:
             warnings.append("OCR 步骤尚未接入（平台无 OCR 服务），本次已跳过")
+            continue
+        if stype == CLEAN_STEP_SPLIT_SEPARATOR:
+            nxt: list[Section] = []
+            for sec in current:
+                nxt.extend(_split_sections_by_separator(
+                    sec, str(step.get("separator") or ""),
+                    bool(step.get("keep_separator"))))
+            current = nxt
             continue
         if stype == CLEAN_STEP_LLM_SPLIT:
             nxt: list[Section] = []
@@ -702,6 +873,13 @@ def preview_clean_text(
         try:
             if stype == CLEAN_STEP_OCR:
                 warnings.append("OCR 步骤尚未接入（平台无 OCR 服务），本次已跳过")
+            elif stype == CLEAN_STEP_SPLIT_SEPARATOR:
+                nxt: list[Section] = []
+                for sec in current:
+                    nxt.extend(_split_sections_by_separator(
+                        sec, str(step.get("separator") or ""),
+                        bool(step.get("keep_separator"))))
+                current = nxt
             elif stype == CLEAN_STEP_LLM_SPLIT:
                 nxt: list[Section] = []
                 for sec in current:

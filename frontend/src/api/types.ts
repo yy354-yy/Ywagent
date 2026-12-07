@@ -863,6 +863,7 @@ export type CleanStepType =
   | 'HTML_MD'
   | 'EXCLUDE_LINES'
   | 'REGEX_REPLACE'
+  | 'SPLIT_SEPARATOR'
   | 'LLM_CLEAN'
   | 'LLM_SPLIT'
   | 'OCR'
@@ -875,9 +876,15 @@ export interface CleanStepDto {
   pattern?: string
   replacement?: string
   isRegex?: boolean
+  /** SPLIT_SEPARATOR：自定义分隔符（真实换行/制表符） */
+  separator?: string
+  keepSeparator?: boolean
   /** LLM_CLEAN / LLM_SPLIT：null=平台默认对话路由 */
   routeKey?: string | null
   instruction?: string
+  /** LLM 步骤完整提示词（可自定义，空=后端默认） */
+  systemPrompt?: string
+  promptTemplate?: string
   /** LLM_CLEAN 单次送入模型的最大字符数 */
   maxChars?: number
   /** LLM_SPLIT 目标语义段长度 */
@@ -905,6 +912,12 @@ export interface CleanStepTypeOptionDto {
   label: string
   description: string
   disabled: boolean
+  /** SPLIT_SEPARATOR */
+  separatorPresets?: { value: string; label: string }[]
+  /** LLM 步骤默认提示词（可编辑、可恢复） */
+  defaultSystemPrompt?: string
+  defaultPromptTemplate?: string
+  promptVariables?: string[]
 }
 
 export interface CleanModelRouteOptionDto {
@@ -916,6 +929,7 @@ export interface CleanModelRouteOptionDto {
 
 export interface CleanStrategyOptionsDto {
   stepTypes: CleanStepTypeOptionDto[]
+  separatorPresets: { value: string; label: string }[]
   modelRoutes: CleanModelRouteOptionDto[]
   llmFailurePolicies: { value: string; label: string; desc: string }[]
 }

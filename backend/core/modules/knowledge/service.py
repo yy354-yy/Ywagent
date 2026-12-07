@@ -29,6 +29,7 @@ from backend.core.modules.knowledge.pipeline import (
     ERR_DOC_NOT_FOUND,
     ERR_DOC_STATE,
     CLEAN_STRATEGY_STRATEGY,
+    CLEAN_SEPARATOR_PRESETS,
     LLM_FAILURE_FALLBACK,
     LLM_FAILURE_POLICIES,
     chunk_options,
@@ -460,6 +461,7 @@ class KnowledgeService:
                               "model_name": None, "provider": None}]
         return {
             "step_types": clean_step_options(),
+            "separator_presets": [dict(p) for p in CLEAN_SEPARATOR_PRESETS],
             "model_routes": route_options,
             "llm_failure_policies": [
                 {"value": LLM_FAILURE_FALLBACK, "label": "回退继续（推荐）",
