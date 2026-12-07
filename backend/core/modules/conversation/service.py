@@ -68,6 +68,57 @@ class ConversationService:
                 "page_size": page_size, "total": total}
 
     @transactional()
+    def list_all_conversations(
+        self, page: int, page_size: int, *,
+        user_id: int | None = None, keyword: str | None = None,
+    ) -> dict[str, Any]:
+        """历史会话留存（audit:read）：跨用户列出会话，按最近活跃倒序。
+
+        只读查询，不改变会话归属；user_id / keyword 用于审计筛选。
+        """
+        session = current_session()
+        where: list[str] = []
+        params: dict[str, Any] = {"limit": page_size, "offset": (page - 1) * page_size}
+        if user_id is not None:
+            where.append("s.user_id = :user_id")
+            params["user_id"] = int(user_id)
+        if keyword:
+            where.append("(s.public_id ILIKE :kw OR u.username ILIKE :kw OR u.display_name ILIKE :kw)")
+            params["kw"] = f"%{keyword.strip()}%"
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        rows = session.execute(text(
+            "SELECT s.public_id AS conversation_id, s.user_id, u.username, u.display_name, "
+            "       s.created_at, s.last_active_at, "
+            "       (SELECT count(*) FROM message m WHERE m.session_id = s.session_id) AS message_count "
+            "FROM session_state s LEFT JOIN public.sys_user u ON u.sys_user_id = s.user_id "
+            f"{where_sql} "
+            "ORDER BY COALESCE(s.last_active_at, s.created_at) DESC, s.session_id DESC "
+            "LIMIT :limit OFFSET :offset"
+        ), params).mappings().all()
+        total_sql = (
+            "SELECT count(*) FROM session_state s "
+            "LEFT JOIN public.sys_user u ON u.sys_user_id = s.user_id "
+            f"{where_sql}"
+        )
+        total = session.execute(text(total_sql), params).scalar_one()
+        return {"data": [dict(row) for row in rows], "page": page,
+                "page_size": page_size, "total": total}
+
+    @transactional()
+    def get_conversation_admin(self, conversation_id: str) -> dict[str, Any]:
+        """审计视角读取任意会话（不做归属校验，权限由端点 audit:read 保证）。"""
+        session = current_session()
+        row = session.execute(text(
+            "SELECT s.public_id AS conversation_id, s.user_id, u.username, u.display_name, "
+            "       s.created_at, s.last_active_at "
+            "FROM session_state s LEFT JOIN public.sys_user u ON u.sys_user_id = s.user_id "
+            "WHERE s.public_id = :pid"
+        ), {"pid": conversation_id}).mappings().one_or_none()
+        if row is None:
+            raise ApiError("COMMON-0404", details={"conversation_id": conversation_id})
+        return dict(row)
+
+    @transactional()
     def get_conversation(self, conversation_id: str, user_id: int) -> dict[str, Any]:
         conversation = self._session_row(current_session(), conversation_id)
         if conversation.user_id != user_id:

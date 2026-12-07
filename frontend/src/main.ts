@@ -5,4 +5,5 @@ import { router } from './router'
 import './styles/theme.css'
 import './styles/pearl.css'
 
-createApp(App).use(createPinia()).use(router).mount('#app')
+const app = createApp(App).use(createPinia()).use(router)
+app.mount('#app')

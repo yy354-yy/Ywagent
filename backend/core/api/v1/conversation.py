@@ -5,6 +5,11 @@
 - GET /conversations/{id}/messages            消息（当前用户）
 - GET /conversations/{id}/policy              生效策略（默认 ← 助手发布 ← 会话覆盖）
 - PUT /conversations/{id}/policy              更新会话覆盖（state_revision CAS）
+
+历史会话留存（管理中心 → 历史会话，权限码 audit:read，跨用户只读）：
+- GET /audit/conversations                    跨用户会话列表（按用户/关键词筛选）
+- GET /audit/conversations/{id}               审计视角会话详情 + 生效策略
+- GET /audit/conversations/{id}/messages      审计视角会话消息
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from backend.core.modules.conversation.service import ConversationService
 from backend.shared.security.deps import AuthContext, require_permission
 
 router = APIRouter(prefix="/conversations", tags=["conversation"])
+audit_router = APIRouter(prefix="/audit/conversations", tags=["conversation-audit"])
 
 
 class PolicyOverrideIn(BaseModel):
@@ -78,3 +84,40 @@ def update_policy(
         clear_keys=body.clear_keys, expected_revision=body.expected_revision,
         operator=user.username or "api",
     )}
+
+
+# ---- 历史会话留存（审计只读，跨用户） ---------------------------------------
+@audit_router.get("")
+def list_all_conversations(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    user_id: int | None = Query(default=None, ge=1),
+    keyword: str | None = Query(default=None, max_length=64),
+    user: AuthContext = Depends(require_permission("audit:read")),
+) -> dict:
+    """跨用户会话留存列表；keyword 匹配会话标识 / 用户名 / 显示名。"""
+    return ConversationService().list_all_conversations(
+        page, page_size, user_id=user_id, keyword=keyword)
+
+
+@audit_router.get("/{conversation_id}")
+def get_conversation_audit(
+    conversation_id: str,
+    user: AuthContext = Depends(require_permission("audit:read")),
+) -> dict:
+    """审计视角会话详情（含生效策略），不做归属校验。"""
+    service = ConversationService()
+    return {"data": {
+        "conversation": service.get_conversation_admin(conversation_id),
+        "policy": service.effective_policy(conversation_id),
+    }}
+
+
+@audit_router.get("/{conversation_id}/messages")
+def list_messages_audit(
+    conversation_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    user: AuthContext = Depends(require_permission("audit:read")),
+) -> dict:
+    """审计视角会话消息（只读，不做归属校验）。"""
+    return {"data": ConversationService().list_messages(conversation_id, limit)}

@@ -166,9 +166,9 @@ function unitOf(u: string): string {
   background: var(--warn);
 }
 .concl.is-ok {
-  border-color: rgba(130, 221, 45, 0.3);
-  color: #b6e98a;
-  background: rgba(130, 221, 45, 0.08);
+  border-color: rgba(122, 205, 176, 0.3);
+  color: #a4e0cb;
+  background: rgba(122, 205, 176, 0.08);
 }
 .concl.is-ok i {
   background: var(--ok);
@@ -241,7 +241,7 @@ function unitOf(u: string): string {
   color: #efb95f;
 }
 .txt-ok {
-  color: #b6e98a;
+  color: #a4e0cb;
 }
 .metric-val {
   color: var(--txt);

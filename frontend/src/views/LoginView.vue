@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
   padding: 28px 42px 26px;
   overflow: hidden;
   background:
-    radial-gradient(60% 50% at 18% 8%, rgba(76, 141, 255, 0.12), transparent 62%),
+    radial-gradient(60% 50% at 18% 8%, rgba(145, 168, 204, 0.12), transparent 62%),
     radial-gradient(45% 40% at 78% 92%, rgba(122, 96, 204, 0.1), transparent 64%),
     linear-gradient(160deg, #0d1013, #07090b 70%);
 }
@@ -313,7 +313,7 @@ onBeforeUnmount(() => {
   left: -20%;
   top: -40%;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(76, 141, 255, 0.16), transparent 62%);
+  background: radial-gradient(circle, rgba(145, 168, 204, 0.16), transparent 62%);
   filter: blur(50px);
   animation: login-drift 26s ease-in-out infinite alternate;
 }
@@ -326,7 +326,7 @@ onBeforeUnmount(() => {
   background: radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.22), transparent 42%), linear-gradient(150deg, #20262b, #0b0e10);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(0, 0, 0, 0.6), 0 8px 20px rgba(0, 0, 0, 0.4);
 }
-.brand-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--ok); box-shadow: 0 0 0 4px rgba(130, 221, 45, 0.14), 0 0 12px rgba(130, 221, 45, 0.55); }
+.brand-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--ok); box-shadow: 0 0 0 4px rgba(122, 205, 176, 0.14), 0 0 12px rgba(122, 205, 176, 0.55); }
 .brand-name { font-size: 14px; font-weight: 700; letter-spacing: -0.02em; color: var(--txt); }
 .brand-sub { margin-top: 2px; font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.14em; color: var(--txt-3); }
 
@@ -375,7 +375,7 @@ onBeforeUnmount(() => {
 .is-health .eyebrow { font-size: 10px; }
 .is-health b { font-size: 12px; color: var(--txt); font-weight: 620; }
 .health-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sev); box-shadow: 0 0 0 3px rgba(255, 90, 80, 0.14); }
-.health-dot.is-ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(130, 221, 45, 0.14); }
+.health-dot.is-ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(122, 205, 176, 0.14); }
 .plate-sub { font-family: var(--font-mono); font-size: 12px; color: var(--txt-2); }
 .plate-sub .unit { margin-left: 3px; font-size: 9.5px; color: var(--txt-3); }
 
@@ -393,7 +393,7 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   padding: 40px;
-  background: radial-gradient(70% 60% at 70% 30%, rgba(76, 141, 255, 0.06), transparent 70%), #0a0c0e;
+  background: radial-gradient(70% 60% at 70% 30%, rgba(145, 168, 204, 0.06), transparent 70%), #0a0c0e;
   border-left: 1px solid var(--line);
 }
 .login-card { width: min(384px, 100%); border-radius: 24px; perspective: 900px; }
@@ -411,7 +411,7 @@ onBeforeUnmount(() => {
   color: var(--txt-3);
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
-.input-shell:focus-within { border-color: var(--acc); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.4), 0 0 0 3px rgba(76, 141, 255, 0.16); }
+.input-shell:focus-within { border-color: var(--acc); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.4), 0 0 0 3px rgba(145, 168, 204, 0.16); }
 .input-shell input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--txt); font-size: 13px; }
 .input-shell input::placeholder { color: var(--txt-3); }
 .login-error { display: flex; align-items: center; gap: 7px; padding: 9px 11px; border-radius: 10px; background: var(--sev-bg); color: var(--sev); font-size: 12px; }
@@ -419,7 +419,7 @@ onBeforeUnmount(() => {
 .login-submit {
   display: flex; align-items: center; justify-content: center; gap: 8px;
   width: 100%; height: 42px; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 12px;
-  background: radial-gradient(circle at 18% 0%, rgba(255, 255, 255, 0.2), transparent 46%), linear-gradient(150deg, #3f7bf0, #2457c9);
+  background: radial-gradient(circle at 18% 0%, rgba(255, 255, 255, 0.2), transparent 46%), linear-gradient(150deg, #a8b6cb, #6b7a92);
   color: #fff; font-size: 13px; font-weight: 650;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 24px rgba(48, 105, 230, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }

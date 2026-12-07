@@ -60,8 +60,7 @@ export const router = createRouter({
     },
     {
       path: '/knowledge-sets',
-      name: 'knowledge-sets',
-      component: () => import('@/views/KnowledgeSetsView.vue'),
+      redirect: '/knowledge',
     },
     {
       path: '/assistant-config',

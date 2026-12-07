@@ -1,10 +1,16 @@
 name: ywops
+# 仅依赖组件；应用本身用 systemd 跑（见 deploy/ywops-*.service）。
+# 所有端口/口令都可用环境变量覆盖，默认值与 docs/部署指南.md 一致：
+#   YWOPS_REDIS_PORT / YWOPS_MINIO_PORT / YWOPS_MINIO_CONSOLE_PORT
+#   YWOPS_NEO4J_HTTP_PORT / YWOPS_NEO4J_BOLT_PORT / YWOPS_MILVUS_PORT
+#   YWOPS_MINIO_USER / YWOPS_MINIO_PASSWORD / YWOPS_NEO4J_PASSWORD
+#   YWOPS_PG_PASSWORD / YWOPS_PG_PORT
 services:
   redis:
     image: redis:6-alpine
     container_name: ywops-redis
     command: ["redis-server","--maxmemory","256mb","--maxmemory-policy","noeviction","--appendonly","yes"]
-    ports: ["16379:6379"]
+    ports: ["${YWOPS_REDIS_PORT:-16379}:6379"]
     volumes: ["ywops_redis:/data"]
     mem_limit: 320m
     networks: [ywops]
@@ -14,9 +20,9 @@ services:
     container_name: ywops-minio
     command: ["server","/data","--console-address",":9001"]
     environment:
-      - MINIO_ROOT_USER=ywops
-      - MINIO_ROOT_PASSWORD=ywops-minio-2026
-    ports: ["19000:9000","19001:9001"]
+      - MINIO_ROOT_USER=${YWOPS_MINIO_USER:-ywops}
+      - MINIO_ROOT_PASSWORD=${YWOPS_MINIO_PASSWORD:-ywops-minio-2026}
+    ports: ["${YWOPS_MINIO_PORT:-19000}:9000","${YWOPS_MINIO_CONSOLE_PORT:-19001}:9001"]
     volumes: ["ywops_minio:/data"]
     mem_limit: 384m
     networks: [ywops]
@@ -25,10 +31,10 @@ services:
     image: neo4j:5-community
     container_name: ywops-neo4j
     environment:
-      - NEO4J_AUTH=neo4j/ywops-neo4j-2026
+      - NEO4J_AUTH=neo4j/${YWOPS_NEO4J_PASSWORD:-ywops-neo4j-2026}
       - NEO4J_server_memory_heap_max__size=512m
       - NEO4J_server_memory_pagecache_size=256m
-    ports: ["17474:7474","17687:7687"]
+    ports: ["${YWOPS_NEO4J_HTTP_PORT:-17474}:7474","${YWOPS_NEO4J_BOLT_PORT:-17687}:7687"]
     volumes: ["ywops_neo4j:/data"]
     mem_limit: 900m
     networks: [ywops]
@@ -43,26 +49,48 @@ services:
       - ETCD_CONFIG_PATH=/milvus/configs/embedEtcd.yaml
       - COMMON_STORAGETYPE=remote
       - MINIO_ADDRESS=ywops-minio:9000
-      - MINIO_ACCESSKEYID=ywops
-      - MINIO_SECRETACCESSKEY=ywops-minio-2026
+      - MINIO_ACCESSKEYID=${YWOPS_MINIO_USER:-ywops}
+      - MINIO_SECRETACCESSKEY=${YWOPS_MINIO_PASSWORD:-ywops-minio-2026}
       - MINIO_BUCKETNAME=ywops-milvus
       - MINIO_ROOTPATH=ywops
-      - MINIO_ACCESS_KEY_ID=ywops
-      - MINIO_SECRET_ACCESS_KEY=ywops-minio-2026
+      - MINIO_ACCESS_KEY_ID=${YWOPS_MINIO_USER:-ywops}
+      - MINIO_SECRET_ACCESS_KEY=${YWOPS_MINIO_PASSWORD:-ywops-minio-2026}
       - MINIO_BUCKET_NAME=ywops-milvus
       - MINIO_USE_SSL=false
-    ports: ["19530:19530","19091:9091"]
+    ports: ["${YWOPS_MILVUS_PORT:-19530}:19530","${YWOPS_MILVUS_METRICS_PORT:-19091}:9091"]
     volumes:
       - "ywops_milvus:/var/lib/milvus"
-      - "/opt/ywops/configs/embedEtcd.yaml:/milvus/configs/embedEtcd.yaml:ro"
+      # 仓库自带 docker/configs/embedEtcd.yaml；老部署可用 YWOPS_ETCD_CONFIG 指到自己的文件
+      - "${YWOPS_ETCD_CONFIG:-./configs/embedEtcd.yaml}:/milvus/configs/embedEtcd.yaml:ro"
     mem_limit: 2g
     networks: [ywops]
     depends_on: [minio]
+    restart: unless-stopped
+  # 可选：没有现成 PG/金仓时，用 profile=db 起一个 PostgreSQL 16。
+  #   docker compose -f docker/docker-compose.vm.yml --profile db up -d
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["db"]
+    container_name: ywops-postgres
+    environment:
+      - POSTGRES_USER=${YWOPS_PG_USER:-ywops}
+      - POSTGRES_PASSWORD=${YWOPS_PG_PASSWORD:-ywops-pg-2026}
+      - POSTGRES_DB=${YWOPS_PG_DATABASE:-yw_agent}
+    ports: ["${YWOPS_PG_PORT:-15432}:5432"]
+    volumes: ["ywops_pg:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${YWOPS_PG_USER:-ywops} -d ${YWOPS_PG_DATABASE:-yw_agent}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    mem_limit: 512m
+    networks: [ywops]
     restart: unless-stopped
 volumes:
   ywops_redis: {}
   ywops_minio: {}
   ywops_neo4j: {}
   ywops_milvus: {}
+  ywops_pg: {}
 networks:
   ywops: { driver: bridge }

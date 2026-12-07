@@ -121,8 +121,8 @@ function pick(index: number) {
   background: rgba(226, 163, 54, 0.06);
 }
 .row.pick {
-  border-color: rgba(76, 141, 255, 0.4);
-  background: rgba(76, 141, 255, 0.1);
+  border-color: rgba(145, 168, 204, 0.4);
+  background: rgba(145, 168, 204, 0.1);
 }
 .row:disabled {
   cursor: default;
@@ -191,8 +191,8 @@ function pick(index: number) {
   width: 22px;
   height: 22px;
   border-radius: 7px;
-  background: rgba(76, 141, 255, 0.16);
-  color: #a9c8ff;
+  background: rgba(145, 168, 204, 0.16);
+  color: #cdd8e8;
 }
 .cand-foot {
   margin-top: 8px;

@@ -1,9 +1,17 @@
 <script setup lang="ts">
-/* AI 流式正文：无边框流式排版 + 行内 [n] 引用上标 + 底部来源细线 */
+/* AI 流式正文：Markdown 排版 + 行内 [n] 引用 + 底部来源细线
+ * 普通问答保持正文排版；只有真实结构化数据才由事实卡/工作区承接。 */
 import { computed } from 'vue'
 import type { Citation } from '@/api/types'
+import AgentOrb from './AgentOrb.vue'
+import { renderMarkdown } from '@/utils/markdown'
 
 const props = defineProps<{ text: string; streaming: boolean; citations: Citation[] }>()
+
+const html = computed(() => {
+  const body = renderMarkdown(props.text)
+  return props.streaming ? `${body}<span class="md-cursor" aria-hidden="true"></span>` : body
+})
 
 /* 引用源：按片段去重（同一篇文档会有多条，靠段序号区分），最多显示 8 条；
  * 序号沿用原始位置，保证正文里的 [n] 仍能对上。 */
@@ -35,37 +43,17 @@ function metaOf(c: Citation): string {
   if (c.page) parts.push(`P${c.page}`)
   return parts.join(' · ')
 }
-
-/* 将文本按 [n] 切段，n 渲染为上标 */
-const segments = computed(() => {
-  const out: Array<{ ref: number | null; text: string }> = []
-  const re = /\[(\d+)\]/g
-  let last = 0
-  let m: RegExpExecArray | null
-  while ((m = re.exec(props.text))) {
-    if (m.index > last) out.push({ ref: null, text: props.text.slice(last, m.index) })
-    out.push({ ref: Number(m[1]), text: '' })
-    last = m.index + m[0].length
-  }
-  if (last < props.text.length) out.push({ ref: null, text: props.text.slice(last) })
-  return out
-})
 </script>
 
 <template>
   <div class="ai fade-in">
     <div class="ai-head">
-      <span class="ai-mark" aria-hidden="true">AI</span>
+      <AgentOrb :size="22" :state="props.streaming ? 'streaming' : 'idle'" />
       <span class="ai-name">智能运维助手</span>
       <span v-if="props.streaming" class="ai-live"><i />生成中</span>
     </div>
-    <div class="ai-text">
-      <span v-for="(seg, i) in segments" :key="i">
-        <sup v-if="seg.ref !== null" class="ref">{{ seg.ref }}</sup>
-        <template v-else>{{ seg.text }}</template>
-      </span>
-      <span v-if="props.streaming" class="cursor" />
-    </div>
+    <!-- renderMarkdown 内部已做全量转义，只输出受控标签 -->
+    <div class="ai-text md" v-html="html" />
     <div v-if="uniqueCitations.length" class="srcs">
       <div class="srcs-title">依据 · {{ uniqueCitations.length }} 条</div>
       <div v-for="item in uniqueCitations" :key="item.c.chunk_id ?? item.n" class="src-row">
@@ -87,21 +75,7 @@ const segments = computed(() => {
   display: flex;
   align-items: center;
   gap: 7px;
-  margin-bottom: 7px;
-}
-.ai-mark {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
-  border: 1px solid rgba(76, 141, 255, 0.34);
-  background: rgba(76, 141, 255, 0.12);
-  color: #a9c8ff;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 650;
-  letter-spacing: 0.02em;
+  margin-bottom: 8px;
 }
 .ai-name {
   font-size: 11.5px;
@@ -128,14 +102,159 @@ const segments = computed(() => {
     opacity: 0.25;
   }
 }
-.ai-text {
+
+/* ── Markdown 正文 ─────────────────────────────────────────── */
+.md {
   font-size: 13.5px;
   line-height: 1.86;
   color: var(--txt);
-  white-space: pre-wrap;
   word-break: break-word;
 }
-.ref {
+.md :deep(p) {
+  margin: 0 0 10px;
+}
+.md :deep(p:last-child) {
+  margin-bottom: 0;
+}
+.md :deep(h3),
+.md :deep(h4),
+.md :deep(h5),
+.md :deep(h6) {
+  margin: 18px 0 8px;
+  font-weight: 680;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: var(--txt);
+}
+.md :deep(h3) {
+  font-size: 17px;
+}
+.md :deep(h4) {
+  font-size: 15px;
+}
+.md :deep(h5) {
+  font-size: 13.5px;
+  color: var(--txt-strong);
+}
+.md :deep(h6) {
+  font-size: 12.5px;
+  color: var(--txt-2);
+}
+.md :deep(strong) {
+  font-weight: 680;
+  color: #f2f4f9;
+}
+.md :deep(em) {
+  color: var(--txt-strong);
+}
+.md :deep(a) {
+  color: #b9cbe4;
+  text-decoration: underline;
+  text-decoration-color: rgba(145, 168, 204, 0.4);
+  text-underline-offset: 2px;
+}
+.md :deep(code) {
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(187, 188, 203, 0.14);
+  background: rgba(0, 0, 0, 0.3);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  color: #c9d6e6;
+}
+.md :deep(pre) {
+  position: relative;
+  margin: 12px 0;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid rgba(187, 188, 203, 0.13);
+  background:
+    radial-gradient(100% 80% at 0% 0%, rgba(255, 255, 255, 0.045), transparent 60%),
+    rgba(5, 8, 13, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 22px rgba(0, 0, 0, 0.28);
+  overflow-x: auto;
+}
+.md :deep(pre code) {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #c3cede;
+}
+.md :deep(pre[data-lang])::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 7px;
+  right: 11px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--txt-3);
+}
+.md :deep(ul),
+.md :deep(ol) {
+  margin: 6px 0 12px;
+  padding-left: 20px;
+}
+.md :deep(li) {
+  margin: 4px 0;
+  padding-left: 2px;
+}
+.md :deep(li)::marker {
+  color: rgba(145, 168, 204, 0.7);
+}
+.md :deep(blockquote) {
+  margin: 12px 0;
+  padding: 8px 13px;
+  border-left: 2px solid rgba(145, 168, 204, 0.5);
+  border-radius: 0 8px 8px 0;
+  background: rgba(145, 168, 204, 0.055);
+  color: var(--txt-2);
+}
+.md :deep(hr) {
+  margin: 18px 0;
+  border: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(187, 188, 203, 0.22), transparent);
+}
+.md :deep(.md-table-wrap) {
+  margin: 12px 0;
+  overflow-x: auto;
+  border-radius: 11px;
+  border: 1px solid rgba(187, 188, 203, 0.12);
+  background: rgba(9, 13, 19, 0.55);
+}
+.md :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.md :deep(th) {
+  padding: 8px 12px;
+  text-align: left;
+  font-weight: 640;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--txt-2);
+  background: rgba(255, 255, 255, 0.035);
+  border-bottom: 1px solid rgba(187, 188, 203, 0.13);
+  white-space: nowrap;
+}
+.md :deep(td) {
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(187, 188, 203, 0.07);
+  color: var(--txt);
+  vertical-align: top;
+}
+.md :deep(tr:last-child td) {
+  border-bottom: 0;
+}
+.md :deep(tbody tr:hover td) {
+  background: rgba(255, 255, 255, 0.022);
+}
+.md :deep(.md-ref) {
   display: inline-grid;
   place-items: center;
   min-width: 15px;
@@ -143,18 +262,18 @@ const segments = computed(() => {
   padding: 0 3px;
   margin: 0 1px 0 2px;
   border-radius: 4px;
-  background: rgba(76, 141, 255, 0.16);
-  color: #a9c8ff;
+  background: rgba(145, 168, 204, 0.16);
+  color: #cdd8e8;
   font-family: var(--font-mono);
   font-size: 9.5px;
   line-height: 1;
   vertical-align: 4px;
   cursor: pointer;
 }
-.ref:hover {
-  background: rgba(76, 141, 255, 0.3);
+.md :deep(.md-ref:hover) {
+  background: rgba(145, 168, 204, 0.3);
 }
-.cursor {
+.md :deep(.md-cursor) {
   display: inline-block;
   width: 7px;
   height: 14px;
@@ -190,7 +309,7 @@ const segments = computed(() => {
   padding: 4px 0;
   font-size: 11.5px;
   color: var(--txt-2);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.035);
+  border-bottom: 1px solid rgba(187, 188, 203, 0.045);
 }
 .src-row:last-child {
   border-bottom: 0;
@@ -202,8 +321,8 @@ const segments = computed(() => {
   width: 15px;
   height: 15px;
   border-radius: 4px;
-  background: rgba(76, 141, 255, 0.14);
-  color: #a9c8ff;
+  background: rgba(145, 168, 204, 0.14);
+  color: #cdd8e8;
   font-family: var(--font-mono);
   font-size: 9.5px;
 }

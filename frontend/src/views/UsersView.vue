@@ -377,7 +377,7 @@ async function save(): Promise<void> {
 .chip { padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; background: rgba(255, 255, 255, 0.04); color: var(--txt-2); font: 11px var(--font-mono); }
 .chip.clickable { cursor: pointer; font-family: var(--font-ui); font-size: 11.5px; padding: 5px 11px; transition: border-color 0.18s ease, background 0.18s ease, color 0.18s ease; }
 .chip.clickable:hover { border-color: var(--line-strong); color: var(--txt); }
-.chip.on { border-color: rgba(76, 141, 255, 0.55); background: rgba(76, 141, 255, 0.14); color: #a9c8ff; }
+.chip.on { border-color: rgba(145, 168, 204, 0.55); background: rgba(145, 168, 204, 0.14); color: #cdd8e8; }
 .chip small { color: var(--txt-3); font-size: 9.5px; margin-left: 4px; }
 .mono { font-family: var(--font-mono); font-size: 11px; color: var(--txt-2); }
 .row-actions { display: flex; gap: 6px; align-items: center; }

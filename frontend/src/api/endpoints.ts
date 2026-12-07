@@ -1463,6 +1463,39 @@ export function fetchConversations(page = 1, pageSize = 20): Promise<PageResult<
 export function fetchConversation(id: string): Promise<AdminRow> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`) }
 export function fetchConversationMessages(id: string, limit = 100): Promise<AdminRow[]> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/messages?limit=${limit}`) }
 
+/* ---- 历史会话留存（管理中心 · audit:read，跨用户只读） ---- */
+export interface AuditConversationQuery {
+  page?: number
+  pageSize?: number
+  userId?: number
+  keyword?: string
+}
+
+export function fetchAuditConversations(query: AuditConversationQuery = {}): Promise<PageResult<AdminRow>> {
+  const q = new URLSearchParams()
+  q.set('page', String(query.page ?? 1))
+  q.set('page_size', String(query.pageSize ?? 20))
+  if (query.userId) q.set('user_id', String(query.userId))
+  if (query.keyword?.trim()) q.set('keyword', query.keyword.trim())
+  return request<PageResult<AdminRow>>(`/api/v1/audit/conversations?${q.toString()}`)
+}
+
+export interface AuditConversationDetail {
+  conversation: AdminRow
+  policy: ConversationPolicyViewDto
+}
+
+export function fetchAuditConversation(id: string): Promise<AuditConversationDetail> {
+  return request<AuditConversationDetail>(
+    `/api/v1/audit/conversations/${encodeURIComponent(id)}`, { raw: true })
+}
+
+export function fetchAuditConversationMessages(id: string, limit = 100): Promise<AdminRow[]> {
+  return request<AdminRow[]>(
+    `/api/v1/audit/conversations/${encodeURIComponent(id)}/messages?limit=${limit}`,
+    { raw: true })
+}
+
 /* ---- M2 对话运行（SSE 之外的普通请求） ---- */
 export function fetchRunDetails(id: string): Promise<RunDetails> {
   return request<RunDetails>(`/api/v1/runs/${encodeURIComponent(id)}`, { raw: true })

@@ -3,60 +3,77 @@
    四种玻璃配方 + 近实色阅读面：差别只靠「不透明度 + 模糊 + 饱和度 + 白边强度」
    ============================================================ */
 :root {
+  /* ── 黑珍珠色系（Pearl Noir）────────────────────────────────
+     黑曜石 Obisidian   #080B10   全局基底
+     黑珍珠 Pearl       #181E28   玻璃表面
+     珍珠银 Silver      #BBBCCB   边缘高光
+     雾霭蓝 Mist        #91A8CC   交互强调（低饱和，不再用亮蓝）
+     虹彩紫 Iris        #8980AA   环境反射
+     翡翠绿 Jade        #7ACDB0   健康状态
+     ────────────────────────────────────────────────────────── */
+  --obsidian: #080b10;
+  --pearl: #181e28;
+  --pearl-deep: #10151d;
+  --silver: #bbbccb;
+  --mist: #91a8cc;
+  --iris: #8980aa;
+  --jade: #7acdb0;
+
   /* 中性面（近实色阅读面 + 玻璃浮层分离：表格/正文不再透底，保证可读性） */
-  --bg: #090b0c;
-  --stage: #090b0c;
-  --canvas: #121517;
-  --sidebar: rgba(22, 26, 28, 0.94);
-  --panel: #121517;
-  --panel-2: rgba(255, 255, 255, 0.05);
-  --raised: rgba(255, 255, 255, 0.08);
-  --active: rgba(255, 255, 255, 0.11);
-  --line: rgba(255, 255, 255, 0.07);
-  --line-hi: rgba(255, 255, 255, 0.1);
-  --glass-line: rgba(255, 255, 255, 0.1);
-  --glass-line-soft: rgba(255, 255, 255, 0.07);
+  --bg: var(--obsidian);
+  --stage: var(--obsidian);
+  --canvas: #0d121a;
+  --sidebar: rgba(20, 26, 36, 0.86);
+  --panel: #111722;
+  --panel-2: rgba(255, 255, 255, 0.045);
+  --raised: rgba(255, 255, 255, 0.075);
+  --active: rgba(255, 255, 255, 0.1);
+  --line: rgba(187, 188, 203, 0.09);
+  --line-hi: rgba(187, 188, 203, 0.15);
+  --glass-line: rgba(187, 188, 203, 0.17);
+  --glass-line-soft: rgba(187, 188, 203, 0.1);
 
-  /* 文字（珍珠玻璃墨色四档） */
-  --txt: #eef2f1;
-  --txt-strong: #dfe6f0;
-  --txt-2: #b0babd;
-  --txt-3: #8d979a;
+  /* 文字（珍珠墨色四档，带一点冷银） */
+  --txt: #e9ecf2;
+  --txt-strong: #d8deea;
+  --txt-2: #a7b0c1;
+  --txt-3: #7b8497;
 
-  /* 品牌强调色（珍珠蓝） */
-  --acc: #4c8dff;
-  --acc-2: #4c8dff;
-  --acc-grad: linear-gradient(135deg, #4c8dff 0%, #6aa6ff 100%);
-  --acc-12: rgba(76, 141, 255, 0.16);
+  /* 品牌强调色（雾霭蓝 + 珍珠银金属渐变，不用高饱和亮蓝） */
+  --acc: var(--mist);
+  --acc-2: #b9c6da;
+  --acc-grad: linear-gradient(135deg, #c6ccd9 0%, #93a2b8 48%, #a49ec1 100%);
+  --acc-12: rgba(145, 168, 204, 0.14);
+  --acc-rgb: 145, 168, 204;
 
   /* 语义色（仅业务状态） */
-  --sev: #ff7a71;
-  --sev-bg: rgba(255, 90, 80, 0.16);
-  --warn: #e2a336;
-  --warn-bg: rgba(226, 163, 54, 0.14);
-  --ok: #9be35a;
-  --ok-bg: rgba(130, 221, 45, 0.16);
-  --na: #8d979a;
-  --na-bg: rgba(141, 151, 154, 0.14);
+  --sev: #e5867f;
+  --sev-bg: rgba(229, 134, 127, 0.14);
+  --warn: #d5a866;
+  --warn-bg: rgba(213, 168, 102, 0.13);
+  --ok: var(--jade);
+  --ok-bg: rgba(122, 205, 176, 0.13);
+  --na: #7b8497;
+  --na-bg: rgba(123, 132, 151, 0.14);
 
-  --focus: rgba(76, 141, 255, 0.85);
+  --focus: rgba(145, 168, 204, 0.7);
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
 
-  /* 阴影与内高光（珍珠玻璃三档） */
-  --e1: 0 1px 2px rgba(0, 0, 0, 0.3), 0 5px 14px rgba(0, 0, 0, 0.2);
-  --e2: 0 1px 3px rgba(0, 0, 0, 0.32), 0 12px 30px rgba(0, 0, 0, 0.28);
-  --e3: 0 2px 6px rgba(0, 0, 0, 0.36), 0 22px 50px rgba(0, 0, 0, 0.42);
-  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --edge-strong: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  /* 阴影与内高光（黑珍珠：接触阴影 + 环境阴影 + 银边） */
+  --e1: 0 1px 2px rgba(0, 0, 0, 0.34), 0 6px 18px rgba(0, 0, 0, 0.26);
+  --e2: 0 1px 3px rgba(0, 0, 0, 0.38), 0 14px 34px rgba(0, 0, 0, 0.32);
+  --e3: 0 2px 6px rgba(0, 0, 0, 0.42), 0 26px 58px rgba(0, 0, 0, 0.5);
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --edge-strong: inset 0 1px 0 rgba(255, 255, 255, 0.13), inset 0 0 0 1px rgba(187, 188, 203, 0.04);
 
   /* 液态玻璃材质 token（兼容既有组件引用） */
   --blur: 22px;
-  --glass-bg: rgba(18, 21, 23, 0.92);
-  --glass-border: rgba(255, 255, 255, 0.1);
-  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --glass-bg: rgba(22, 28, 39, 0.82);
+  --glass-border: rgba(187, 188, 203, 0.16);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.11);
   --glass-shadow: var(--e2);
-  --rail-bg: rgba(22, 26, 28, 0.94);
-  --float-bg: rgba(16, 20, 24, 0.92);
+  --rail-bg: rgba(17, 22, 31, 0.78);
+  --float-bg: rgba(20, 26, 36, 0.88);
 
   /* 表格密度（珍珠玻璃口径） */
   --row-h: 48px;
@@ -127,7 +144,7 @@ body {
   z-index: 1;
 }
 
-/* ---------- 环境漫射光（珍珠玻璃：画布上两团极淡静态漫射） ---------- */
+/* ---------- 环境漫射光（黑珍珠：冷银雾霭 + 虹彩紫，越低越好） ---------- */
 body::before {
   content: "";
   position: fixed;
@@ -135,8 +152,9 @@ body::before {
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(900px 620px at 6% -8%, rgba(35, 109, 233, 0.07), transparent 62%),
-    radial-gradient(820px 540px at 102% 108%, rgba(130, 221, 45, 0.05), transparent 62%);
+    radial-gradient(920px 640px at 4% -10%, rgba(145, 168, 204, 0.09), transparent 64%),
+    radial-gradient(760px 560px at 104% 106%, rgba(137, 128, 170, 0.08), transparent 62%),
+    radial-gradient(520px 420px at 72% 16%, rgba(187, 188, 203, 0.035), transparent 70%);
 }
 svg {
   flex: none;
@@ -207,7 +225,7 @@ textarea {
 .btn.pri {
   background: var(--acc);
   border-color: var(--acc);
-  color: #0e1117;
+  color: #0a0e14;
   font-weight: 500;
 }
 .btn.pri:hover {
@@ -308,12 +326,12 @@ textarea {
 /* 品牌渐变主按钮质感（供组件内 .btn.pri / .ui-btn--primary 复用） */
 .btn-glow {
   box-shadow:
-    0 4px 18px rgba(106, 166, 255, 0.35),
+    0 4px 18px rgba(145, 168, 204, 0.26),
     inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 ::selection {
-  background: rgba(106, 166, 255, 0.32);
+  background: rgba(145, 168, 204, 0.3);
   color: var(--txt);
 }
 
@@ -375,7 +393,7 @@ select {
 }
 select option,
 select optgroup {
-  background: #121517;
+  background: #111722;
   color: var(--txt);
 }
 

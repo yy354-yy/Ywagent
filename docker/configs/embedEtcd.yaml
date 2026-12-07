@@ -1,0 +1,8 @@
+# Milvus standalone 内置 etcd 配置（ETCD_USE_EMBED=true 时挂载到
+# /milvus/configs/embedEtcd.yaml）。内容为 Milvus 官方 standalone 模板的等价配置：
+# 内置 etcd 只在容器内使用，listen 全部地址即可；存储配额 4GiB，按 revision 自动压缩。
+listen-client-urls: http://0.0.0.0:2379
+advertise-client-urls: http://0.0.0.0:2379
+quota-backend-bytes: 4294967296
+auto-compaction-mode: revision
+auto-compaction-retention: '1000'

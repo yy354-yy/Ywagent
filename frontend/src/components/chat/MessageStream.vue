@@ -1,11 +1,13 @@
 <script setup lang="ts">
-/* 对话流：按消息 parts 分发到对应形态组件；空态给出真实能力问句 */
+/* 对话流：按消息 parts 分发到对应形态组件；空态给出真实能力问句
+ * 渲染原则：普通问答是 Markdown 正文；只有真实结构化数据（事实卡/候选）才卡片化。 */
 import { computed, nextTick, ref, watch } from 'vue'
 import UserBubble from './UserBubble.vue'
 import FactPanel from './FactPanel.vue'
 import ToolLine from './ToolLine.vue'
 import AiText from './AiText.vue'
 import CandidateList from './CandidateList.vue'
+import AgentOrb from './AgentOrb.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { useSessionStore } from '@/stores/session'
 
@@ -22,6 +24,14 @@ const lastTextLen = computed(() => {
   return last?.parts.reduce((n, p) => n + (p.kind === 'ai' ? p.text.length : 0), 0) ?? 0
 })
 const noticeLen = computed(() => session.runNotice.length)
+
+/** 运行中且还没有任何流式正文：显示球体思考态，而不是空白等待 */
+const thinking = computed(() => {
+  if (session.runStatus !== 'running') return false
+  const last = session.messages.at(-1)
+  const streaming = last?.parts.some((p) => p.kind === 'ai' && p.streaming && p.text.length > 0)
+  return !streaming
+})
 
 watch([() => session.messages.length, lastTextLen, noticeLen], async () => {
   const el = streamEl.value
@@ -42,8 +52,8 @@ const SUGGESTIONS = [
 </script>
 
 <template>
-  <div ref="streamEl" class="stream" role="log" aria-live="polite">
-    <div class="stream-body">
+  <div ref="streamEl" class="stream" :class="{ 'is-empty': !session.messages.length }" role="log" aria-live="polite">
+    <div class="stream-body" :class="{ 'is-empty': !session.messages.length }">
       <template v-if="session.messages.length">
         <template v-for="msg in session.messages" :key="msg.id">
           <template v-for="(part, i) in msg.parts" :key="i">
@@ -65,14 +75,20 @@ const SUGGESTIONS = [
             />
           </template>
         </template>
+
+        <div v-if="thinking" class="thinking" role="status">
+          <AgentOrb :size="20" state="thinking" />
+          <span>正在检索证据并组织回答…</span>
+        </div>
+
         <p v-if="session.runNotice" role="status" class="run-notice" :class="session.runNoticeTone">
           {{ session.runNotice }}
         </p>
       </template>
 
       <div v-else class="empty">
-        <div class="empty-mark" aria-hidden="true"><AppIcon name="sparkle" :size="20" /></div>
-        <div class="empty-eyebrow">智能运维助手</div>
+        <AgentOrb :size="72" state="idle" class="empty-orb" />
+        <div class="empty-eyebrow">PEARL OPS · 智能运维助手</div>
         <h2 class="empty-title">从一个问题开始</h2>
         <p class="empty-desc">
           回答依据来自你已授权的知识库、事件记录与数据库只读工具。问题越具体，证据链越完整。
@@ -82,7 +98,7 @@ const SUGGESTIONS = [
             v-for="item in SUGGESTIONS"
             :key="item.text"
             type="button"
-            class="suggest-item"
+            class="suggest-item lift"
             @click="emit('suggest', item.text)"
           >
             <span class="si-ico"><AppIcon :name="item.icon" :size="15" /></span>
@@ -93,7 +109,6 @@ const SUGGESTIONS = [
             <AppIcon class="si-arrow" name="chevronRight" :size="13" />
           </button>
         </div>
-        <p class="empty-foot">不构造无来源的指标与结论；工具不可用时如实说明缺什么。</p>
       </div>
     </div>
   </div>
@@ -104,16 +119,26 @@ const SUGGESTIONS = [
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 22px 26px 8px;
+  padding: 26px 26px 150px;
   overscroll-behavior: contain;
+}
+.stream.is-empty {
+  padding-bottom: 8px;
 }
 .stream-body {
   display: flex;
   flex-direction: column;
   gap: 18px;
   width: 100%;
-  max-width: 860px;
+  max-width: 880px;
   min-height: 100%;
+  margin: 0 auto;
+}
+.stream-body.is-empty {
+  justify-content: flex-start;
+  padding-top: clamp(8px, 3vh, 40px);
+}
+.stream-body.is-empty .empty {
   margin: 0 auto;
 }
 .run-notice {
@@ -133,81 +158,109 @@ const SUGGESTIONS = [
   color: var(--sev);
 }
 
+/* 思考态：球体 + 一句话，不伪造进度百分比 */
+.thinking {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--txt-3);
+  font-size: 12px;
+  animation: thinking-in 0.35s var(--ease-premium) both;
+}
+@keyframes thinking-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /* 空态 */
 .empty {
   margin: auto;
   width: 100%;
-  max-width: 640px;
-  padding: 24px 0 40px;
+  max-width: 660px;
+  padding: 0;
   text-align: center;
 }
-.empty-mark {
-  width: 46px;
-  height: 46px;
-  margin: 0 auto 16px;
-  display: grid;
-  place-items: center;
-  border-radius: 15px;
-  border: 1px solid var(--glass-line);
-  background: linear-gradient(150deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.03));
-  box-shadow: var(--e1), var(--edge-strong);
-  color: #a9c8ff;
+.empty-orb {
+  margin-bottom: 14px;
+  animation: orb-in 0.6s var(--ease-premium) both;
+}
+@keyframes orb-in {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 .empty-eyebrow {
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: 0.2em;
+  font-size: 10px;
+  letter-spacing: 0.22em;
   text-transform: uppercase;
   color: var(--txt-3);
 }
 .empty-title {
-  margin-top: 8px;
-  font-size: 27px;
-  font-weight: 720;
+  margin-top: 6px;
+  font-size: 30px;
+  font-weight: 700;
   letter-spacing: -0.035em;
   color: var(--txt);
 }
 .empty-desc {
-  max-width: 460px;
-  margin: 9px auto 0;
+  max-width: 470px;
+  margin: 8px auto 0;
   font-size: 12.5px;
-  line-height: 1.7;
+  line-height: 1.72;
   color: var(--txt-2);
 }
 .suggest {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
-  margin-top: 24px;
+  margin-top: 14px;
   text-align: left;
 }
 .suggest-item {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 58px;
+  min-height: 56px;
   padding: 10px 12px;
-  border-radius: 13px;
-  border: 1px solid var(--glass-line-soft);
-  background: rgba(255, 255, 255, 0.028);
-  box-shadow: var(--edge);
+  border-radius: 14px;
+  border: 1px solid rgba(187, 188, 203, 0.15);
+  background:
+    radial-gradient(120% 100% at 10% 0%, rgba(255, 255, 255, 0.07), transparent 60%),
+    linear-gradient(155deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.012));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 10px 26px rgba(0, 0, 0, 0.26);
+  backdrop-filter: blur(18px) saturate(1.12);
+  -webkit-backdrop-filter: blur(18px) saturate(1.12);
   text-align: left;
-  transition: border-color 0.22s ease, background 0.22s ease, transform 0.22s var(--ease-premium);
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s var(--ease-premium);
 }
 .suggest-item:hover {
-  border-color: rgba(76, 141, 255, 0.34);
-  background: rgba(76, 141, 255, 0.08);
+  border-color: rgba(145, 168, 204, 0.34);
+  background: rgba(145, 168, 204, 0.075);
   transform: translateY(-1px);
 }
 .si-ico {
   flex: none;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   display: grid;
   place-items: center;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: rgba(0, 0, 0, 0.22);
+  border-radius: 10px;
+  border: 1px solid rgba(187, 188, 203, 0.12);
+  background: rgba(0, 0, 0, 0.24);
   color: var(--txt-2);
 }
 .si-body {
@@ -231,14 +284,10 @@ const SUGGESTIONS = [
   flex: none;
   margin-left: auto;
   color: var(--txt-3);
+  transition: color 0.18s ease;
 }
 .suggest-item:hover .si-arrow {
   color: var(--acc);
-}
-.empty-foot {
-  margin-top: 20px;
-  font-size: 11px;
-  color: var(--txt-3);
 }
 @media (max-width: 980px) {
   .suggest {
@@ -247,10 +296,15 @@ const SUGGESTIONS = [
 }
 @media (max-width: 900px) {
   .stream {
-    padding: 16px 14px 6px;
+    padding: 18px 14px 6px;
   }
   .empty-title {
-    font-size: 23px;
+    font-size: 25px;
+  }
+}
+@media (max-height: 800px) {
+  .suggest {
+    display: none;
   }
 }
 </style>

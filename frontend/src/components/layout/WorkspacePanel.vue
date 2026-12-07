@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /* 运行工作区：只渲染本轮真实数据（事实卡 / 运行节点 / 引用）
  * 没有数据时显示诚实空态，不构造规则版本、分析进度或置信度。 */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
+import AgentOrb from '@/components/chat/AgentOrb.vue'
 import { useSessionStore } from '@/stores/session'
 import type { Citation } from '@/api/types'
 import {
@@ -45,6 +46,13 @@ const citations = computed<Citation[]>(() => {
 const nodes = computed(() => session.runNodes)
 const doneNodes = computed(() => nodes.value.filter((n) => ['SUCCESS', 'SUCCEEDED', 'FAILED', 'SKIPPED'].includes(n.status)).length)
 
+/* 打开工作区时落到有内容的那一页，避免先看到空态 */
+watch([fact, citations, nodes], () => {
+  if (tab.value !== 'analysis' || fact.value) return
+  if (citations.value.length) tab.value = 'sources'
+  else if (nodes.value.length) tab.value = 'run'
+}, { immediate: true })
+
 const verdictTone = (c?: string | null) => {
   const k = (c ?? '').toUpperCase()
   if (k === 'CONFIRMED') return 'sev'
@@ -81,6 +89,7 @@ const chip = computed(() => ({
 <template>
   <aside class="work m-rail" aria-label="运行工作区">
     <header class="work-head">
+      <AgentOrb :size="20" :state="session.runStatus === 'running' ? 'thinking' : 'idle'" />
       <div class="wh-title">
         <span class="wh-kicker">WORKSPACE</span>
         <span class="wh-name">运行工作区</span>
@@ -218,13 +227,17 @@ const chip = computed(() => ({
 
 <style scoped>
 .work {
-  width: 360px;
+  width: 100%;
+  height: 100%;
   flex: none;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border-left: 1px solid var(--line);
-  background: rgba(14, 18, 21, 0.72);
+  background:
+    radial-gradient(120% 50% at 0% 0%, rgba(145, 168, 204, 0.06), transparent 60%),
+    linear-gradient(180deg, rgba(18, 24, 34, 0.78), rgba(10, 14, 21, 0.86));
+  backdrop-filter: blur(28px) saturate(1.1);
+  -webkit-backdrop-filter: blur(28px) saturate(1.1);
 }
 .work-head {
   flex: none;
@@ -335,7 +348,7 @@ const chip = computed(() => ({
 }
 .wt.on::after {
   background: var(--acc);
-  box-shadow: 0 0 10px rgba(76, 141, 255, 0.5);
+  box-shadow: 0 0 10px rgba(145, 168, 204, 0.5);
 }
 .wt em {
   font-family: var(--font-mono);
@@ -377,8 +390,8 @@ const chip = computed(() => ({
   background: rgba(226, 163, 54, 0.07);
 }
 .verdict.is-ok {
-  border-color: rgba(130, 221, 45, 0.26);
-  background: rgba(130, 221, 45, 0.06);
+  border-color: rgba(122, 205, 176, 0.26);
+  background: rgba(122, 205, 176, 0.06);
 }
 .vd-main {
   display: flex;
@@ -443,8 +456,8 @@ const chip = computed(() => ({
   font-size: 9.5px;
 }
 .tag.ok {
-  background: rgba(130, 221, 45, 0.1);
-  color: #b6e98a;
+  background: rgba(122, 205, 176, 0.1);
+  color: #a4e0cb;
 }
 .tag.miss {
   background: rgba(226, 163, 54, 0.1);
@@ -558,7 +571,7 @@ const chip = computed(() => ({
   color: var(--txt-3);
 }
 .node-st.ok {
-  color: #b6e98a;
+  color: #a4e0cb;
 }
 .node-st.run {
   color: #efb95f;
@@ -589,8 +602,8 @@ const chip = computed(() => ({
   width: 17px;
   height: 17px;
   border-radius: 5px;
-  background: rgba(76, 141, 255, 0.14);
-  color: #a9c8ff;
+  background: rgba(145, 168, 204, 0.14);
+  color: #cdd8e8;
   font-family: var(--font-mono);
   font-size: 9.5px;
 }
@@ -633,10 +646,5 @@ const chip = computed(() => ({
 .none-state span {
   font-size: 10.5px;
   line-height: 1.6;
-}
-@media (max-width: 1280px) {
-  .work {
-    width: 320px;
-  }
 }
 </style>

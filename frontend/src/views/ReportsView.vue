@@ -316,8 +316,8 @@ function fmtValue(r: ReportResultDto | null): string {
 }
 .metric-card:hover,
 .metric-card.on {
-  border-color: rgba(76, 141, 255, 0.5);
-  background: rgba(76, 141, 255, 0.06);
+  border-color: rgba(145, 168, 204, 0.5);
+  background: rgba(145, 168, 204, 0.06);
 }
 .metric-head {
   display: flex;

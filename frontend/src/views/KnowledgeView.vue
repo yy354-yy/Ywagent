@@ -3,7 +3,7 @@
  * Wiki 同步源（新建·编辑·启停·同步）/ 已复核案例入库。
  * 后端：core/api/v1/knowledge.py + core/modules/knowledge/service.py */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { ApiClientError } from '@/api/client'
+import { ApiClientError, snakeToCamel } from '@/api/client'
 import { useToastStore } from '@/stores/toast'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
@@ -15,12 +15,14 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import {
   DOC_STATUS_LABELS,
+  DOC_TYPE_LABELS,
   KNOWLEDGE_GRADE_LABELS,
   KNOWLEDGE_GRADE_OPTIONS,
   KNOWLEDGE_STATUS_LABELS,
   labelOf,
 } from '@/utils/labels'
 import {
+  addKnowledgeSetMember,
   createKnowledgeSet,
   createWikiSource,
   deleteKnowledgeSet,
@@ -31,10 +33,13 @@ import {
   fetchDocumentChunkConfig,
   fetchDocumentChunkGroups,
   fetchKnowledgeDocuments,
+  fetchKnowledgeSetMembers,
+  fetchKnowledgeSetPolicyFields,
   fetchKnowledgeSets,
   fetchWikiSources,
   ingestReviewCase,
   fetchReviewCases,
+  removeKnowledgeSetMember,
   republishKnowledgeDocument,
   reprocessKnowledgeDocument,
   searchKnowledge,
@@ -56,6 +61,8 @@ import type {
   KnowledgeDocumentRowDto,
   KnowledgeSearchResultDto,
   KnowledgeSetDto,
+  KnowledgeSetMemberDto,
+  KnowledgeSetPolicyFieldDto,
   ReviewCaseDto,
   WikiSourceDto,
 } from '@/api/types'
@@ -216,12 +223,100 @@ const ksOptions = computed(() =>
   })),
 )
 
-/* ---------- 知识库目录（knowledge_set：分类/分级 + 整库授权） ---------- */
+/* ---------- 知识库目录（knowledge_set：分类/分级 + 检索策略 + 成员挂载） ----------
+ * 知识集已并入本页：一个知识库 = 一类资料目录，检索策略按库生效，成员是该库挂载的文档版本；
+ * 授权仍按整库在「服务授权」勾选。 */
+type KsTab = 'basic' | 'policy' | 'members'
 const ksOpen = ref(false)
+const ksTab = ref<KsTab>('basic')
 const ksEditing = ref<KnowledgeSetDto | null>(null)
 const ksSaving = ref(false)
 const ksError = ref('')
-const ksForm = reactive({ name: '', category: '', grade: 'INTERNAL' })
+const ksForm = reactive({
+  name: '',
+  category: '',
+  grade: 'INTERNAL',
+  status: 'ACTIVE' as 'ACTIVE' | 'DISABLED',
+})
+
+/* 检索策略字段目录由后端下发（service.RETRIEVER_POLICY_FIELDS），前端只做展示与校验提示。 */
+const KS_POLICY_LABELS: Record<string, string> = {
+  vector_top_k: '向量召回条数',
+  keyword_top_k: '关键词召回条数',
+  rrf_k: 'RRF 融合参数 k',
+  rerank_enabled: '启用重排',
+  rerank_top_n: '重排保留条数',
+  min_score: '最低相关度',
+  parent_expand: '父段扩展上下文',
+  budget_tokens: '上下文预算 tokens',
+  exact_enabled: '精确匹配通道',
+  ef: '向量检索 ef',
+}
+const KS_POLICY_GROUPS: { title: string; hint: string; keys: string[] }[] = [
+  {
+    title: '召回通道',
+    hint: '向量/关键词各取前 K 条，再按 RRF 融合；精确匹配用于编号类查询',
+    keys: ['vector_top_k', 'keyword_top_k', 'rrf_k', 'exact_enabled'],
+  },
+  {
+    title: '重排与阈值',
+    hint: '开启重排后对候选再排序；最低相关度过低的片段会被丢弃',
+    keys: ['rerank_enabled', 'rerank_top_n', 'min_score'],
+  },
+  {
+    title: '上下文与索引',
+    hint: '父块扩展补全上下文；预算 tokens 控制送入模型的上限',
+    keys: ['parent_expand', 'budget_tokens', 'ef'],
+  },
+]
+const ksPolicyFields = ref<KnowledgeSetPolicyFieldDto[]>([])
+const ksPolicy = reactive<Record<string, number | boolean>>({})
+
+const ksPolicyFieldMap = computed(() => {
+  const map = new Map<string, KnowledgeSetPolicyFieldDto>()
+  for (const f of ksPolicyFields.value) map.set(f.key, f)
+  return map
+})
+const ksPolicyGroups = computed(() =>
+  KS_POLICY_GROUPS.map((g) => ({
+    ...g,
+    fields: g.keys.map((k) => ksPolicyFieldMap.value.get(k)).filter(Boolean) as KnowledgeSetPolicyFieldDto[],
+  })).filter((g) => g.fields.length > 0),
+)
+
+async function ensureKsPolicyFields(): Promise<void> {
+  if (ksPolicyFields.value.length) return
+  try {
+    ksPolicyFields.value = await fetchKnowledgeSetPolicyFields()
+  } catch {
+    ksPolicyFields.value = []
+  }
+}
+
+/** 策略配置回读：响应体已 camelCase，既要认 snake 键也要认 camel 键，避免把非默认值当默认覆盖。 */
+function policyRawValue(cfg: Record<string, unknown> | undefined, key: string): unknown {
+  if (!cfg) return undefined
+  if (cfg[key] !== undefined) return cfg[key]
+  return cfg[snakeToCamel(key)]
+}
+
+function initKsPolicy(base?: Record<string, unknown>): void {
+  for (const key of Object.keys(ksPolicy)) delete ksPolicy[key]
+  for (const f of ksPolicyFields.value) {
+    const raw = policyRawValue(base, f.key)
+    if (f.type === 'bool') ksPolicy[f.key] = typeof raw === 'boolean' ? raw : Boolean(f.default)
+    else ksPolicy[f.key] = typeof raw === 'number' ? raw : Number(f.default)
+  }
+}
+
+function setKsPolicyNumber(key: string, event: Event): void {
+  const raw = Number((event.target as HTMLInputElement).value)
+  ksPolicy[key] = Number.isFinite(raw) ? raw : 0
+}
+
+function setKsPolicyBool(key: string, event: Event): void {
+  ksPolicy[key] = (event.target as HTMLInputElement).checked
+}
 
 function selectKs(id: number | null): void {
   activeKsId.value = id
@@ -230,22 +325,39 @@ function selectKs(id: number | null): void {
   void loadDocs()
 }
 
-function openKsCreate(): void {
+async function openKsCreate(): Promise<void> {
   ksEditing.value = null
-  Object.assign(ksForm, { name: '', category: '', grade: 'INTERNAL' })
+  ksTab.value = 'basic'
+  Object.assign(ksForm, { name: '', category: '', grade: 'INTERNAL', status: 'ACTIVE' })
   ksError.value = ''
+  await ensureKsPolicyFields()
+  initKsPolicy()
   ksOpen.value = true
 }
 
-function openKsEdit(s: KnowledgeSetDto): void {
+async function openKsEdit(s: KnowledgeSetDto): Promise<void> {
   ksEditing.value = s
+  ksTab.value = 'basic'
   Object.assign(ksForm, {
     name: s.name,
     category: s.category ?? '',
     grade: s.grade ?? 'INTERNAL',
+    status: s.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
   })
   ksError.value = ''
+  await ensureKsPolicyFields()
+  initKsPolicy(s.retrieverConfig)
   ksOpen.value = true
+}
+
+async function openKsMembers(s: KnowledgeSetDto): Promise<void> {
+  await openKsEdit(s)
+  await switchKsTab('members')
+}
+
+async function switchKsTab(tab: KsTab): Promise<void> {
+  ksTab.value = tab
+  if (tab === 'members' && ksEditing.value) await loadMembers()
 }
 
 async function saveKs(): Promise<void> {
@@ -262,6 +374,8 @@ async function saveKs(): Promise<void> {
         name,
         category: ksForm.category.trim() || null,
         grade: ksForm.grade,
+        retrieverConfig: { ...ksPolicy },
+        status: ksForm.status,
         expectedRevision: ksEditing.value.revision,
       })
       toast.success(`知识库「${name}」已更新`)
@@ -270,6 +384,7 @@ async function saveKs(): Promise<void> {
         name,
         category: ksForm.category.trim() || null,
         grade: ksForm.grade,
+        retrieverConfig: { ...ksPolicy },
       })
       toast.success(`知识库「${created.name}」已创建，并已为你授予整库访问权限`)
       activeKsId.value = created.ksId
@@ -283,6 +398,93 @@ async function saveKs(): Promise<void> {
   } finally {
     ksSaving.value = false
   }
+}
+
+/* ---------- 成员文档：挂载 / 移除（只改归属，不动文档与向量） ---------- */
+const members = ref<KnowledgeSetMemberDto[]>([])
+const memberDocs = ref<KnowledgeDocumentRowDto[]>([])
+const memberLoading = ref(false)
+const memberError = ref('')
+const pickedVersion = ref('')
+const addingMember = ref(false)
+
+const memberColumns: TableColumn[] = [
+  { key: 'title', title: '文档' },
+  { key: 'docType', title: '类型', width: '80px' },
+  { key: 'version', title: '版本', width: '64px', mono: true },
+  { key: 'versionStatus', title: '版本状态', width: '110px' },
+  { key: 'publishedAt', title: '发布时间', width: '160px', mono: true },
+  { key: 'actions', title: '操作', width: '90px' },
+]
+
+const availableDocs = computed(() => {
+  const used = new Set(members.value.map((m) => m.documentVersionId))
+  return memberDocs.value.filter((d) => !used.has(d.docVersionId))
+})
+
+async function loadMembers(): Promise<void> {
+  if (!ksEditing.value) return
+  memberLoading.value = true
+  memberError.value = ''
+  try {
+    const [rows, pageRes] = await Promise.all([
+      fetchKnowledgeSetMembers(Number(ksEditing.value.ksId)),
+      fetchKnowledgeDocuments({ page: 1, pageSize: 200 }),
+    ])
+    members.value = rows
+    memberDocs.value = pageRes.items
+  } catch (e) {
+    memberError.value = message(e, '成员文档加载失败')
+  } finally {
+    memberLoading.value = false
+  }
+}
+
+async function addMember(): Promise<void> {
+  if (!ksEditing.value || !pickedVersion.value) return
+  addingMember.value = true
+  memberError.value = ''
+  try {
+    await addKnowledgeSetMember(Number(ksEditing.value.ksId), Number(pickedVersion.value))
+    toast.success('文档已挂载到该知识库')
+    pickedVersion.value = ''
+    await loadMembers()
+    await loadSets()
+    await loadDocs()
+  } catch (e) {
+    memberError.value = message(e, '挂载失败')
+  } finally {
+    addingMember.value = false
+  }
+}
+
+async function removeMember(row: KnowledgeSetMemberDto): Promise<void> {
+  if (!ksEditing.value) return
+  if (!window.confirm(`从知识库移除「${row.title}」？仅解除归属，不下架文档、不删向量。`)) return
+  memberError.value = ''
+  try {
+    await removeKnowledgeSetMember(Number(ksEditing.value.ksId), row.documentVersionId)
+    toast.success('已从知识库移除（文档与向量不变）')
+    await loadMembers()
+    await loadSets()
+    await loadDocs()
+  } catch (e) {
+    memberError.value = message(e, '移除失败')
+  }
+}
+
+function ksRefText(s: KnowledgeSetDto): string {
+  const parts: string[] = []
+  if (s.assistantRefCount) parts.push(`智能体引用 ${s.assistantRefCount}`)
+  if (s.wikiRefCount) parts.push(`Wiki 同步源 ${s.wikiRefCount}`)
+  return parts.length ? parts.join(' · ') : '未被引用'
+}
+
+function ksPolicySummary(s: KnowledgeSetDto): string {
+  const cfg = s.retrieverConfig as Record<string, unknown> | undefined
+  const v = policyRawValue(cfg, 'vector_top_k') ?? '—'
+  const k = policyRawValue(cfg, 'keyword_top_k') ?? '—'
+  return `向量 ${v} / 关键词 ${k} · ${policyRawValue(cfg, 'rerank_enabled') ? '重排开' : '重排关'}`
 }
 
 function ksNames(ids?: number[]): string {
@@ -958,7 +1160,7 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
         <h1 class="page-title">知识库配置</h1>
         <p class="page-desc">
           按资料类型建库（如「运维手册」「故障案例」「制度规范」），文档上传时归入对应知识库；
-          检索测试与服务授权都以整个知识库为单位。
+          每个库可单独配置检索策略、挂载成员文档，检索测试与服务授权都以整个知识库为单位。
         </p>
       </div>
       <div class="head-actions">
@@ -1002,6 +1204,7 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
           </span>
           <span class="ks-count mono">{{ s.documentCount ?? s.memberCount ?? 0 }} 篇</span>
           <span class="ks-actions">
+            <span class="ks-act" role="button" tabindex="0" @click.stop="openKsMembers(s)" @keydown.enter.stop="openKsMembers(s)">成员</span>
             <span class="ks-act" role="button" tabindex="0" @click.stop="openKsEdit(s)" @keydown.enter.stop="openKsEdit(s)">编辑</span>
             <span class="ks-act danger" role="button" tabindex="0" @click.stop="removeKs(s)" @keydown.enter.stop="removeKs(s)">删除</span>
           </span>
@@ -1206,36 +1409,163 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
       </BaseTable>
     </section>
 
-    <!-- 新建 / 编辑知识库 -->
+    <!-- 新建 / 编辑知识库：基础信息 · 检索策略 · 成员文档（知识集能力已并入） -->
     <BaseDrawer
       v-model:open="ksOpen"
-      :title="ksEditing ? `编辑知识库 · ${ksEditing.name}` : '新建知识库'"
-      :width="460"
+      :title="ksEditing ? `知识库配置 · ${ksEditing.name}` : '新建知识库'"
+      :width="840"
     >
-      <div class="form">
-        <BaseInput v-model="ksForm.name" label="知识库名称" placeholder="如：运维手册" />
-        <BaseInput
-          v-model="ksForm.category"
-          label="分类（可选）"
-          placeholder="如：运维手册 / 故障案例 / 制度规范"
-        />
-        <label class="field-inline">
-          <span class="label">分级</span>
-          <select v-model="ksForm.grade">
-            <option v-for="g in KNOWLEDGE_GRADE_OPTIONS" :key="g.value" :value="g.value">
-              {{ g.label }}
-            </option>
-          </select>
-        </label>
-        <p class="hint">
-          分级只用于标注与筛选；谁能在检索/问答时使用哪个知识库，到「服务授权」按整库勾选。
-          新建后创建者会自动获得该库的数据授权。
-        </p>
-        <p v-if="ksError" class="err" role="alert">{{ ksError }}</p>
+      <div class="ks-drawer">
+        <nav class="ks-tabs" role="tablist">
+          <button type="button" :class="{ on: ksTab === 'basic' }" @click="switchKsTab('basic')">
+            基础信息
+          </button>
+          <button type="button" :class="{ on: ksTab === 'policy' }" @click="switchKsTab('policy')">
+            检索策略
+          </button>
+          <button
+            v-if="ksEditing"
+            type="button"
+            :class="{ on: ksTab === 'members' }"
+            @click="switchKsTab('members')"
+          >
+            成员文档 <span class="tab-count">{{ ksEditing.documentCount ?? ksEditing.memberCount ?? 0 }}</span>
+          </button>
+        </nav>
+
+        <section v-if="ksTab === 'basic'" class="form">
+          <BaseInput v-model="ksForm.name" label="知识库名称" placeholder="如：运维手册" />
+          <BaseInput
+            v-model="ksForm.category"
+            label="分类（可选）"
+            placeholder="如：运维手册 / 故障案例 / 制度规范"
+          />
+          <label class="field-inline">
+            <span class="label">分级</span>
+            <select v-model="ksForm.grade">
+              <option v-for="g in KNOWLEDGE_GRADE_OPTIONS" :key="g.value" :value="g.value">
+                {{ g.label }}
+              </option>
+            </select>
+          </label>
+          <label v-if="ksEditing" class="field-inline">
+            <span class="label">状态</span>
+            <select v-model="ksForm.status">
+              <option value="ACTIVE">启用</option>
+              <option value="DISABLED">停用（被智能体引用时不允许）</option>
+            </select>
+          </label>
+          <p v-if="ksEditing" class="hint">
+            引用情况：{{ ksRefText(ksEditing) }}；当前策略：{{ ksPolicySummary(ksEditing) }}。
+          </p>
+          <p class="hint">
+            分级只用于标注与筛选；谁能在检索/问答时使用哪个知识库，到「服务授权」按整库勾选。
+            新建后创建者会自动获得该库的数据授权。
+          </p>
+          <p v-if="ksError" class="err" role="alert">{{ ksError }}</p>
+        </section>
+
+        <section v-else-if="ksTab === 'policy'" class="form">
+          <p class="hint">
+            检索策略按知识库整体生效：问答、检索测试和 Wiki 同步入库都使用这里的召回与重排参数；
+            字段来自后端策略目录，保存时只提交白名单内的键。
+          </p>
+          <section v-for="group in ksPolicyGroups" :key="group.title" class="policy-group">
+            <header>
+              <strong>{{ group.title }}</strong>
+              <span>{{ group.hint }}</span>
+            </header>
+            <div class="policy-grid">
+              <template v-for="f in group.fields" :key="f.key">
+                <label v-if="f.type === 'bool'" class="policy-item switch">
+                  <span class="policy-label">{{ KS_POLICY_LABELS[f.key] ?? f.key }}</span>
+                  <span class="switch-row">
+                    <input
+                      type="checkbox"
+                      :checked="Boolean(ksPolicy[f.key])"
+                      @change="setKsPolicyBool(f.key, $event)"
+                    />
+                    <em>{{ ksPolicy[f.key] ? '开启' : '关闭' }}</em>
+                  </span>
+                </label>
+                <label v-else class="policy-item">
+                  <span class="policy-label">{{ KS_POLICY_LABELS[f.key] ?? f.key }}</span>
+                  <span class="number-row">
+                    <input
+                      type="number"
+                      :value="Number(ksPolicy[f.key])"
+                      :min="f.min ?? undefined"
+                      :max="f.max ?? undefined"
+                      :step="f.type === 'float' ? 0.05 : 1"
+                      @input="setKsPolicyNumber(f.key, $event)"
+                    />
+                    <em v-if="f.min != null || f.max != null">{{ f.min }} ~ {{ f.max }}</em>
+                  </span>
+                </label>
+              </template>
+            </div>
+          </section>
+          <p v-if="!ksPolicyGroups.length" class="hint">
+            策略字段目录暂不可用，保存时保留当前策略不变。
+          </p>
+          <p v-if="ksError" class="err" role="alert">{{ ksError }}</p>
+        </section>
+
+        <section v-else class="members-tab">
+          <p class="hint">
+            挂载只决定“哪些文档版本属于这个知识库”；检索、问答与服务授权都按整库生效。
+            移除只解除归属，文档、分段和向量都不变。
+          </p>
+          <div class="add-row">
+            <label class="select-field grow">
+              <span>挂载文档版本</span>
+              <select v-model="pickedVersion">
+                <option value="">选择文档</option>
+                <option v-for="d in availableDocs" :key="d.docVersionId" :value="String(d.docVersionId)">
+                  {{ d.title }}（{{ labelOf(DOC_TYPE_LABELS, d.docType) }} · v{{ d.version }} ·
+                  {{ labelOf(DOC_STATUS_LABELS, d.versionStatus) }}）
+                </option>
+              </select>
+            </label>
+            <BaseButton
+              type="primary"
+              :loading="addingMember"
+              :disabled="!pickedVersion"
+              @click="addMember"
+            >
+              挂载
+            </BaseButton>
+            <BaseButton @click="loadMembers">刷新</BaseButton>
+          </div>
+          <p v-if="memberLoading" class="hint">加载中…</p>
+          <p v-if="memberError" class="err" role="alert">{{ memberError }}</p>
+          <EmptyState v-if="!memberLoading && !members.length" text="该知识库还没有成员文档，可从上方选择文档挂载" />
+          <BaseTable
+            v-else
+            :columns="memberColumns"
+            :rows="members"
+            :loading="memberLoading"
+            row-key="memberId"
+          >
+            <template #cell-versionStatus="{ value }">
+              <StatusTag :tone="tone(String(value))" :text="labelOf(DOC_STATUS_LABELS, value)" />
+            </template>
+            <template #cell-publishedAt="{ value }">
+              <span class="mono">{{ fmt(value as string | null) }}</span>
+            </template>
+            <template #cell-actions="{ row }">
+              <BaseButton type="danger" @click.stop="removeMember(row as KnowledgeSetMemberDto)">
+                移除
+              </BaseButton>
+            </template>
+          </BaseTable>
+        </section>
       </div>
       <template #footer>
-        <BaseButton @click="ksOpen = false">取消</BaseButton>
-        <BaseButton type="primary" :loading="ksSaving" @click="saveKs">保存</BaseButton>
+        <BaseButton @click="ksOpen = false">{{ ksTab === 'members' ? '关闭' : '取消' }}</BaseButton>
+        <BaseButton v-if="ksTab !== 'members'" type="primary" :loading="ksSaving" @click="saveKs">
+          {{ ksEditing ? '保存修改' : '创建' }}
+        </BaseButton>
       </template>
     </BaseDrawer>
 
@@ -1796,13 +2126,13 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
   transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s var(--ease-premium);
 }
 .ks-card:hover {
-  border-color: rgba(76, 141, 255, 0.34);
-  background: rgba(76, 141, 255, 0.07);
+  border-color: rgba(145, 168, 204, 0.34);
+  background: rgba(145, 168, 204, 0.07);
   transform: translateY(-1px);
 }
 .ks-card.on {
-  border-color: rgba(76, 141, 255, 0.5);
-  background: linear-gradient(150deg, rgba(76, 141, 255, 0.17), rgba(76, 141, 255, 0.06));
+  border-color: rgba(145, 168, 204, 0.5);
+  background: linear-gradient(150deg, rgba(145, 168, 204, 0.17), rgba(145, 168, 204, 0.06));
   box-shadow: var(--edge-strong), 0 8px 20px rgba(48, 105, 230, 0.18);
 }
 .ks-name {
@@ -1976,9 +2306,9 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
   font-size: 10.5px;
 }
 .wizard-steps li.on {
-  border-color: rgba(76, 141, 255, 0.5);
+  border-color: rgba(145, 168, 204, 0.5);
   color: var(--txt);
-  background: rgba(76, 141, 255, 0.08);
+  background: rgba(145, 168, 204, 0.08);
 }
 .wizard-steps li.on b {
   background: var(--acc);
@@ -2012,9 +2342,9 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
   color: var(--txt);
 }
 .mode-card.on {
-  border-color: rgba(76, 141, 255, 0.55);
-  background: rgba(76, 141, 255, 0.09);
-  box-shadow: 0 0 0 2px rgba(76, 141, 255, 0.12);
+  border-color: rgba(145, 168, 204, 0.55);
+  background: rgba(145, 168, 204, 0.09);
+  box-shadow: 0 0 0 2px rgba(145, 168, 204, 0.12);
 }
 .grid-2 {
   display: grid;
@@ -2240,5 +2570,164 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
 .pager-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+/* ---------- 知识库配置抽屉（基础信息 / 检索策略 / 成员文档） ---------- */
+.ks-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.ks-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(0, 0, 0, 0.2);
+}
+.ks-tabs button {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--txt-3);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+.ks-tabs button:hover {
+  color: var(--txt);
+  background: rgba(255, 255, 255, 0.05);
+}
+.ks-tabs button.on {
+  color: var(--txt);
+  background: rgba(145, 168, 204, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(145, 168, 204, 0.28);
+}
+.tab-count {
+  display: inline-block;
+  min-width: 18px;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--txt-3);
+  font: 10px/16px var(--font-mono);
+  text-align: center;
+}
+.select-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.select-field > span {
+  color: var(--txt-3);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+.select-field select {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.24);
+  color: var(--txt);
+  font-size: 12.5px;
+}
+.select-field.grow {
+  flex: 1;
+}
+.policy-group {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.policy-group > header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 12px;
+  background: var(--panel-2);
+}
+.policy-group > header strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--txt);
+}
+.policy-group > header span {
+  color: var(--txt-3);
+  font-size: 11.5px;
+}
+.policy-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 18px;
+  padding: 12px 14px;
+}
+.policy-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 30px;
+}
+.policy-label {
+  color: var(--txt-2);
+  font-size: 12px;
+}
+.number-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.number-row input {
+  width: 96px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--txt);
+  font-size: 12.5px;
+}
+.number-row em {
+  color: var(--txt-3);
+  font-size: 11px;
+  font-style: normal;
+}
+.switch-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.switch-row input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--acc);
+}
+.switch-row em {
+  color: var(--txt-3);
+  font-size: 11.5px;
+  font-style: normal;
+}
+.members-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.add-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .policy-grid {
+    grid-template-columns: 1fr;
+  }
+  .add-row {
+    flex-wrap: wrap;
+  }
 }
 </style>

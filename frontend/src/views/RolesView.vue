@@ -424,7 +424,7 @@ async function savePerms(): Promise<void> {
 .toolbar { display: flex; align-items: center; gap: 12px; }
 .total { color: var(--txt-3); font-size: 11.5px; font-family: var(--font-mono); }
 .tag { padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--txt-3); font-size: 10.5px; }
-.tag.builtin { border-color: rgba(76, 141, 255, 0.4); color: #a9c8ff; background: rgba(76, 141, 255, 0.08); }
+.tag.builtin { border-color: rgba(145, 168, 204, 0.4); color: #cdd8e8; background: rgba(145, 168, 204, 0.08); }
 .ops { display: inline-flex; gap: 6px; }
 .form { display: flex; flex-direction: column; gap: 16px; }
 .form-sec {

@@ -44,44 +44,53 @@ const userChip = ref<HTMLElement | null>(null)
 const userPop = ref<HTMLElement | null>(null)
 
 const STORE_KEY = 'ywagent.nav.zone'
-const zone = ref<Zone>((localStorage.getItem(STORE_KEY) as Zone) === 'manage' ? 'manage' : 'workspace')
 
-const homeItem: NavItem = { label: '新建对话', to: '/', icon: 'plus', routes: ['chat'] }
+/* 工作空间只放“新建对话”；历史会话作为留存日志放进管理中心（系统管理）。 */
 const workspace: NavItem[] = [
-  { label: '历史对话', to: '/conversations', icon: 'history', routes: ['conversations'] },
+  { label: '新建对话', to: '/', icon: 'plus', routes: ['chat'] },
+]
+
+const runtimeItems: NavItem[] = [
   { label: '事件中心', to: '/incidents', icon: 'alert', routes: ['incident-list', 'incident-detail'] },
   { label: '工单列表', to: '/tickets', icon: 'send', routes: ['tickets'] },
   { label: '任务中心', to: '/jobs', icon: 'git', routes: ['jobs'] },
+  { label: '风险预测', to: '/risk', icon: 'activity', routes: ['risk'] },
+]
+const knowledgeItems: NavItem[] = [
   { label: '知识库', to: '/knowledge', icon: 'doc', routes: ['knowledge'] },
   { label: '模型配置', to: '/models', icon: 'brain', routes: ['models'] },
+  { label: '智能体配置', to: '/assistant-config', icon: 'send', routes: ['assistant-config'] },
 ]
-
-const systemConfig: NavItem[] = [
-  { label: '用户管理', to: '/system-admin/users', icon: 'users', routes: ['system-admin-users'] },
-  { label: '组织管理', to: '/system-admin/organizations', icon: 'node', routes: ['system-admin-organizations'] },
-  { label: '角色与权限', to: '/system-admin/roles', icon: 'key', routes: ['system-admin-roles'] },
-  { label: '操作日志', to: '/system-admin/audit-logs', icon: 'history', routes: ['system-admin-audit-logs'] },
-  { label: '菜单管理', to: '/system-admin/menus', icon: 'table', routes: ['system-admin-menus'] },
-]
-const generalConfig: NavItem[] = [
+const dataItems: NavItem[] = [
   { label: '数据库管理', to: '/datasources', icon: 'server', routes: ['datasources'] },
   { label: '探针管理', to: '/probes', icon: 'probe', routes: ['probes'] },
   { label: '资产管理', to: '/assets', icon: 'node', routes: ['assets'] },
   { label: '图谱管理', to: '/graph-config', icon: 'topo', routes: ['graph-config'] },
   { label: '容器管理', to: '/containers', icon: 'box', routes: ['containers'] },
-  { label: '知识库配置', to: '/knowledge', icon: 'doc', routes: ['knowledge'] },
-  { label: '模型配置', to: '/models', icon: 'brain', routes: ['models'] },
-  { label: '风险预测', to: '/risk', icon: 'activity', routes: ['risk'] },
   { label: '接口管理', to: '/interfaces', icon: 'key', routes: ['interfaces'] },
 ]
-const businessConfig: NavItem[] = [
+const businessItems: NavItem[] = [
   { label: '规则构建', to: '/rules', icon: 'git', routes: ['rules'] },
   { label: '图谱构建', to: '/topology', icon: 'topo', routes: ['topology'] },
-  { label: '知识集构建', to: '/knowledge-sets', icon: 'sliders', routes: ['knowledge-sets'] },
   { label: '服务授权', to: '/service-authorization', icon: 'shield', routes: ['service-authorization'] },
-  { label: '智能体配置', to: '/assistant-config', icon: 'send', routes: ['assistant-config'] },
 ]
-const allItems = [homeItem, ...workspace, ...systemConfig, ...generalConfig, ...businessConfig]
+const systemItems: NavItem[] = [
+  { label: '用户管理', to: '/system-admin/users', icon: 'users', routes: ['system-admin-users'] },
+  { label: '组织管理', to: '/system-admin/organizations', icon: 'node', routes: ['system-admin-organizations'] },
+  { label: '角色与权限', to: '/system-admin/roles', icon: 'key', routes: ['system-admin-roles'] },
+  { label: '历史会话', to: '/conversations', icon: 'history', routes: ['conversations'] },
+  { label: '操作日志', to: '/system-admin/audit-logs', icon: 'history', routes: ['system-admin-audit-logs'] },
+  { label: '菜单管理', to: '/system-admin/menus', icon: 'table', routes: ['system-admin-menus'] },
+]
+const manageItems: NavItem[] = [
+  ...runtimeItems, ...knowledgeItems, ...dataItems, ...businessItems, ...systemItems,
+]
+const allItems = [...workspace, ...manageItems]
+
+const routeName = computed(() => String(route.name ?? ''))
+const routePath = computed(() => route.path)
+const isWorkspaceRoute = computed(() => routePath.value === '/')
+const zone = ref<Zone>(isWorkspaceRoute.value ? 'workspace' : 'manage')
 
 const allowedRoutes = ref<Set<string> | null>(null)
 function visible(items: NavItem[]): NavItem[] {
@@ -91,25 +100,22 @@ function visible(items: NavItem[]): NavItem[] {
 }
 const groups = computed(() => {
   if (zone.value === 'workspace') {
-    return [{ key: 'work', label: '工作空间', items: visible(workspace) }]
+    return [{ key: 'work', label: '', items: visible(workspace) }]
   }
   return [
-    { key: 'system', label: '系统配置', items: visible(systemConfig) },
-    { key: 'general', label: '通用配置', items: visible(generalConfig) },
-    { key: 'business', label: '业务配置', items: visible(businessConfig) },
-  ]
+    { key: 'runtime', label: '运行与处置', items: visible(runtimeItems) },
+    { key: 'knowledge', label: '知识与智能', items: visible(knowledgeItems) },
+    { key: 'data', label: '数据与资产', items: visible(dataItems) },
+    { key: 'business', label: '业务配置', items: visible(businessItems) },
+    { key: 'system', label: '系统管理', items: visible(systemItems) },
+  ].filter((g) => g.items.length > 0)
 })
 
-const routeName = computed(() => String(route.name ?? ''))
-const currentItem = computed(() => allItems.find((item) => item.routes.includes(routeName.value)))
+const currentItem = computed(() =>
+  allItems.find((item) => item.to === routePath.value || item.routes.includes(routeName.value)),
+)
 const pageTitle = computed(() => currentItem.value?.label ?? (route.meta.title as string | undefined) ?? '智能运维助手')
-const groupLabel = computed(() => {
-  if (workspace.some((i) => i.routes.includes(routeName.value))) return '工作空间'
-  if (systemConfig.some((i) => i.routes.includes(routeName.value))) return '系统配置'
-  if (generalConfig.some((i) => i.routes.includes(routeName.value))) return '通用配置'
-  if (businessConfig.some((i) => i.routes.includes(routeName.value))) return '业务配置'
-  return String(route.meta.group ?? '')
-})
+const groupLabel = computed(() => (zone.value === 'manage' ? '管理中心' : '工作空间'))
 const statusText = computed(() => ({
   idle: '空闲',
   running: '分析中',
@@ -120,18 +126,25 @@ const statusText = computed(() => ({
 const isActive = (item: NavItem) => item.routes.includes(routeName.value)
 
 function syncThumb(instant = false) {
-  const target = routeName.value === 'chat'
-    ? null
-    : navEl.value?.querySelector<HTMLElement>('.nav-item.is-active') ?? null
+  const target = navEl.value?.querySelector<HTMLElement>('.nav-item.is-active') ?? null
   if (thumb.value) thumb.value.style.opacity = target ? '1' : '0'
   slideThumb(thumb.value, target, 'y', instant)
 }
 
 function setZone(next: Zone) {
-  if (zone.value === next) return
-  zone.value = next
-  localStorage.setItem(STORE_KEY, next)
-  nextTick(() => syncThumb())
+  if (zone.value !== next) {
+    zone.value = next
+    localStorage.setItem(STORE_KEY, next)
+    nextTick(() => syncThumb())
+  }
+  if (next === 'workspace') {
+    if (!isWorkspaceRoute.value) go('/')
+    return
+  }
+  if (isWorkspaceRoute.value) {
+    const first = visible(manageItems)[0]
+    if (first) go(first.to)
+  }
 }
 
 function go(path: string) {
@@ -216,10 +229,15 @@ function toggleRail() {
   nextTick(() => syncThumb(true))
 }
 
-watch(routeName, () => {
+watch(routePath, () => {
+  const target: Zone = isWorkspaceRoute.value ? 'workspace' : 'manage'
+  if (zone.value !== target) {
+    zone.value = target
+    localStorage.setItem(STORE_KEY, target)
+  }
   mobileOpen.value = false
   nextTick(() => { syncThumb(); contentEl.value?.scrollTo({ top: 0 }) })
-})
+}, { immediate: true })
 watch(zone, () => nextTick(() => syncThumb(true)))
 
 onMounted(() => {
@@ -232,7 +250,11 @@ onMounted(() => {
   nextTick(() => syncThumb(true))
   if (!auth.me) void auth.fetchMe()
   void fetchMenuNav()
-    .then((rows) => { allowedRoutes.value = new Set(rows.map((r) => String(r.route))); nextTick(() => syncThumb(true)) })
+    .then((rows) => {
+      /* “新建对话”没有独立菜单行，始终对登录用户可见；其余按后端权限过滤。 */
+      allowedRoutes.value = new Set(['/', ...rows.map((r) => String(r.route))])
+      nextTick(() => syncThumb(true))
+    })
     .catch(() => { allowedRoutes.value = null })
 })
 onBeforeUnmount(() => {
@@ -256,21 +278,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="zone-switch" role="tablist" aria-label="导航分区">
-          <button type="button" role="tab" :aria-selected="zone === 'workspace'" :class="{ 'is-on': zone === 'workspace' }" @click="setZone('workspace')">工作空间</button>
-          <button type="button" role="tab" :aria-selected="zone === 'manage'" :class="{ 'is-on': zone === 'manage' }" @click="setZone('manage')">管理中心</button>
-        </div>
-
         <nav ref="navEl" class="rail-nav">
           <span v-show="!!currentItem" ref="thumb" class="nav-thumb" aria-hidden="true" />
 
-          <button v-if="zone === 'workspace'" type="button" class="new-chat" :class="{ 'is-on': routeName === 'chat' }" title="新建对话" @click="newConversation">
-            <AppIcon class="nav-ico" name="plus" :size="16" />
-            <span>新建对话</span>
-          </button>
-
           <div v-for="group in groups" :key="group.key" class="nav-group">
-            <div class="nav-group-title">{{ group.label }}</div>
+            <div v-if="group.label" class="nav-group-title">{{ group.label }}</div>
             <div class="nav-list">
               <router-link
                 v-for="item in group.items"
@@ -289,6 +301,10 @@ onBeforeUnmount(() => {
         </nav>
 
         <div class="rail-foot">
+          <button type="button" class="zone-toggle" @click="setZone(zone === 'workspace' ? 'manage' : 'workspace')">
+            <AppIcon :name="zone === 'workspace' ? 'dashboard' : 'plus'" :size="16" />
+            <span>{{ zone === 'workspace' ? '管理中心' : '返回对话' }}</span>
+          </button>
           <div class="rail-user">
             <span class="avatar">{{ (auth.me?.displayName || auth.me?.username || '管').slice(0, 1) }}</span>
             <span class="meta">
@@ -306,7 +322,7 @@ onBeforeUnmount(() => {
           <button class="icon-btn" type="button" title="切换导航" @click="toggleRail">
             <AppIcon name="dashboard" :size="16" />
           </button>
-          <div class="crumbs" aria-label="当前位置">
+          <div v-if="!isWorkspaceRoute" class="crumbs" aria-label="当前位置">
             <span v-if="groupLabel">{{ groupLabel }}</span>
             <AppIcon v-if="groupLabel" class="crumb-sep" name="chevronRight" :size="11" />
             <span class="crumb-current">{{ pageTitle }}</span>
@@ -317,10 +333,9 @@ onBeforeUnmount(() => {
             <span class="cmd-text">搜索菜单</span>
             <span class="kbd">Ctrl K</span>
           </button>
-          <div class="run-chip" :class="`is-${session.runStatus}`">
+          <div v-if="!isWorkspaceRoute" class="run-chip" :class="`is-${session.runStatus}`">
             <span class="dot" />
             <span>{{ statusText }}</span>
-            <span v-if="session.runId" class="rid">{{ session.runId.slice(-8) }}</span>
           </div>
           <button ref="userChip" type="button" class="user-chip" aria-haspopup="menu" :aria-expanded="userMenuOpen" @click="toggleUserMenu">
             <span class="avatar">{{ (auth.me?.displayName || auth.me?.username || '管').slice(0, 1) }}</span>
@@ -395,3 +410,41 @@ onBeforeUnmount(() => {
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+/* 外壳只负责排版；材质、光影、配色全部来自 pearl.css（避免旧样式覆盖黑珍珠） */
+.app-frame {
+  display: grid;
+  height: 100dvh;
+  min-height: 0;
+}
+.zone-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(187, 188, 203, 0.14);
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.015));
+  color: var(--txt-2);
+  font-size: 12px;
+  font-weight: 560;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: color 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+}
+.zone-toggle:hover {
+  color: var(--txt);
+  border-color: rgba(145, 168, 204, 0.3);
+  background: rgba(145, 168, 204, 0.08);
+}
+.rail-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 125;
+  background: rgba(3, 5, 8, 0.58);
+  backdrop-filter: blur(3px);
+}
+</style>

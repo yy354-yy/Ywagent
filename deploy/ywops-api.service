@@ -1,0 +1,32 @@
+[Unit]
+Description=Ywagent API (uvicorn)
+Documentation=file:/opt/ywops/docs/部署指南.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ywops
+Group=ywops
+WorkingDirectory=/opt/ywops
+EnvironmentFile=/opt/ywops/.env
+# 只监听回环，由 nginx 反代；不要把 8000 直接暴露到内网
+ExecStart=/opt/ywops/.venv/bin/python -m uvicorn --factory backend.app:create_app \
+    --host 127.0.0.1 --port 8000 --proxy-headers \
+    --forwarded-allow-ips=127.0.0.1 --log-level info
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGINT
+StandardOutput=append:/opt/ywops/logs/api.log
+StandardError=append:/opt/ywops/logs/api.log
+
+# 加固：系统盘只读，仅日志目录可写
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ywops/logs
+
+[Install]
+WantedBy=multi-user.target

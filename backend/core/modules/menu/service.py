@@ -47,9 +47,9 @@ class SysMenu(MenuBase):
 
 # 与前端 AppShell 静态导航一一对应；新增页面时同步登记。
 MENU_REGISTRY: tuple[dict[str, Any], ...] = (
-    {"code": "conversations", "group_code": "dialogue", "label": "历史对话",
-     "route": "/conversations", "icon": "history", "sort_order": 10,
-     "required_permission": "agent:chat"},
+    {"code": "conversations", "group_code": "system", "label": "历史会话",
+     "route": "/conversations", "icon": "history", "sort_order": 45,
+     "required_permission": "audit:read"},
     {"code": "incidents", "group_code": "runtime", "label": "事件中心",
      "route": "/incidents", "icon": "alert", "sort_order": 10,
      "required_permission": "incident:read"},
@@ -107,9 +107,6 @@ MENU_REGISTRY: tuple[dict[str, Any], ...] = (
     {"code": "topology", "group_code": "business", "label": "图谱构建",
      "route": "/topology", "icon": "topo", "sort_order": 20,
      "required_permission": "topology:read"},
-    {"code": "knowledge-sets", "group_code": "business", "label": "知识集构建",
-     "route": "/knowledge-sets", "icon": "doc", "sort_order": 30,
-     "required_permission": "knowledge:read"},
     {"code": "service-authorization", "group_code": "business", "label": "服务授权",
      "route": "/service-authorization", "icon": "key", "sort_order": 40,
      "required_permission": "authorization:manage"},
@@ -136,11 +133,20 @@ class MenuService:
         }
 
     # 已撤除的菜单：随版本升级清掉旧库里残留的行（只列明确下线的 code）。
-    RETIRED_MENU_CODES: tuple[str, ...] = ("sql-templates", "conversation-config")
+    RETIRED_MENU_CODES: tuple[str, ...] = ("sql-templates", "conversation-config", "knowledge-sets")
 
     # 已改名但保留的菜单：仅当库里仍是旧默认文案时同步，避免覆盖运营手工改名。
     RENAMED_MENU_LABELS: dict[str, tuple[str, str]] = {
         "assistant-config": ("智能体发布", "智能体配置"),
+    }
+
+    # 菜单归属迁移（v2.0）：历史会话从「对话」移到「系统管理」并改用审计只读权限。
+    # 仅当库中行仍是旧默认值时才同步，避免覆盖运营手工改名/改权限。
+    LEGACY_MENU_DEFAULTS: dict[str, tuple[dict[str, Any], ...]] = {
+        "conversations": (
+            {"group_code": "dialogue", "label": "历史对话",
+             "required_permission": "agent:chat"},
+        ),
     }
 
     @staticmethod
@@ -167,12 +173,34 @@ class MenuService:
                 row.updated_at = utcnow()
                 row.updated_by = "system"
                 renamed = True
+        migrated = False
+        for item in MENU_REGISTRY:
+            legacy_list = MenuService.LEGACY_MENU_DEFAULTS.get(item["code"])
+            if not legacy_list or item["code"] not in existing:
+                continue
+            row = session.execute(
+                select(SysMenu).where(SysMenu.code == item["code"])
+            ).scalars().first()
+            if row is None:
+                continue
+            for legacy in legacy_list:
+                if not all(str(getattr(row, field)) == str(value)
+                           for field, value in legacy.items()):
+                    continue
+                for field in ("group_code", "label", "route", "icon",
+                              "sort_order", "required_permission"):
+                    setattr(row, field, item[field])
+                row.revision = int(row.revision or 1) + 1
+                row.updated_at = utcnow()
+                row.updated_by = "system"
+                migrated = True
+                break
         for item in MENU_REGISTRY:
             if item["code"] in existing:
                 continue
             session.add(SysMenu(**item))
             added = True
-        if added or retired or renamed:
+        if added or retired or renamed or migrated:
             session.flush()
 
     @transactional("REQUIRED")

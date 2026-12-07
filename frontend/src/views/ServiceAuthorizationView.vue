@@ -513,11 +513,11 @@ function scopeLabel(scope: {
 .subject-head { display: flex; flex-direction: column; gap: 10px; padding: 13px; border-bottom: 1px solid var(--line); }
 .tabs { display: inline-flex; padding: 3px; border: 1px solid var(--line); border-radius: 10px; width: fit-content; background: rgba(0, 0, 0, 0.2); }
 .tabs button { padding: 5px 16px; border: 0; border-radius: 7px; background: none; color: var(--txt-2); font-size: 12px; cursor: pointer; transition: background 150ms ease, color 150ms ease; }
-.tabs button.on { background: rgba(76, 141, 255, 0.16); color: var(--acc); box-shadow: inset 0 0 0 1px rgba(76, 141, 255, 0.24); }
+.tabs button.on { background: rgba(145, 168, 204, 0.16); color: var(--acc); box-shadow: inset 0 0 0 1px rgba(145, 168, 204, 0.24); }
 .subject-list { list-style: none; margin: 0; padding: 6px; max-height: calc(100vh - 280px); overflow: auto; }
 .subject-list li { display: flex; flex-direction: column; gap: 3px; padding: 10px; border-radius: 10px; cursor: pointer; transition: background 150ms ease; }
 .subject-list li:hover { background: rgba(255, 255, 255, 0.045); }
-.subject-list li.active { background: rgba(76, 141, 255, 0.12); box-shadow: inset 2px 0 0 var(--acc); }
+.subject-list li.active { background: rgba(145, 168, 204, 0.12); box-shadow: inset 2px 0 0 var(--acc); }
 .row1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .row1 strong { font-size: 12.5px; font-weight: 560; }
 .row2 { color: var(--txt-3); font-family: var(--font-mono); font-size: 11px; }
@@ -551,7 +551,7 @@ function scopeLabel(scope: {
 .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 8px; }
 .check { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 8px; cursor: pointer; font-size: 12px; }
 .check:hover { background: rgba(255, 255, 255, 0.045); }
-.check.on { background: rgba(76, 141, 255, 0.1); }
+.check.on { background: rgba(145, 168, 204, 0.1); }
 .check.off { opacity: .5; cursor: not-allowed; }
 .check input { accent-color: var(--acc); }
 .check .name { color: var(--txt); }

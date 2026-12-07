@@ -398,9 +398,9 @@ h2.sec .n {
   margin: 0 0 16px;
   padding: 9px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(130, 221, 45, 0.26);
-  background: rgba(130, 221, 45, 0.08);
-  color: #b6e98a;
+  border: 1px solid rgba(122, 205, 176, 0.26);
+  background: rgba(122, 205, 176, 0.08);
+  color: #a4e0cb;
   font-size: 11.5px;
 }
 .op-form {

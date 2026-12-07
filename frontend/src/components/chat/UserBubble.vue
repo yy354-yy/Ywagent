@@ -28,8 +28,8 @@ const props = defineProps<{ who: string; text: string }>()
 .mu-bubble {
   padding: 10px 14px;
   border-radius: 15px 15px 5px 15px;
-  border: 1px solid rgba(76, 141, 255, 0.3);
-  background: linear-gradient(150deg, rgba(76, 141, 255, 0.2), rgba(76, 141, 255, 0.09));
+  border: 1px solid rgba(145, 168, 204, 0.3);
+  background: linear-gradient(150deg, rgba(145, 168, 204, 0.2), rgba(145, 168, 204, 0.09));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   color: #e9f1ff;
   font-size: 13.5px;

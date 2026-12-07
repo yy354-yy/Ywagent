@@ -24,6 +24,18 @@ export const DUR = Object.freeze({
   overlayOut: 0.2,
 })
 
+/* 对话工作台的统一时长表（用户规范：进场 500 / 输入岛 450 / 工具 250 /
+ * 回答 180–300 / 工作区 400 / Tab 220 / 卡片 hover 180） */
+export const CHAT_DUR = Object.freeze({
+  entrance: 0.5,
+  composer: 0.45,
+  tool: 0.25,
+  answer: 0.24,
+  workspace: 0.4,
+  tab: 0.22,
+  hover: 0.18,
+})
+
 const reducedQuery = typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null
 
 export function prefersReducedMotion() {
@@ -218,6 +230,33 @@ export function revealCascade(container: Element | null, selector = ':scope > *'
 
 export function motionSkipped() {
   return skipMotion()
+}
+
+/* ── 对话输入岛：新会话上浮居中，首条消息后落回底部 ── */
+export function setComposerLift(el: Element | null, y: number, animate = true) {
+  if (!el) return
+  if (skipMotion() || !animate) {
+    gsap.set(el, { y })
+    return
+  }
+  gsap.to(el, { y, duration: CHAT_DUR.composer, ease: 'power3.inOut', overwrite: 'auto' })
+}
+
+/* ── 运行工作区：按模式 A/B 展开或收起（宽度 + 透明度一起收） ── */
+export function setDockWidth(el: Element | null, width: number, animate = true) {
+  if (!el) return
+  const target = Math.max(0, width)
+  if (skipMotion() || !animate) {
+    gsap.set(el, { width: target, autoAlpha: target > 0 ? 1 : 0 })
+    return
+  }
+  gsap.to(el, {
+    width: target,
+    autoAlpha: target > 0 ? 1 : 0,
+    duration: CHAT_DUR.workspace,
+    ease: 'power3.inOut',
+    overwrite: 'auto',
+  })
 }
 
 export { gsap }

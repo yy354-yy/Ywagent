@@ -23,7 +23,7 @@ from backend.shared.security.deps import set_authorization_resolver
 pytestmark = pytest.mark.usefixtures("kingbase_engine")
 
 OPERATOR = "pytest-menu"
-ALL = {"identity:manage", "agent:chat"}
+ALL = {"identity:manage", "agent:chat", "audit:read"}
 
 
 def _token(codes: set[str]) -> str:  # noqa: ARG001
@@ -82,10 +82,13 @@ def test_nav_filters_by_permission(client):
     assert "system-admin-users" in nav_codes  # 有 identity:manage
     assert "datasources" not in nav_codes      # 缺 datasource:read
 
-    client.holder["codes"] = {"agent:chat"}
+    client.holder["codes"] = {"audit:read"}
     perm_cache.clear()
     nav2 = client.get("/api/v1/menus/nav", headers=_auth()).json()["data"]
-    assert {r["code"] for r in nav2} == {"conversations"}
+    assert {r["code"] for r in nav2} == {"conversations", "system-admin-audit-logs"}
+    conv = next(r for r in nav2 if r["code"] == "conversations")
+    assert conv["label"] == "历史会话"
+    assert conv["group_code"] == "system"
 
     client.holder["codes"] = {"assistant:manage"}
     perm_cache.clear()

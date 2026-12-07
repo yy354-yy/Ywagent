@@ -5,69 +5,67 @@
    ============================================================ */
 
 :root {
-  /* 舞台 / 外框 / 画布：三级纵深 */
-  --stage: #08090b;
+  /* 舞台 / 外框 / 画布：三级纵深（黑曜石 → 黑珍珠 → 雾面） */
+  --stage: #05070b;
   --frame: #000;
-  --canvas: #101316;
-  --canvas-2: #0c0f11;
+  --canvas: #0a0e15;
+  --canvas-2: #070a10;
 
   /* 玻璃配方底色 */
-  --rail-bg: rgba(18, 22, 25, 0.82);
-  --float-bg: rgba(14, 18, 21, 0.9);
-  --surface: linear-gradient(150deg, rgba(28, 33, 37, 0.96), rgba(20, 24, 27, 0.94));
-  --surface-solid: #171b1e;
+  --rail-bg: rgba(13, 18, 26, 0.74);
+  --float-bg: rgba(18, 23, 33, 0.88);
+  --surface: linear-gradient(150deg, rgba(29, 36, 49, 0.95), rgba(18, 24, 34, 0.95));
+  --surface-solid: #141a24;
 
-  /* 描边：深色态用白边表达玻璃边缘 */
-  --line: rgba(255, 255, 255, 0.07);
-  --line-strong: rgba(255, 255, 255, 0.12);
-  --glass-line: rgba(255, 255, 255, 0.14);
-  --glass-line-soft: rgba(255, 255, 255, 0.08);
+  /* 描边：黑珍珠用银灰半透明表达玻璃边缘 */
+  --line: rgba(187, 188, 203, 0.09);
+  --line-strong: rgba(187, 188, 203, 0.15);
+  --glass-line: rgba(187, 188, 203, 0.17);
+  --glass-line-soft: rgba(187, 188, 203, 0.1);
 
-  /* 边缘高光：上缘一道亮线，下缘一道暗线（黑珍珠的「壳」） */
-  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.055);
-  --edge-strong: inset 0 1px 0 rgba(255, 255, 255, 0.1), inset 0 0 0 1px rgba(255, 255, 255, 0.02);
-  --e1: 0 1px 2px rgba(0, 0, 0, 0.35), 0 6px 16px rgba(0, 0, 0, 0.24);
-  --e2: 0 2px 4px rgba(0, 0, 0, 0.38), 0 14px 34px rgba(0, 0, 0, 0.3);
-  --e3: 0 4px 10px rgba(0, 0, 0, 0.42), 0 26px 60px rgba(0, 0, 0, 0.5);
-  --e-accent: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 20px rgba(76, 141, 255, 0.26);
-  --e-accent-hover: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 28px rgba(76, 141, 255, 0.34);
+  /* 边缘高光：上缘银线 + 下缘暗线，形成贝壳厚度 */
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --edge-strong: inset 0 1px 0 rgba(255, 255, 255, 0.13), inset 0 0 0 1px rgba(187, 188, 203, 0.04);
+  --e1: 0 1px 2px rgba(0, 0, 0, 0.38), 0 6px 18px rgba(0, 0, 0, 0.28);
+  --e2: 0 2px 4px rgba(0, 0, 0, 0.42), 0 14px 34px rgba(0, 0, 0, 0.34);
+  --e3: 0 4px 10px rgba(0, 0, 0, 0.46), 0 26px 60px rgba(0, 0, 0, 0.54);
+  --e-accent: 0 1px 2px rgba(0, 0, 0, 0.42), 0 8px 22px rgba(145, 168, 204, 0.22);
+  --e-accent-hover: 0 1px 2px rgba(0, 0, 0, 0.42), 0 12px 30px rgba(145, 168, 204, 0.3);
 
-  /* 环境光 / 流体 */
-  --ambient-a: rgba(76, 141, 255, 0.13);
-  --ambient-b: rgba(130, 221, 45, 0.06);
-  --ambient-c: rgba(122, 96, 204, 0.08);
+  /* 环境光 / 流体：雾霭蓝 + 虹彩紫 + 一点翡翠 */
+  --ambient-a: rgba(145, 168, 204, 0.16);
+  --ambient-b: rgba(137, 128, 170, 0.13);
+  --ambient-c: rgba(122, 205, 176, 0.055);
 
   --rail-w: 236px;
   --topbar-h: 58px;
   --ease-premium: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* ---------- 外壳：悬浮黑珍珠 ---------- */
+/* ---------- 外壳：网页全屏（无圆角、无外黑边） ---------- */
 .stage {
   position: relative;
   height: 100dvh;
-  padding: 10px;
   overflow: clip;
   background:
-    radial-gradient(80% 60% at 50% -10%, #14181c 0%, transparent 60%),
-    var(--stage);
+    radial-gradient(84% 62% at 50% -12%, #111a28 0%, transparent 58%),
+    radial-gradient(60% 44% at 96% 108%, rgba(137, 128, 170, 0.12) 0%, transparent 62%),
+    linear-gradient(180deg, #080c13 0%, var(--stage) 62%, #04060a 100%);
 }
 
 .app-frame {
   position: relative;
-  height: calc(100dvh - 20px);
-  min-height: 560px;
+  height: 100dvh;
+  min-height: 0;
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
   overflow: clip;
-  border: 9px solid var(--frame);
-  border-radius: 40px;
-  background: var(--canvas);
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.045),
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 40px 120px rgba(0, 0, 0, 0.75),
-    0 8px 30px rgba(0, 0, 0, 0.55);
+  border: 0;
+  border-radius: 0;
+  background:
+    radial-gradient(120% 82% at 6% -12%, rgba(145, 168, 204, 0.1), transparent 56%),
+    radial-gradient(94% 74% at 102% 112%, rgba(137, 128, 170, 0.1), transparent 60%),
+    linear-gradient(180deg, #0b1018 0%, #080b11 56%, #06090e 100%);
   isolation: isolate;
 }
 
@@ -79,24 +77,24 @@
   z-index: 0;
   pointer-events: none;
   border-radius: 50%;
-  filter: blur(42px);
-  opacity: 0.9;
+  filter: blur(64px);
+  opacity: 0.72;
 }
 .app-frame::before {
-  width: 62vw;
-  height: 62vw;
-  left: -16%;
-  top: -46%;
+  width: 68vw;
+  height: 68vw;
+  left: -18%;
+  top: -50%;
   background: radial-gradient(circle at 50% 50%, var(--ambient-a), transparent 62%);
-  animation: pearl-drift-a 30s ease-in-out infinite alternate;
+  animation: pearl-drift-a 34s ease-in-out infinite alternate;
 }
 .app-frame::after {
-  width: 54vw;
-  height: 54vw;
-  right: -18%;
-  bottom: -40%;
-  background: radial-gradient(circle at 50% 50%, var(--ambient-c), transparent 64%);
-  animation: pearl-drift-b 36s ease-in-out infinite alternate;
+  width: 58vw;
+  height: 58vw;
+  right: -20%;
+  bottom: -44%;
+  background: radial-gradient(circle at 50% 50%, var(--ambient-b), transparent 64%);
+  animation: pearl-drift-b 40s ease-in-out infinite alternate;
 }
 @keyframes pearl-drift-a {
   from { transform: translate3d(0, 0, 0) scale(1); }
@@ -107,7 +105,7 @@
   to { transform: translate3d(-5%, -6%, 0) scale(1); }
 }
 
-/* 壳面反射：一条极淡的斜向高光 + 顶部内亮线 */
+/* 壳面反射：非均匀珍珠光泽（四处不对称高光 + 一段虹彩弧），叠加成“贝母层” */
 .app-frame > .frame-sheen {
   position: absolute;
   inset: 0;
@@ -115,9 +113,14 @@
   pointer-events: none;
   border-radius: inherit;
   background:
-    linear-gradient(118deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.012) 18%, transparent 34%),
-    radial-gradient(120% 40% at 50% 0%, rgba(255, 255, 255, 0.045), transparent 60%);
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.16'/%3E%3C/svg%3E"),
+    radial-gradient(56% 40% at 16% 4%, rgba(255, 255, 255, 0.075), rgba(187, 188, 203, 0.028) 40%, transparent 72%),
+    radial-gradient(44% 32% at 84% 20%, rgba(145, 168, 204, 0.075), transparent 74%),
+    radial-gradient(38% 30% at 58% 94%, rgba(137, 128, 170, 0.07), transparent 76%),
+    radial-gradient(30% 22% at 96% 66%, rgba(122, 205, 176, 0.035), transparent 78%),
+    conic-gradient(from 208deg at 50% 38%, transparent 0deg, rgba(187, 188, 203, 0.04) 58deg, transparent 132deg, rgba(137, 128, 170, 0.045) 214deg, transparent 302deg);
   mix-blend-mode: screen;
+  opacity: 0.92;
 }
 
 .app-frame.is-collapsed { --rail-w: 78px; }
@@ -156,13 +159,17 @@
   flex-direction: column;
   min-height: 0;
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0) 32%),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.018), rgba(255, 255, 255, 0) 42%),
+    radial-gradient(120% 40% at 14% 0%, rgba(255, 255, 255, 0.09), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0) 30%),
+    linear-gradient(90deg, rgba(187, 188, 203, 0.035), rgba(255, 255, 255, 0) 46%),
     var(--rail-bg);
-  backdrop-filter: blur(26px) saturate(1.15);
-  -webkit-backdrop-filter: blur(26px) saturate(1.15);
-  border-right: 1px solid var(--line);
-  box-shadow: inset -1px 0 0 rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(30px) saturate(1.2);
+  -webkit-backdrop-filter: blur(30px) saturate(1.2);
+  border-right: 1px solid rgba(187, 188, 203, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset -1px 0 0 rgba(0, 0, 0, 0.5),
+    1px 0 24px rgba(0, 0, 0, 0.35);
 }
 
 .rail-brand {
@@ -180,23 +187,34 @@
   justify-content: center;
   width: 32px;
   height: 32px;
-  border-radius: 11px;
+  border-radius: 50%;
   flex: none;
   background:
-    radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.22), transparent 42%),
-    linear-gradient(150deg, #20262b, #0b0e10);
+    radial-gradient(circle at 30% 24%, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.06) 26%, transparent 44%),
+    radial-gradient(circle at 72% 82%, rgba(137, 128, 170, 0.5), transparent 46%),
+    radial-gradient(circle at 50% 50%, #232a38 0%, #0c1018 62%, #05070b 100%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.16),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.6),
+    inset 0 1px 1px rgba(255, 255, 255, 0.3),
+    inset 0 -6px 12px rgba(0, 0, 0, 0.7),
     0 2px 6px rgba(0, 0, 0, 0.5),
-    0 8px 20px rgba(0, 0, 0, 0.35);
+    0 8px 22px rgba(0, 0, 0, 0.4);
+}
+.brand-mark::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 66% 78%, transparent 46%, rgba(187, 188, 203, 0.22) 82%, transparent 90%);
+  pointer-events: none;
 }
 .brand-mark .brand-dot {
-  width: 8px;
-  height: 8px;
+  position: relative;
+  z-index: 1;
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
   background: var(--ok);
-  box-shadow: 0 0 0 4px rgba(130, 221, 45, 0.14), 0 0 12px rgba(130, 221, 45, 0.55);
+  box-shadow: 0 0 0 3px rgba(122, 205, 176, 0.12), 0 0 14px rgba(122, 205, 176, 0.7);
 }
 .brand-text { min-width: 0; }
 .brand-name { font-size: 13.5px; font-weight: 700; letter-spacing: -0.02em; white-space: nowrap; color: var(--txt); }
@@ -269,9 +287,11 @@
   border-radius: 11px;
   z-index: 0;
   pointer-events: none;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  background: linear-gradient(150deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.04));
-  box-shadow: var(--edge-strong), 0 6px 18px rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(187, 188, 203, 0.22);
+  background:
+    radial-gradient(120% 100% at 16% 0%, rgba(255, 255, 255, 0.2), transparent 58%),
+    linear-gradient(150deg, rgba(187, 188, 203, 0.17), rgba(145, 168, 204, 0.05));
+  box-shadow: var(--edge-strong), 0 8px 20px rgba(0, 0, 0, 0.4);
   opacity: 0;
   transition: opacity 0.18s ease;
 }
@@ -320,25 +340,29 @@
   margin: 2px 0 8px;
   padding: 0 12px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.34);
   background:
-    radial-gradient(circle at 18% 0%, rgba(255, 255, 255, 0.2), transparent 46%),
-    linear-gradient(150deg, #3f7bf0, #2457c9);
-  color: #fff;
+    radial-gradient(circle at 18% 0%, rgba(255, 255, 255, 0.6), transparent 48%),
+    linear-gradient(150deg, #d6dae2 0%, #a6b2c4 52%, #b6afc9 100%);
+  color: #0a0e14;
   font-size: 12.5px;
   font-weight: 650;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 22px rgba(48, 105, 230, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.28);
-}
-.new-chat:hover { filter: brightness(1.06); }
-.new-chat.is-on {
-  border-color: rgba(255, 255, 255, 0.34);
   box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.4),
-    0 10px 22px rgba(48, 105, 230, 0.34),
-    0 0 0 2px rgba(76, 141, 255, 0.24),
-    inset 0 1px 0 rgba(255, 255, 255, 0.3);
+    0 1px 2px rgba(0, 0, 0, 0.42),
+    0 12px 26px rgba(120, 134, 160, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.16);
 }
-.new-chat .nav-ico { color: rgba(255, 255, 255, 0.9); }
+.new-chat:hover { filter: brightness(1.05); }
+.new-chat.is-on {
+  border-color: rgba(255, 255, 255, 0.55);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.42),
+    0 12px 26px rgba(120, 134, 160, 0.26),
+    0 0 0 2px rgba(145, 168, 204, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+.new-chat .nav-ico { color: rgba(10, 14, 20, 0.72); }
 
 .rail-foot {
   flex: none;
@@ -393,10 +417,11 @@
   position: absolute;
   inset: 0;
   z-index: -1;
-  background: rgba(14, 18, 21, 0.55);
-  backdrop-filter: blur(20px) saturate(1.1);
-  -webkit-backdrop-filter: blur(20px) saturate(1.1);
+  background: rgba(10, 14, 21, 0.58);
+  backdrop-filter: blur(24px) saturate(1.12);
+  -webkit-backdrop-filter: blur(24px) saturate(1.12);
   pointer-events: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
 }
 .topbar .spacer { flex: 1; }
 .crumbs {
@@ -454,7 +479,7 @@
 }
 .run-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--txt-3); }
 .run-chip.is-running .dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(226, 163, 54, 0.14); animation: chip-pulse 1.6s ease-in-out infinite; }
-.run-chip.is-completed .dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(130, 221, 45, 0.12); }
+.run-chip.is-completed .dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(122, 205, 176, 0.12); }
 .run-chip.is-failed .dot { background: var(--sev); }
 @keyframes chip-pulse { 50% { opacity: 0.35; } }
 .run-chip .rid { font-family: var(--font-mono); font-size: 10.5px; color: var(--txt-3); }
@@ -510,6 +535,9 @@
   overflow-y: auto;
   overflow-x: clip;
   overscroll-behavior: contain;
+  background:
+    radial-gradient(70% 46% at 52% -6%, rgba(145, 168, 204, 0.045), transparent 62%),
+    radial-gradient(50% 40% at 100% 104%, rgba(137, 128, 170, 0.045), transparent 64%);
 }
 .page { padding: 26px 28px 40px; transform-origin: 50% 0; }
 .page:not(.is-entrance-ready) .reveal { opacity: 0; }
@@ -534,17 +562,21 @@
 }
 .m-pill {
   border: 1px solid var(--glass-line);
-  background: linear-gradient(150deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.045));
+  background:
+    radial-gradient(120% 90% at 18% 0%, rgba(255, 255, 255, 0.16), transparent 58%),
+    linear-gradient(150deg, rgba(187, 188, 203, 0.15), rgba(145, 168, 204, 0.06));
   box-shadow: var(--e2), var(--edge-strong);
-  backdrop-filter: blur(22px) saturate(1.18);
-  -webkit-backdrop-filter: blur(22px) saturate(1.18);
+  backdrop-filter: blur(24px) saturate(1.2);
+  -webkit-backdrop-filter: blur(24px) saturate(1.2);
 }
 .m-float {
   border: 1px solid var(--glass-line);
-  background: var(--float-bg);
+  background:
+    radial-gradient(100% 70% at 12% 0%, rgba(255, 255, 255, 0.06), transparent 56%),
+    var(--float-bg);
   box-shadow: var(--e3), var(--edge-strong);
-  backdrop-filter: blur(28px) saturate(1.08);
-  -webkit-backdrop-filter: blur(28px) saturate(1.08);
+  backdrop-filter: blur(30px) saturate(1.12);
+  -webkit-backdrop-filter: blur(30px) saturate(1.12);
 }
 .m-surface {
   border: 1px solid var(--line-strong);
@@ -566,7 +598,8 @@
   border-radius: inherit;
   pointer-events: none;
   opacity: 0;
-  background: radial-gradient(circle 140px at var(--px) var(--py), rgba(255, 255, 255, 0.07), rgba(130, 221, 45, 0.04) 42%, transparent 72%);
+  background: radial-gradient(circle 150px at var(--px) var(--py), rgba(255, 255, 255, 0.075), rgba(145, 168, 204, 0.05) 42%, transparent 72%);
+  mix-blend-mode: screen;
   transition: opacity 0.28s ease;
 }
 @media (hover: hover) { .m-glow:hover > .glow-layer { opacity: 1; } }
@@ -615,7 +648,7 @@
 .spec-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; font-size: 11px; }
 .spec-row dt { letter-spacing: 0.06em; color: rgba(255, 255, 255, 0.52); }
 .spec-row dd { margin: 0; font-weight: 650; color: #f2f5f4; }
-.spec-row dd.is-lime { color: #a6ec62; }
+.spec-row dd.is-lime { color: #9adcc3; }
 .spec-row dd.is-red { color: #ff8a82; }
 
 .ruler { position: relative; height: 26px; }
@@ -629,7 +662,7 @@
 .ruler-labels span { position: absolute; font-family: var(--font-mono); font-size: 9.5px; color: var(--txt-3); translate: -50% 0; white-space: nowrap; }
 .ruler-labels span:first-child { translate: 0 0; }
 .ruler-labels span:last-child { translate: -100% 0; }
-.ruler-marker { position: absolute; top: -1px; width: 2px; height: 12px; margin-left: -1px; background: var(--acc); box-shadow: 0 0 8px rgba(76, 141, 255, 0.6); }
+.ruler-marker { position: absolute; top: -1px; width: 2px; height: 12px; margin-left: -1px; background: var(--acc); box-shadow: 0 0 8px rgba(145, 168, 204, 0.6); }
 .ruler-marker-label { position: absolute; top: -14px; left: 50%; translate: -50% 0; font-family: var(--font-mono); font-size: 10px; color: var(--acc); white-space: nowrap; }
 
 /* ---------- 命令面板 ---------- */

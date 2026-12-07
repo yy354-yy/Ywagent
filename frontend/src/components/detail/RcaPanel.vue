@@ -76,8 +76,8 @@ const tone = computed(() => (missing.value > 0 ? 'warn' : 'ok'))
   background: rgba(226, 163, 54, 0.06);
 }
 .verdict.is-ok {
-  border-color: rgba(130, 221, 45, 0.24);
-  background: rgba(130, 221, 45, 0.05);
+  border-color: rgba(122, 205, 176, 0.24);
+  background: rgba(122, 205, 176, 0.05);
 }
 .v-main {
   display: flex;
@@ -139,7 +139,7 @@ const tone = computed(() => (missing.value > 0 ? 'warn' : 'ok'))
   gap: 4px;
   width: 62px;
   font-size: 10.5px;
-  color: #b6e98a;
+  color: #a4e0cb;
 }
 .ev-st i {
   width: 4px;
