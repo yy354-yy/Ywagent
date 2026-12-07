@@ -228,7 +228,7 @@ copy_source() {
     --exclude='./.github-docs-publish' \
     --exclude='./.venv' \
     --exclude='./.env' \
-    --exclude='./.env.*' \
+    --exclude='./.env.bak.*' \
     --exclude='./node_modules' \
     --exclude='./frontend/node_modules' \
     --exclude='./frontend/dist' \
@@ -367,7 +367,15 @@ init_database() {
     args+=(--admin-password "${ADMIN_PASSWORD}")
   fi
   if [ "${DRY_RUN}" = "1" ]; then
-    printf '[dry-run] %s/.venv/bin/python %s\n' "${APP_DIR}" "${args[*]}"
+    local printable=() part
+    for part in "${args[@]}"; do
+      if [ -n "${ADMIN_PASSWORD}" ] && [ "${part}" = "${ADMIN_PASSWORD}" ]; then
+        printable+=("******")
+      else
+        printable+=("${part}")
+      fi
+    done
+    printf '[dry-run] %s/.venv/bin/python %s\n' "${APP_DIR}" "${printable[*]}"
     return 0
   fi
   "${APP_DIR}/.venv/bin/python" "${args[@]}"
@@ -459,7 +467,7 @@ health_check() {
     return 0
   fi
   local i
-  for i in $(seq 1 30); do
+  for i in {1..30}; do
     if "${APP_DIR}/.venv/bin/python" - <<'PY' >/dev/null 2>&1
 import urllib.request
 with urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=3) as resp:
