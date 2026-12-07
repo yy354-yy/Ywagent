@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextvars import ContextVar
 from functools import wraps
 from typing import Any, Callable, TypeVar
@@ -20,6 +21,7 @@ from backend.shared.common.errors import RevisionConflictError
 from backend.settings import get_settings
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 # ---- 会话栈（contextvar，异步/线程各自独立） -------------------------------
 _SESSION_STACK: ContextVar[tuple[Any, ...]] = ContextVar("_dsh_session_stack", default=())
@@ -84,7 +86,15 @@ def transactional(propagation: str = "REQUIRED") -> Callable[[Callable[..., T]],
                 token = _SESSION_STACK.set((session,))
                 try:
                     with session.begin():
-                        return fn(*args, **kwargs)
+                        result = fn(*args, **kwargs)
+                    # 提交后钩子（TaskEngine/Outbox 的投递登记在 session.info）：
+                    # 必须在 commit 之后、session 关闭之前执行；失败不回滚已提交业务。
+                    for hook in session.info.pop("after_commit", []):
+                        try:
+                            hook()
+                        except Exception:  # noqa: BLE001
+                            logger.debug("after_commit hook failed", exc_info=True)
+                    return result
                 finally:
                     _SESSION_STACK.reset(token)
 

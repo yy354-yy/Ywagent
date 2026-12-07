@@ -36,6 +36,7 @@ class KnowledgeDocument(KnowledgeBase):
     title: Mapped[str] = mapped_column(String(512))
     doc_type: Mapped[str] = mapped_column(String(16))    # PDF/WORD/EXCEL/HTML/MD/WIKI/CASE
     source: Mapped[str] = mapped_column(String(16))      # UPLOAD/WIKI_SYNC/CASE_REVIEW
+    external_ref: Mapped[str | None] = mapped_column(String(160))  # 外部对象唯一键（M3-04）
     owner_org: Mapped[str | None] = mapped_column(String(128))
     current_version_id: Mapped[int | None] = mapped_column(BigInteger)
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE/DISABLED
@@ -119,6 +120,8 @@ class KnowledgeSet(KnowledgeBase):
     ks_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     public_id: Mapped[str] = mapped_column(String(26), unique=True)
     name: Mapped[str] = mapped_column(String(256), unique=True)
+    category: Mapped[str | None] = mapped_column(String(64))
+    grade: Mapped[str] = mapped_column(String(16), default="INTERNAL")
     retriever_config_json: Mapped[dict | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
     revision: Mapped[int] = mapped_column(BigInteger, default=1)
@@ -137,6 +140,29 @@ class KnowledgeSetMember(KnowledgeBase):
     ks_id: Mapped[int] = mapped_column(BigInteger)
     document_version_id: Mapped[int] = mapped_column(BigInteger)
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE/REMOVED
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")
+
+
+class KnowledgeWikiSource(KnowledgeBase):
+    """knowledge_wiki_source（M3-04；Wiki 增量同步源与水位）。"""
+
+    __tablename__ = "knowledge_wiki_source"
+
+    source_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    base_url: Mapped[str] = mapped_column(String(512))
+    space_key: Mapped[str] = mapped_column(String(128))
+    knowledge_set_ids: Mapped[list | None] = mapped_column(JSON, default=list)
+    credential_ref: Mapped[int | None] = mapped_column(BigInteger)
+    cursor_json: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE/DISABLED
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    last_sync_at: Mapped[datetime | None] = mapped_column()
+    last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     created_by: Mapped[str] = mapped_column(default="system")
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)

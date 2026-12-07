@@ -11,6 +11,14 @@ import pytest
 
 from tests.conftest import DSN
 
+# 破坏性开关：本用例会 downgrade base（整库重建），只能在一次性库上跑。
+# 日常 `pytest tests` 必须跳过，否则会清空开发库（admin/模型供应商/数据源等）。
+_ALLOW_DESTRUCTIVE = os.environ.get("OPS_ALLOW_MIGRATION_TEST") == "1"
+_DESTRUCTIVE_SKIP = pytest.mark.skipif(
+    not _ALLOW_DESTRUCTIVE,
+    reason="迁移全循环会整库重建；仅在一次性库上设 OPS_ALLOW_MIGRATION_TEST=1 运行",
+)
+
 M2_TABLES = {
     "knowledge_document", "document_version", "chunk", "chunk_term", "knowledge_set",
     "knowledge_set_member", "agent_run", "agent_node_run", "tool_invocation", "candidate_set",
@@ -32,6 +40,7 @@ def _tables(engine) -> set[str]:
     return set(inspect(engine).get_table_names())
 
 
+@_DESTRUCTIVE_SKIP
 @pytest.mark.usefixtures("kingbase_engine")
 def test_alembic_full_cycle(kingbase_engine) -> None:
     from alembic import command

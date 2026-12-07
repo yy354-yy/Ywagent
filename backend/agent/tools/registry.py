@@ -49,6 +49,10 @@ class ToolRegistry:
     def get(self, name: str) -> tuple[ToolSpec, ToolHandler | None]:
         return self._specs[name]
 
+    def specs(self) -> list[ToolSpec]:
+        """全部注册项（M2-AG-05：MCP 白名单据此按 mcp_server 过滤，不另列名单）。"""
+        return [spec for spec, _ in self._specs.values()]
+
 
 class ToolExecutorStub:
     async def execute(self, name: str, args: dict[str, Any], run_token: str) -> dict[str, Any]:

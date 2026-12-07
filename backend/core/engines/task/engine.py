@@ -197,12 +197,15 @@ class TaskEngine:
         max_attempts: int = 8,
         delay_s: int = 0,
         session: Any = None,
+        requeue: bool = False,
     ) -> int:
         """事务内插 job（PENDING），事务提交后投递（P1-4）。
 
         - 传入 session → 加入调用方事务，提交后投递由调用方驱动（fire_post_commit）；
         - 不传 → 本方法内自开事务并提交后立即投递。
-        - 非终态同 idempotency_key 重提返回原 job_id（激活键 UX 兜底，06 §13.1）。
+        - 非终态同 idempotency_key 重提返回原 job_id（激活键 UX 兜底，06 §13.1）；
+          若 requeue=True，则把该 job 重置为 PENDING（清 next_retry_at/租约）并重新投递，
+          用于用户点「重试」时 job 仍停在 RETRYING、又无 beat 补投的场景。
         """
 
         existing = self.session.execute(
@@ -213,6 +216,24 @@ class TaskEngine:
             {"k": idempotency_key},
         ).first()
         if existing is not None and existing.status not in TERMINAL_STATES:
+            if requeue and existing.status in (PENDING, RETRYING):
+                target = session if session is not None else self.session
+                target.execute(
+                    text(
+                        "UPDATE job SET status = 'PENDING', next_retry_at = NULL, "
+                        "lease_owner = NULL, lease_until = NULL, heartbeat_at = NULL, "
+                        "updated_at = now(), updated_by = 'system' "
+                        "WHERE job_id = :j AND status IN ('PENDING', 'RETRYING')"
+                    ),
+                    {"j": existing.job_id},
+                )
+                if session is not None:
+                    hooks = session.info.setdefault("after_commit", [])
+                    hooks.append(
+                        lambda jid=existing.job_id: _wake_celery(task_type, jid, queue))
+                else:
+                    target.commit()
+                    _wake_celery(task_type, existing.job_id, queue)
             return existing.job_id  # 非终态重复提交返回原 job
 
         from backend.shared.common.ids import new_public_id

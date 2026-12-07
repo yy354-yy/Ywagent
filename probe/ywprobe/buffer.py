@@ -86,6 +86,14 @@ class Buffer:
     def pending_count(self) -> int:
         return int(self._db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
 
+    def last_seq(self) -> int:
+        """本地已分配的最大 seq（心跳上报，便于平台对账缺口）。"""
+        last = self._meta_get("last_seq")
+        if last is not None:
+            return int(last)
+        row = self._db.execute("SELECT COALESCE(MAX(seq),0) FROM outbox").fetchone()
+        return int(row[0])
+
     def close(self) -> None:
         self._db.commit()
         self._db.close()

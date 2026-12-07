@@ -18,12 +18,21 @@ def bind_security() -> None:
     shared 层保持不感知 core（分层契约），全部经本函数注入。
     """
     from backend.core.modules.authorization.service import AuthorizationService
+    from backend.core.modules.identity.openapi_service import ApiKeyService, EmbedTokenService
     from backend.shared.contracts import contracts as contracts_mod
-    from backend.shared.security.deps import set_authorization_resolver, set_denied_auditor
+    from backend.shared.security.deps import (
+        set_api_key_resolver,
+        set_authorization_resolver,
+        set_denied_auditor,
+        set_embed_token_resolver,
+    )
 
     service = AuthorizationService()
     set_authorization_resolver(service.resolve_snapshot)
     set_denied_auditor(_denied_auditor_impl)
+    # M4-03：开放 API 密钥 / 内嵌令牌 → AuthContext（X-Api-Key / Bearer emb_）
+    set_api_key_resolver(ApiKeyService().resolve)
+    set_embed_token_resolver(EmbedTokenService().resolve)
     # M2-AG-01：run_token → AuthContext 契约实现注册（agent 王国经契约调用）
     contracts_mod.bind_authorization(service.resolve_auth_context)
 
@@ -80,21 +89,38 @@ def _bind_agent_contracts() -> None:
     - contracts.bind_model：AsyncModelGateway（agent chat_stream 异步面）。
     """
     from backend.core.engines.model_gateway.engine import AsyncModelGateway
+    from backend.core.infrastructure.neo4j.adapter import set_connection_provider
     from backend.core.modules.assistant.service import (
         KnowledgeToolPort,
         RetrievalPort,
         assistant_config_contract_impl,
     )
     from backend.core.modules.conversation.service import ConversationService
+    from backend.core.modules.datasource.contracts import DataSourceContractAdapter
+    from backend.core.modules.incident.contracts import IncidentContractAdapter
+    from backend.core.modules.metric.contracts import MetricContractAdapter
+    from backend.core.modules.rule_mgmt.contracts import RuleContractAdapter
+    from backend.core.modules.topology.connection import GraphConnectionService
+    from backend.core.modules.topology.contracts import TopologyContractAdapter
     from backend.shared import contracts as contracts_mod
 
     contracts_mod.bind_retrieval(RetrievalPort())
     contracts_mod.bind_contract_impl("knowledge", KnowledgeToolPort())
+    # M2-AG-01：真实领域只读契约（事件/证据/工单、指标、已发布规则）
+    contracts_mod.bind_contract_impl("incident", IncidentContractAdapter())
+    contracts_mod.bind_contract_impl("metric", MetricContractAdapter())
+    contracts_mod.bind_contract_impl("rule", RuleContractAdapter())
+    # M2-AG-05/09：图谱有参模板查询（活动 build_id + auth_scope）
+    contracts_mod.bind_contract_impl("topology", TopologyContractAdapter())
+    # M2-AG-06：只读 SQL 模板执行（参数化 + 行数/超时/脱敏）
+    contracts_mod.bind_contract_impl("datasource", DataSourceContractAdapter())
     contracts_mod.bind_assistant_config(assistant_config_contract_impl)
     conversations = ConversationService()
     contracts_mod.bind_conversation(conversations)
     contracts_mod.bind_contract_impl("conversation_open", conversations.open_for_message)
     contracts_mod.bind_model(AsyncModelGateway())
+    # M4-14：GraphAdapter 运行期读取默认 Neo4j 连接（未配置回落环境变量）
+    set_connection_provider(GraphConnectionService().runtime_connection)
 
 
 def build_agent(container: EngineContainer) -> EngineContainer:

@@ -141,3 +141,84 @@ def close_ticket(
                 "revision": order.revision}
 
     return {"data": _run()}
+
+
+# ---- 工单目标（M4-06 外部 HTTP 通道） ---------------------------------------
+target_router = APIRouter(prefix="/ticket-targets", tags=["ticket"])
+
+
+class TargetIn(BaseModel):
+    target_code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+    channel: str = Field(default="BUILTIN", pattern="^(BUILTIN|HTTP)$")
+    params: dict | None = None
+
+
+class TargetPatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    enabled: bool | None = None
+    params: dict | None = None
+    expected_revision: int = Field(ge=1)
+
+
+@target_router.get("")
+def list_ticket_targets(
+    _user: AuthContext = Depends(require_permission("ticket:read")),  # noqa: B008
+) -> dict:
+    @transactional()
+    def _run() -> list[dict]:
+        from backend.shared.persistence.base import current_session
+
+        return _svc.list_targets(current_session())
+
+    return {"data": _run()}
+
+
+@target_router.post("")
+def create_ticket_target(
+    body: TargetIn,
+    user: AuthContext = Depends(require_permission("ticket:manage")),  # noqa: B008
+) -> dict:
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc.create_target(
+            current_session(), target_code=body.target_code, name=body.name,
+            channel=body.channel, params=body.params,
+            operator=user.username or "api")
+
+    return {"data": _run()}
+
+
+@target_router.get("/{target_id}")
+def get_ticket_target(
+    target_id: int,
+    _user: AuthContext = Depends(require_permission("ticket:read")),  # noqa: B008
+) -> dict:
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc.get_target(current_session(), target_id)
+
+    return {"data": _run()}
+
+
+@target_router.patch("/{target_id}")
+def update_ticket_target(
+    target_id: int,
+    body: TargetPatchIn,
+    user: AuthContext = Depends(require_permission("ticket:manage")),  # noqa: B008
+) -> dict:
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        patch = body.model_dump(exclude={"expected_revision"}, exclude_none=True)
+        return _svc.update_target(
+            current_session(), target_id,
+            expected_revision=body.expected_revision, patch=patch,
+            operator=user.username or "api")
+
+    return {"data": _run()}

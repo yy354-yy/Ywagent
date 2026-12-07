@@ -6,12 +6,13 @@
   APPEND:{...}:analysis_v{N}、CLOSE:{...}:rev{R}；同键重复 enqueue/dispatch
   是空操作（outbox UX(operation_key) + work_order_update UX(operation_key)）。
 - TicketOutboxPort：purpose=TICKET 适配器；BUILTIN 通道 deliver 即回写主单状态
-  （CREATE→PENDING_ASSIGN/PROCESSING、CLOSE→CLOSED）并同步返回 CONFIRMED——
-  内置工单无外部系统；HTTP 外部适配器 M4 TODO（当前结果不明 → 对账）。
+  （CREATE→PENDING_ASSIGN/PROCESSING、CLOSE→CLOSED）并同步返回 CONFIRMED；
+  HTTP 通道转 HttpTicketAdapter（M4-06，经 EgressGuard 外呼并回写外部单号）。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -20,7 +21,6 @@ from sqlalchemy import select, text
 from backend.core.engines.task.outbox import (
     DeliveryOutcome,
     OutboxEngine,
-    OutboxPort,
 )
 from backend.core.modules.audit.service import AuditRecorder
 from backend.core.modules.ticket.models import (
@@ -29,9 +29,9 @@ from backend.core.modules.ticket.models import (
     P_APPEND,
     P_CLOSE,
     P_CREATE,
+    ST_CANCELED,
     ST_CLOSED,
     ST_CREATED,
-    ST_CANCELED,
     ST_PENDING_ASSIGN,
     ST_PROCESSING,
     ST_RESOLVED,
@@ -166,10 +166,6 @@ def resolve_ticket_target(session: Any, intent: dict) -> dict | None:
     if row is None:
         return None
     target = dict(row)
-    if target["channel"] == CHANNEL_HTTP:
-        # TODO(M4)：外部工单通道；M1 只落内置单。
-        raise ApiError("WO-1005", details={"reason": "http_target_m4_pending",
-                                           "target_code": target_code})
     return target
 
 
@@ -187,6 +183,29 @@ def _key_prefix(session: Any, work_order_id: int) -> str:
     if row is None:
         raise ApiError("WO-1001", details={"work_order_id": work_order_id})
     return f"CREATE:{row[0]}:{row[1]}:{row[2]}"
+
+
+def _validate_target_params(channel: str, params: dict | None) -> dict:
+    """目标参数校验（M4-06）：映射结构、幂等头长度、HTTP endpoint 出站白名单。"""
+    from backend.core.modules.ticket.models import CHANNEL_HTTP
+
+    data = dict(params or {})
+    for key in ("severity_mapping", "queue_mapping", "duty_group_mapping"):
+        if data.get(key) is not None and not isinstance(data[key], dict):
+            raise ApiError("COMMON-0422", details={"field": key})
+    if len(str(data.get("idempotency_header") or "")) > 64:
+        raise ApiError("COMMON-0422", details={"field": "idempotency_header"})
+    if channel == CHANNEL_HTTP:
+        endpoint = str(data.get("endpoint") or "").strip()
+        if not endpoint:
+            raise ApiError("COMMON-0422", details={"field": "endpoint"})
+        from backend.shared.security.egress import EgressDenied, guard_from_settings
+
+        try:
+            guard_from_settings().check_url(endpoint, purpose="ticket")
+        except EgressDenied as exc:
+            raise ApiError("DS-1002", details={"reason": str(exc)}) from exc
+    return data
 
 
 class WorkOrderService:
@@ -288,6 +307,113 @@ class WorkOrderService:
         session.flush()
         return {"appended": True, "operation_key": key, "outbox_id": enqueued,
                 "work_order_id": work_order_id}
+
+    # ------------------------------------------------------- 工单目标（M4-06）
+    def list_targets(self, session: Any) -> list[dict]:
+        rows = session.execute(
+            text("SELECT target_id, target_code, name, channel, params_json, "
+                 "enabled, revision, created_at FROM public.ticket_target "
+                 "ORDER BY target_id")
+        ).mappings().all()
+        return [self._target_view(dict(r)) for r in rows]
+
+    def get_target(self, session: Any, target_id: int) -> dict:
+        return self._target_view(self._target_or_404(session, target_id))
+
+    def create_target(
+        self, session: Any, *, target_code: str, name: str, channel: str,
+        params: dict | None = None, operator: str = "api",
+    ) -> dict:
+        from backend.core.modules.ticket.models import CHANNEL_HTTP
+
+        code = (target_code or "").strip()
+        if not code or not (name or "").strip():
+            raise ApiError("COMMON-0422", details={"fields": ["target_code", "name"]})
+        channel = (channel or CHANNEL_BUILTIN).upper()
+        if channel not in (CHANNEL_BUILTIN, CHANNEL_HTTP):
+            raise ApiError("COMMON-0422", details={"field": "channel"})
+        params = _validate_target_params(channel, params)
+        exists = session.execute(
+            text("SELECT 1 FROM public.ticket_target WHERE target_code = :c"), {"c": code}
+        ).first()
+        if exists is not None:
+            raise ApiError("COMMON-0409", details={"field": "target_code", "value": code})
+        row = session.execute(
+            text("INSERT INTO public.ticket_target (target_code, name, channel, "
+                 "params_json, enabled, created_by, updated_by) "
+                 "VALUES (:c, :n, :ch, CAST(:p AS json), true, :by, :by) "
+                 "RETURNING target_id, target_code, name, channel, params_json, "
+                 "enabled, revision, created_at"),
+            {"c": code, "n": name.strip(), "ch": channel,
+             "p": json.dumps(params, ensure_ascii=False), "by": operator},
+        ).mappings().one()
+        AuditRecorder.record(
+            session, event_code="ticket_target_created",
+            subject_type="TICKET_TARGET", subject_id=str(row["target_id"]),
+            object_type="ticket_target", object_id=str(row["target_id"]),
+            detail={"target_code": code, "channel": channel}, created_by=operator,
+        )
+        return self._target_view(dict(row))
+
+    def update_target(
+        self, session: Any, target_id: int, *, expected_revision: int,
+        patch: dict, operator: str = "api",
+    ) -> dict:
+        current = self._target_or_404(session, target_id)
+        if int(current["revision"]) != int(expected_revision):
+            raise ApiError("COMMON-1409", details={
+                "resource": "ticket_target", "id": target_id,
+                "expected_revision": expected_revision,
+                "current_revision": int(current["revision"])})
+        name = patch.get("name", current["name"])
+        enabled = patch.get("enabled", current["enabled"])
+        params = current["params_json"] or {}
+        if "params" in patch and patch["params"] is not None:
+            params = {**params, **dict(patch["params"])}
+        params = _validate_target_params(current["channel"], params)
+        updated = session.execute(
+            text("UPDATE public.ticket_target SET name = :n, enabled = :e, "
+                 "params_json = CAST(:p AS json), revision = revision + 1, "
+                 "updated_at = now(), updated_by = :by "
+                 "WHERE target_id = :id AND revision = :rev "
+                 "RETURNING target_id, target_code, name, channel, params_json, "
+                 "enabled, revision, created_at"),
+            {"n": str(name), "e": bool(enabled),
+             "p": json.dumps(params, ensure_ascii=False), "by": operator,
+             "id": target_id, "rev": int(expected_revision)},
+        ).mappings().first()
+        if updated is None:
+            raise ApiError("COMMON-1409", details={
+                "resource": "ticket_target", "id": target_id})
+        AuditRecorder.record(
+            session, event_code="ticket_target_updated",
+            subject_type="TICKET_TARGET", subject_id=str(target_id),
+            object_type="ticket_target", object_id=str(target_id),
+            detail={"target_code": current["target_code"],
+                    "enabled": bool(enabled)}, created_by=operator,
+        )
+        return self._target_view(dict(updated))
+
+    @staticmethod
+    def _target_or_404(session: Any, target_id: int) -> dict:
+        row = session.execute(
+            text("SELECT target_id, target_code, name, channel, params_json, "
+                 "enabled, revision, created_at FROM public.ticket_target "
+                 "WHERE target_id = :id"), {"id": target_id},
+        ).mappings().first()
+        if row is None:
+            raise ApiError("WO-1002", details={"target_id": target_id})
+        return dict(row)
+
+    @staticmethod
+    def _target_view(row: dict) -> dict:
+        return {
+            "target_id": int(row["target_id"]), "target_code": row["target_code"],
+            "name": row["name"], "channel": row["channel"],
+            "params": dict(row.get("params_json") or {}),
+            "enabled": bool(row["enabled"]), "revision": int(row["revision"]),
+            "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
+        }
 
     # ------------------------------------------------------- 查询（WO-04）
     def list_orders(self, session: Any, *, status: str | None = None,
@@ -515,17 +641,23 @@ class WorkOrderService:
 # ---------------------------------------------------------------------------
 
 class TicketOutboxPort:
-    """TICKET 投递适配器：BUILTIN 通道直接确认并回写主单状态；HTTP 留 M4 TODO。"""
+    """TICKET 投递适配器：BUILTIN 直接确认并回写主单状态；HTTP 转 HttpTicketAdapter。"""
+
+    def __init__(self, http_adapter: Any = None) -> None:
+        from backend.core.modules.ticket.http_adapter import HttpTicketAdapter
+
+        self._http_adapter = http_adapter or HttpTicketAdapter()
 
     def deliver(self, purpose: str, destination: str | None, operation_key: str,
                 payload: dict | None) -> DeliveryOutcome:
         body = payload or {}
         channel = body.get("channel", CHANNEL_BUILTIN)
         work_order_id = body.get("work_order_id")
+        if channel == CHANNEL_HTTP and work_order_id is not None:
+            return self._http_adapter.deliver(operation_key, body)
         if channel != CHANNEL_BUILTIN or work_order_id is None:
-            # TODO(M4)：HTTP 外部工单经 EgressGuard 外呼；当前结果不明 → 对账出口。
             return DeliveryOutcome(status="UNKNOWN",
-                                   error="HTTP adapter not implemented (M4)")
+                                   error="ticket channel or work_order_id missing")
         if operation_key.startswith("CREATE:"):
             return self._confirm_create(int(work_order_id), body)
         if operation_key.startswith("CLOSE:"):

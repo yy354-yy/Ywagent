@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>智能运维助手 · 方向A</title>
+<style>
+:root{
+  --bg:#FAFAFB; --panel:#FFFFFF; --line:#E6E8EE;
+  --txt:#1A1D26; --txt-2:#53596A; --txt-3:#878D9C;
+  --acc:#3D63DD; --acc-soft:#EDF1FD;
+  --c-crit:#B42318; --c-crit-bg:#FEECEB;
+  --c-warn:#B54708; --c-ok:#1F8A50; --c-neutral:#687182;
+  --mono:"Cascadia Code","Consolas",ui-monospace,monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{background:var(--bg);color:var(--txt);
+  font:13px/1.65 "Segoe UI","PingFang SC","Microsoft YaHei UI",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased}
+.mono{font-family:var(--mono);font-size:12px}
+svg{flex:none}
+.page{height:100vh;display:flex;flex-direction:column;overflow:hidden}
+
+/* ---------- 顶栏 ---------- */
+.topbar{height:52px;flex:none;display:flex;align-items:center;gap:12px;
+  padding:0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px}
+.brand .dotmark{width:22px;height:22px;border-radius:6px;background:var(--txt);
+  display:flex;align-items:center;justify-content:center;color:#fff}
+.tb-sep{width:1px;height:20px;background:var(--line)}
+.mode-chip{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--txt-2);
+  border:1px solid var(--line);border-radius:6px;padding:3px 8px;cursor:default}
+.mode-chip b{color:var(--txt);font-weight:600}
+.tb-select{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--txt-2);
+  border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+.tb-select:hover{background:var(--bg)}
+.tb-spacer{flex:1}
+.searchbox{display:flex;align-items:center;gap:8px;width:220px;height:30px;
+  border:1px solid var(--line);border-radius:6px;padding:0 8px;color:var(--txt-3);font-size:12px}
+.searchbox kbd{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--txt-3);
+  border:1px solid var(--line);border-radius:4px;padding:0 5px;background:var(--bg)}
+.run-ind{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--txt-2);
+  border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer;position:relative}
+.run-ind:hover{background:var(--bg)}
+.run-dot{width:6px;height:6px;border-radius:50%;background:var(--acc)}
+.rundrawer{position:absolute;top:40px;right:0;width:280px;background:var(--panel);
+  border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(26,29,38,.08);
+  padding:12px 14px;z-index:30;display:none;font-size:12px;color:var(--txt-2)}
+.run-ind.open .rundrawer{display:block}
+.rundrawer h5{font-size:12px;font-weight:600;color:var(--txt);margin-bottom:8px}
+.rundrawer .rd-row{display:flex;justify-content:space-between;padding:4px 0;border-top:1px solid var(--line)}
+.rundrawer .rd-row:first-of-type{border-top:none}
+
+/* ---------- 主体三栏 ---------- */
+.body{flex:1;display:flex;min-height:0}
+
+/* 左导航 */
+.nav{width:220px;flex:none;background:var(--panel);border-right:1px solid var(--line);
+  display:flex;flex-direction:column;padding:12px 10px}
+.btn-new{display:flex;align-items:center;gap:8px;height:32px;padding:0 10px;
+  background:var(--acc);color:#fff;border:none;border-radius:6px;font-size:13px;font-weight:600;
+  cursor:pointer;font-family:inherit}
+.btn-new:hover{filter:brightness(1.05)}
+.nav-group{margin-top:16px;font-size:12px;color:var(--txt-3);padding:0 8px;font-weight:600}
+.nav-item{display:flex;align-items:center;gap:8px;height:30px;padding:0 8px;margin-top:2px;
+  border-radius:6px;color:var(--txt-2);font-size:13px;cursor:pointer}
+.nav-item:hover{background:var(--bg)}
+.nav-item.active{background:var(--acc-soft);color:var(--acc);font-weight:600}
+.nav-item .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nav-fill{flex:1}
+.nav-user{display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid var(--line)}
+.avatar{width:26px;height:26px;border-radius:50%;background:var(--line);color:var(--txt-2);
+  display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.nav-user .nm{font-size:12px;color:var(--txt);font-weight:600;line-height:1.3}
+.nav-user .rl{font-size:12px;color:var(--txt-3)}
+
+/* 中央对话 */
+.chat{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--bg)}
+.chat-scroll{flex:1;overflow-y:auto;padding:16px 24px 12px}
+.chat-inner{max-width:720px;margin:0 auto}
+.msg-user{display:flex;justify-content:flex-end;align-items:flex-end;gap:8px;margin-bottom:10px}
+.bubble{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:8px 14px;max-width:520px;color:var(--txt)}
+.msg-time{font-family:var(--mono);font-size:12px;color:var(--txt-3);flex:none}
+/* 事实卡 */
+.factcard{border-left:2px solid var(--acc);padding:2px 0 2px 16px;margin:0 0 20px}
+.factcard h4{font-size:14px;font-weight:600;margin-bottom:10px}
+.factgrid{display:grid;grid-template-columns:1fr 1fr;column-gap:28px;row-gap:8px}
+.fact{display:flex;gap:10px;font-size:12px}
+.fact dt{color:var(--txt-3);width:76px;flex:none}
+.fact dd{color:var(--txt);min-width:0}
+.sev{display:inline-flex;align-items:center;gap:5px}
+.sd{width:6px;height:6px;border-radius:50%;flex:none}
+.sd-crit{background:var(--c-crit)} .sd-warn{background:var(--c-warn)}
+.sd-ok{background:var(--c-ok)} .sd-neu{background:var(--c-neutral)}
+.sd-acc{background:var(--acc)}
+/* 工具行 */
+.toolrow{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;
+  color:var(--txt-2);font-size:12px;cursor:pointer;margin:0 0 4px}
+.toolrow:hover{background:var(--panel)}
+.toolrow .dur{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--txt-3)}
+/* AI 文本 */
+.ai-p{color:var(--txt);margin-bottom:12px}
+.ai-p sup{color:var(--acc);font-size:12px;cursor:pointer;font-family:var(--mono)}
+.ai-p .m{font-family:var(--mono);font-size:12px}
+.src-line{border-top:1px solid var(--line);margin:16px 0 24px;padding-top:10px}
+.src-line .lbl{font-size:12px;color:var(--txt-3);margin-bottom:4px}
+.src-line .src{font-size:12px;color:var(--txt-2)}
+.src-line .src b{font-family:var(--mono);font-weight:400;color:var(--txt-2)}
+/* 候选列表 */
+.cands h4{font-size:14px;font-weight:600;margin-bottom:8px}
+.cand{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:6px;cursor:pointer}
+.cand:hover{background:var(--panel)}
+.cand.sel{background:var(--acc-soft)}
+.cand .no{font-family:var(--mono);font-size:12px;color:var(--txt-3);width:18px}
+.cand.sel .no{color:var(--acc)}
+.cand .radio{width:14px;height:14px;border:1.5px solid var(--txt-3);border-radius:50%;flex:none;position:relative}
+.cand.sel .radio{border-color:var(--acc)}
+.cand.sel .radio::after{content:"";position:absolute;inset:2.5px;border-radius:50%;background:var(--acc)}
+.cand .cd-t{font-size:13px;color:var(--txt)}
+.cand .cd-m{font-size:12px;color:var(--txt-3);margin-left:auto;font-family:var(--mono)}
+.countdown{font-size:12px;color:var(--txt-3);margin-top:8px;padding-left:10px}
+.countdown b{font-family:var(--mono);font-weight:400;color:var(--txt-2)}
+/* 输入框 */
+.composer{flex:none;border-top:1px solid var(--line);padding:14px 24px 16px;background:var(--bg)}
+.composer-in{max-width:720px;margin:0 auto}
+.cbox{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.cbox:focus-within{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc-soft)}
+.cbox textarea{width:100%;border:none;outline:none;resize:none;background:transparent;
+  font:13px/1.6 inherit-family;color:var(--txt);height:40px;font-family:inherit}
+.cbox-foot{display:flex;align-items:center;gap:6px;margin-top:6px}
+.cbtn{display:flex;align-items:center;gap:5px;border:1px solid var(--line);background:var(--panel);
+  border-radius:6px;padding:3px 8px;font-size:12px;color:var(--txt-2);cursor:pointer;font-family:inherit}
+.cbtn:hover{background:var(--bg)}
+.send{margin-left:auto;background:var(--acc);border:none;color:#fff;display:flex;align-items:center;
+  gap:6px;border-radius:6px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit}
+
+/* 右侧分析工作区 */
+.workspace{width:360px;flex:none;background:var(--panel);border-left:1px solid var(--line);
+  display:flex;flex-direction:column}
+.ws-head{flex:none;display:flex;align-items:center;gap:8px;height:44px;padding:0 14px;border-bottom:1px solid var(--line)}
+.ws-head h3{font-size:14px;font-weight:600;flex:1}
+.ws-collapse{border:1px solid var(--line);background:var(--panel);border-radius:6px;width:24px;height:24px;
+  display:flex;align-items:center;justify-content:center;color:var(--txt-3);cursor:pointer}
+.ws-collapse:hover{background:var(--bg)}
+.ws-tabs{flex:none;display:flex;border-bottom:1px solid var(--line);padding:0 14px;gap:2px}
+.ws-tab{padding:9px 10px;font-size:12px;color:var(--txt-3);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+.ws-tab:hover{color:var(--txt-2)}
+.ws-tab.on{color:var(--txt);font-weight:600;border-bottom-color:var(--acc)}
+.ws-body{flex:1;overflow-y:auto;padding:14px}
+.ws-block{margin-bottom:18px}
+.ws-block h5{font-size:12px;font-weight:600;color:var(--txt-2);margin-bottom:8px}
+.ws-kv{display:flex;gap:8px;font-size:12px;padding:4px 0}
+.ws-kv .k{color:var(--txt-3);width:88px;flex:none}
+.ws-kv .v{color:var(--txt)}
+.ws-evi{display:flex;gap:8px;align-items:flex-start;padding:6px 0;border-top:1px solid var(--line);font-size:12px}
+.ws-evi:first-of-type{border-top:none}
+.ws-evi .v{color:var(--txt-2)}
+.mono12{font-family:var(--mono);font-size:12px}
+.ev-tbl{width:100%;border-collapse:collapse;font-size:12px}
+.ev-tbl td{padding:6px 0;border-top:1px solid var(--line);vertical-align:top}
+.ev-tbl tr:first-child td{border-top:none}
+.ev-tbl td.e{font-family:var(--mono);font-size:12px;color:var(--txt)}
+.ev-tbl td.j{color:var(--txt-3);text-align:right;width:24px}
+.ev-tbl td.vd{color:var(--txt-2);width:88px}
+.ws-open{display:flex;align-items:center;gap:8px;width:100%;border:1px solid var(--line);
+  background:var(--panel);border-radius:6px;padding:8px 10px;font-size:12px;color:var(--txt-2);
+  cursor:pointer;font-family:inherit;margin-top:4px}
+.ws-open:hover{background:var(--bg);color:var(--txt)}
+.ws-foot{flex:none;border-top:1px solid var(--line);padding:10px 14px}
+.ws-note{font-size:12px;color:var(--txt-3);border-left:2px solid var(--line);padding-left:10px}
+
+/* ---------- 第二屏：事件详情 ---------- */
+.detail{flex:1;overflow-y:auto;background:var(--bg)}
+.dwrap{max-width:1080px;margin:0 auto;padding:24px 28px 40px}
+.dhead{display:flex;align-items:flex-start;gap:14px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+.dhead .hi{flex:1}
+.dhead h1{font-size:20px;font-weight:700;line-height:1.3}
+.dhead .inc{font-family:var(--mono);font-size:12px;color:var(--txt-3);margin-top:2px}
+.dmeta{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:10px;font-size:12px;color:var(--txt-2)}
+.dmeta .it{display:flex;align-items:center;gap:6px}
+.dmeta .it b{font-family:var(--mono);font-weight:400;color:var(--txt)}
+.dacts{display:flex;gap:8px;flex:none}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:6px 12px;
+  font-size:12px;color:var(--txt-2);cursor:pointer;font-family:inherit}
+.btn:hover{background:var(--bg)}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.btn.primary:hover{filter:brightness(1.05)}
+.dcols{display:grid;grid-template-columns:1fr 1fr;gap:32px;padding:20px 0;border-bottom:1px solid var(--line)}
+.dsec h2{font-size:14px;font-weight:600;margin-bottom:12px}
+/* 时间线 */
+.tl{position:relative;padding-left:18px}
+.tl::before{content:"";position:absolute;left:5px;top:6px;bottom:6px;width:1px;background:var(--line)}
+.tl-it{position:relative;padding:0 0 14px}
+.tl-it:last-child{padding-bottom:0}
+.tl-dot{position:absolute;left:-18px;top:5px;width:11px;height:11px;border-radius:50%;
+  background:var(--panel);border:1.5px solid var(--c-neutral)}
+.tl-it.merged .tl-dot{background:var(--c-neutral)}
+.tl-it.run .tl-dot{border-color:var(--acc)}
+.tl-it.run .tl-dot::after{content:"";position:absolute;inset:2px;border-radius:50%;background:var(--acc)}
+.tl-t{font-family:var(--mono);font-size:12px;color:var(--txt-3)}
+.tl-tt{font-size:13px;color:var(--txt)}
+.tl-tt .sub{font-size:12px;color:var(--txt-2)}
+/* 根因 */
+.rc-concl{border-left:2px solid var(--acc);padding-left:14px;margin-bottom:14px;font-size:13px;color:var(--txt)}
+.rc-list{font-size:12px}
+.rc-it{display:flex;gap:8px;align-items:flex-start;padding:6px 0;border-top:1px solid var(--line)}
+.rc-it:first-of-type{border-top:none}
+.rc-it .v{color:var(--txt-2)}
+/* 拓扑 */
+.dsec.topo{padding:20px 0;border-bottom:1px solid var(--line)}
+.topo-box{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}
+.topo-legend{display:flex;gap:16px;margin-top:10px;font-size:12px;color:var(--txt-2)}
+.topo-legend span{display:flex;align-items:center;gap:6px}
+/* 工单表 */
+.dsec.tickets{padding:20px 0;border-bottom:1px solid var(--line)}
+table.tk{width:100%;border-collapse:collapse;font-size:12px}
+table.tk th{text-align:left;font-weight:600;color:var(--txt-3);padding:8px 12px;border-bottom:1px solid var(--line)}
+table.tk td{padding:9px 12px;border-bottom:1px solid var(--line);color:var(--txt)}
+table.tk tr:last-child td{border-bottom:none}
+table.tk td.m{font-family:var(--mono);font-size:12px}
+table.tk tbody tr:hover td{background:var(--panel)}
+/* 复核 */
+.review{padding:16px 0 0;font-size:12px;color:var(--txt-3)}
+.review p{margin-top:4px}
+</style>
+</head>
+<body>
+
+<!-- ============ 第一屏：智能对话页 ============ -->
+<section class="page">
+  <div class="topbar">
+    <div class="brand">
+      <span class="dotmark"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="4"/></svg></span>
+      智能运维助手
+    </div>
+    <div class="tb-sep"></div>
+    <div class="mode-chip">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>
+      能力模式 <b>诊断分析 v3</b>
+    </div>
+    <div class="tb-select">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/></svg>
+      生产环境
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 9l6 6 6-6"/></svg>
+    </div>
+    <div class="tb-select">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+      近 24 小时
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 9l6 6 6-6"/></svg>
+    </div>
+    <div class="tb-spacer"></div>
+    <div class="searchbox">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>
+      搜索事件、会话、资产
+      <kbd>⌘K</kbd>
+    </div>
+    <div class="run-ind" onclick="this.classList.toggle('open')">
+      <span class="run-dot"></span> 运行
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 9l6 6 6-6"/></svg>
+      <div class="rundrawer">
+        <h5>本次运行详情</h5>
+        <div class="rd-row"><span>通道</span><span class="mono">SSE · 已连接</span></div>
+        <div class="rd-row"><span>规则引擎</span><span class="mono">DB_CONNECTION_PRESSURE v2</span></div>
+        <div class="rd-row"><span>分析流水</span><span class="mono">analysis_run v3</span></div>
+        <div class="rd-row"><span>工具耗时</span><span class="mono">query_metrics 1.8s</span></div>
+        <div class="rd-row"><span>工具耗时</span><span class="mono">fetch_topology 0.6s</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="body">
+    <!-- 左导航 -->
+    <nav class="nav">
+      <button class="btn-new">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 5v14M5 12h14"/></svg>
+        新建对话
+      </button>
+      <div class="nav-group">进行中</div>
+      <div class="nav-item active"><span class="sd sd-acc" style="width:6px;height:6px;border-radius:50%"></span><span class="t">订单数据库连接压力诊断</span></div>
+      <div class="nav-group">今日</div>
+      <div class="nav-item"><span class="t">支付网关超时归因</span></div>
+      <div class="nav-item"><span class="t">库存服务容量评估</span></div>
+      <div class="nav-group">更早</div>
+      <div class="nav-item"><span class="t">缓存集群命中率下降</span></div>
+      <div class="nav-item"><span class="t">网关 5xx 抖动复盘</span></div>
+      <div class="nav-fill"></div>
+      <div class="nav-user">
+        <div class="avatar">YW</div>
+        <div><div class="nm">运维一组 · 值班</div><div class="rl">SRE 成员</div></div>
+      </div>
+    </nav>
+
+    <!-- 中央对话 -->
+    <main class="chat">
+      <div class="chat-scroll">
+        <div class="chat-inner">
+
+          <div class="msg-user">
+            <div class="msg-time mono">22:09:40</div>
+            <div class="bubble">order-db-01 连接压力这个事件，根因是什么？现在恢复到什么程度了？</div>
+          </div>
+
+          <!-- 事实卡 -->
+          <div class="factcard">
+            <h4>事件事实</h4>
+            <div class="factgrid">
+              <div class="fact"><dt>事件编号</dt><dd class="mono">INC-20261130-000143</dd></div>
+              <div class="fact"><dt>严重度</dt><dd><span class="sev"><span class="sd sd-crit"></span>HIGH</span></dd></div>
+              <div class="fact"><dt>状态</dt><dd><span class="sev"><span class="sd sd-acc"></span>RECOVERING</span></dd></div>
+              <div class="fact"><dt>确认窗口</dt><dd class="mono">剩余 2m41s</dd></div>
+              <div class="fact"><dt>资产</dt><dd class="mono">order-db-01（金仓主库）</dd></div>
+              <div class="fact"><dt>命中规则</dt><dd class="mono">DB_CONNECTION_PRESSURE v2</dd></div>
+              <div class="fact"><dt>关键指标</dt><dd class="mono">connection_usage 峰值 96.4%</dd></div>
+              <div class="fact"><dt>阈值 / 持续</dt><dd class="mono">90 · 持续 5m42s</dd></div>
+              <div class="fact"><dt>诊断结论</dt><dd><span class="sev"><span class="sd sd-warn"></span>suspected</span></dd></div>
+              <div class="fact"><dt>缺失证据</dt><dd class="mono">pool_wait_time（UNKNOWN）</dd></div>
+            </div>
+          </div>
+
+          <!-- 工具执行 -->
+          <div class="toolrow">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+            query_metrics · order-db-01 · connection_usage
+            <span class="dur">1.8s</span>
+          </div>
+          <div class="toolrow" style="margin-bottom:16px">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5L6 16.8M12 7.5l6 9.3"/></svg>
+            fetch_topology · 订单依赖链
+            <span class="dur">0.6s</span>
+          </div>
+
+          <!-- AI 解释 -->
+          <div>
+            <div class="msg-time mono" style="margin-bottom:6px">22:10:12 · 分析流水 analysis_run v3</div>
+            <p class="ai-p">根据指标与依赖链证据，初步判定根因为<strong>批处理任务集中拉起导致连接池耗尽</strong>：<span class="m">connection_usage</span> 于 22:00:14 触发告警后持续攀升，峰值达 <span class="m">96.4%</span>（阈值 90，持续 5m42s，覆盖率 0.94），与订单服务 22:01:02、支付服务 22:02:47 相继出现的请求超时在时间与依赖方向上一致<sup>[1]</sup><sup>[2]</sup>。22:03:10 命中规则 <span class="m">DB_CONNECTION_PRESSURE v2</span>，随后自动建立工单并进入回落确认；当前连接占用已回落，事件处于 RECOVERING 状态<sup>[1]</sup>。</p>
+            <p class="ai-p">结论级别为 <span class="m">suspected</span>：批处理侧的 <span class="m">pool_wait_time</span> 指标缺失（UNKNOWN），尚不能排除连接泄漏因素，建议在确认窗内补充采集后再做终判<sup>[2]</sup>。已为该事件关联工单 <span class="m">TCK-20261130-000088</span>，外部单 <span class="m">EMS-77213</span> 已对账<sup>[3]</sup>。</p>
+            <div class="src-line">
+              <div class="lbl">来源</div>
+              <div class="src">[1] <b>metrics_order-db-01_20261130.csv</b> · 采集覆盖率 0.94 · 22:00–22:07 区间</div>
+              <div class="src">[2] <b>运维知识库 · 数据库连接压力手册</b> · v2.3 · §4.1 根因判定</div>
+              <div class="src">[3] <b>工单系统同步记录</b> · TCK-20261130-000088 · APPEND analysis_v3</div>
+            </div>
+          </div>
+
+          <!-- 候选事件 -->
+          <div class="cands" style="margin-bottom:8px">
+            <h4>关联候选事件 · 请确认归属</h4>
+            <div class="cand sel">
+              <span class="no">1</span><span class="radio"></span>
+              <span class="cd-t">批处理任务集中拉起导致连接池耗尽</span>
+              <span class="cd-m">同簇候选</span>
+            </div>
+            <div class="cand">
+              <span class="no">2</span><span class="radio"></span>
+              <span class="cd-t">应用侧连接泄漏缓慢占用</span>
+              <span class="cd-m">匹配 0.54</span>
+            </div>
+            <div class="cand">
+              <span class="no">3</span><span class="radio"></span>
+              <span class="cd-t">金仓主库参数变更引发连接上限回退</span>
+              <span class="cd-m">匹配 0.22</span>
+            </div>
+            <div class="countdown">候选选择将于 <b>2m41s</b> 后过期，过期则按候选 1 暂存并进入人工复核队列。</div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- 输入框 -->
+      <div class="composer">
+        <div class="composer-in">
+          <div class="cbox">
+            <textarea placeholder="继续追问，例如：pool_wait_time 补采后重新判定"></textarea>
+            <div class="cbox-foot">
+              <button class="cbtn">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21.4 11.1l-9.5 9.5a6 6 0 01-8.5-8.5l9.6-9.6a4 4 0 015.7 5.7l-9.6 9.6a2 2 0 01-2.8-2.8l8.9-8.9"/></svg>
+                附件
+              </button>
+              <button class="cbtn">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/></svg>
+                引用资产
+              </button>
+              <button class="send">发送
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4z"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 右侧分析工作区 -->
+    <aside class="workspace">
+      <div class="ws-head">
+        <h3>分析工作区</h3>
+        <span class="mono12" style="color:var(--txt-3)">INC-20261130-000143</span>
+        <button class="ws-collapse" title="折叠">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+      </div>
+      <div class="ws-tabs">
+        <div class="ws-tab on">根因</div>
+        <div class="ws-tab">证据</div>
+        <div class="ws-tab">拓扑</div>
+      </div>
+      <div class="ws-body">
+        <div class="ws-block">
+          <h5>根因结论</h5>
+          <div class="ws-note">批处理任务集中拉起导致连接池耗尽，结论级别 <span class="mono12">suspected</span>，待 <span class="mono12">pool_wait_time</span> 补采后终判。</div>
+        </div>
+        <div class="ws-block">
+          <h5>判定要素</h5>
+          <div class="ws-kv"><span class="k">规则</span><span class="v mono12">DB_CONNECTION_PRESSURE v2</span></div>
+          <div class="ws-kv"><span class="k">分析流水</span><span class="v mono12">analysis_run v3</span></div>
+          <div class="ws-kv"><span class="k">峰值 / 阈值</span><span class="v mono12">96.4% / 90</span></div>
+          <div class="ws-kv"><span class="k">持续 / 覆盖率</span><span class="v mono12">5m42s / 0.94</span></div>
+        </div>
+        <div class="ws-block">
+          <h5>影响范围</h5>
+          <div class="ws-evi"><span class="sd sd-crit" style="margin-top:6px"></span><span class="v">订单服务 · 已观测（22:01:02 超时）</span></div>
+          <div class="ws-evi"><span class="sd sd-crit" style="margin-top:6px"></span><span class="v">支付服务 · 已观测（22:02:47 超时）</span></div>
+          <div class="ws-evi"><span class="sd sd-warn" style="margin-top:6px"></span><span class="v">库存服务 · 潜在</span></div>
+        </div>
+        <div class="ws-block">
+          <h5>缺失证据</h5>
+          <div class="ws-evi"><span class="sd sd-neu" style="margin-top:6px"></span><span class="v"><span class="mono12">pool_wait_time</span> · UNKNOWN · 建议补采</span></div>
+        </div>
+        <div class="ws-block">
+          <h5>证据清单</h5>
+          <table class="ev-tbl">
+            <tr>
+              <td class="e">anchor_alert db_connections_high</td><td class="j">×1</td>
+              <td class="vd"><span class="sev"><span class="sd sd-ok"></span>支持</span></td>
+            </tr>
+            <tr>
+              <td class="e">symptom_alert 获取连接超时</td><td class="j">×3</td>
+              <td class="vd"><span class="sev"><span class="sd sd-ok"></span>支持</span></td>
+            </tr>
+            <tr>
+              <td class="e">active_dependency 当时拓扑 DEPENDS_ON</td><td class="j">×2 跳</td>
+              <td class="vd"><span class="sev"><span class="sd sd-neu"></span>缺失</span></td>
+            </tr>
+          </table>
+        </div>
+      </div>
+      <div class="ws-foot">
+        <button class="ws-open">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M15 3h6v6M10 14L21 3M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6"/></svg>
+          打开工单 TCK-20261130-000088
+        </button>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<!-- ============ 第二屏：运维事件详情页 ============ -->
+<section class="page">
+  <div class="topbar">
+    <div class="brand">
+      <span class="dotmark"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="4"/></svg></span>
+      智能运维助手
+    </div>
+    <div class="tb-sep"></div>
+    <div class="tb-select">生产环境
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 9l6 6 6-6"/></svg>
+    </div>
+    <div class="tb-select">近 24 小时
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 9l6 6 6-6"/></svg>
+    </div>
+    <div class="tb-spacer"></div>
+    <div class="searchbox">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>
+      搜索事件、会话、资产
+      <kbd>⌘K</kbd>
+    </div>
+    <div class="run-ind" onclick="this.classList.toggle('open')">
+      <span class="run-dot"></span> 运行
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 9l6 6 6-6"/></svg>
+      <div class="rundrawer">
+        <h5>本次运行详情</h5>
+        <div class="rd-row"><span>通道</span><span class="mono">SSE · 已连接</span></div>
+        <div class="rd-row"><span>规则引擎</span><span class="mono">DB_CONNECTION_PRESSURE v2</span></div>
+        <div class="rd-row"><span>分析流水</span><span class="mono">analysis_run v3</span></div>
+        <div class="rd-row"><span>数据同步</span><span class="mono">ticket_sync 已完成</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="detail">
+    <div class="dwrap">
+      <!-- 1 头部区 -->
+      <div class="dhead">
+        <div class="hi">
+          <h1>订单数据库连接压力</h1>
+          <div class="inc">INC-20261130-000143</div>
+          <div class="dmeta">
+            <span class="it"><span class="sd sd-crit"></span>HIGH</span>
+            <span class="it"><span class="sd sd-acc"></span>RECOVERING</span>
+            <span class="it">资产 <b>order-db-01</b>（金仓主库）</span>
+            <span class="it">影响 订单服务 / 支付服务（已观测），库存服务（潜在）</span>
+            <span class="it">告警 <b>2026-11-30 22:00:14</b></span>
+            <span class="it">确认窗 <b>剩 2m41s</b></span>
+          </div>
+        </div>
+        <div class="dacts">
+          <button class="btn">导出报告</button>
+          <button class="btn">转人工复核</button>
+          <button class="btn primary">确认恢复</button>
+        </div>
+      </div>
+
+      <!-- 2 双栏：时间线 + 根因 -->
+      <div class="dcols">
+        <div class="dsec">
+          <h2>事件时间线</h2>
+          <div class="tl">
+            <div class="tl-it merged">
+              <span class="tl-dot"></span>
+              <div class="tl-t">22:00:14</div>
+              <div class="tl-tt">告警触发 <span class="sub">· connection_usage 越限，已归并同类告警 ×3</span></div>
+            </div>
+            <div class="tl-it merged">
+              <span class="tl-dot"></span>
+              <div class="tl-t">22:01:02</div>
+              <div class="tl-tt">订单服务请求超时 <span class="sub">· 已观测影响</span></div>
+            </div>
+            <div class="tl-it merged">
+              <span class="tl-dot"></span>
+              <div class="tl-t">22:02:47</div>
+              <div class="tl-tt">支付服务请求超时 <span class="sub">· 已观测影响</span></div>
+            </div>
+            <div class="tl-it">
+              <span class="tl-dot"></span>
+              <div class="tl-t">22:03:10</div>
+              <div class="tl-tt">命中规则 DB_CONNECTION_PRESSURE v2 <span class="sub">· analysis_run v3 判定 suspected</span></div>
+            </div>
+            <div class="tl-it">
+              <span class="tl-dot"></span>
+              <div class="tl-t">22:03:12</div>
+              <div class="tl-tt">建立工单 TCK-20261130-000088 <span class="sub">· 外部单 EMS-77213 已同步</span></div>
+            </div>
+            <div class="tl-it run">
+              <span class="tl-dot"></span>
+              <div class="tl-t">22:07:03</div>
+              <div class="tl-tt">指标回落，恢复确认中 <span class="sub">· 确认窗剩 2m41s</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="dsec">
+          <h2>根因结论</h2>
+          <div class="rc-concl">批处理任务集中拉起导致连接池耗尽：<span class="m mono">connection_usage</span> 峰值 96.4%（阈值 90，持续 5m42s，覆盖率 0.94），下游超时与依赖方向一致。结论级别 <span class="mono">suspected</span>。</div>
+          <div class="rc-list">
+            <div class="rc-it"><span class="sd sd-ok" style="margin-top:6px"></span><span class="v">支持 · 告警与订单/支付超时的时间先后与依赖方向一致</span></div>
+            <div class="rc-it"><span class="sd sd-ok" style="margin-top:6px"></span><span class="v">支持 · 规则 DB_CONNECTION_PRESSURE v2 命中，指标覆盖率 0.94</span></div>
+            <div class="rc-it"><span class="sd sd-neu" style="margin-top:6px"></span><span class="v">缺失 · pool_wait_time（UNKNOWN），无法排除连接泄漏</span></div>
+          </div>
+          <div style="margin-top:14px"><button class="btn">发起人工复核</button></div>
+        </div>
+      </div>
+
+      <!-- 3 拓扑 -->
+      <div class="dsec topo">
+        <h2>依赖拓扑</h2>
+        <div class="topo-box">
+          <svg width="100%" height="180" viewBox="0 0 900 180" fill="none">
+            <g stroke="#E6E8EE" stroke-width="1.5">
+              <path d="M170 90 C 230 90 240 45 300 45" />
+              <path d="M170 90 C 230 90 240 90 300 90" />
+              <path d="M170 90 C 230 90 240 135 300 135" />
+              <path d="M430 45 C 490 45 500 90 560 90" />
+              <path d="M430 90 C 490 90 500 90 560 90" />
+              <path d="M430 135 C 490 135 500 90 560 90" />
+              <path d="M690 90 C 730 90 740 90 770 90" />
+            </g>
+            <g font-family="Segoe UI,PingFang SC,sans-serif" font-size="12" fill="#1A1D26">
+              <!-- 批处理 -->
+              <rect x="60" y="72" width="110" height="36" rx="6" fill="#FFFFFF" stroke="#E6E8EE"/>
+              <circle cx="78" cy="90" r="4" fill="#687182"/>
+              <text x="92" y="94">批处理任务</text>
+              <!-- order-db-01 -->
+              <rect x="300" y="72" width="130" height="36" rx="6" fill="#FFFFFF" stroke="#B42318"/>
+              <circle cx="318" cy="90" r="4" fill="#B42318"/>
+              <text x="332" y="94">order-db-01</text>
+              <!-- 下游 -->
+              <rect x="560" y="27" width="130" height="36" rx="6" fill="#FFFFFF" stroke="#E6E8EE"/>
+              <circle cx="578" cy="45" r="4" fill="#B42318"/>
+              <text x="592" y="49">订单服务</text>
+              <rect x="560" y="72" width="130" height="36" rx="6" fill="#FFFFFF" stroke="#E6E8EE"/>
+              <circle cx="578" cy="90" r="4" fill="#B42318"/>
+              <text x="592" y="94">支付服务</text>
+              <rect x="560" y="117" width="130" height="36" rx="6" fill="#FFFFFF" stroke="#E6E8EE"/>
+              <circle cx="578" cy="135" r="4" fill="#B54708"/>
+              <text x="592" y="139">库存服务</text>
+              <!-- 用户 -->
+              <rect x="770" y="72" width="80" height="36" rx="6" fill="#FFFFFF" stroke="#E6E8EE"/>
+              <circle cx="788" cy="90" r="4" fill="#687182"/>
+              <text x="800" y="94">用户侧</text>
+            </g>
+            <g font-family="Consolas,monospace" font-size="12" fill="#878D9C">
+              <text x="440" y="34">connection_usage 96.4%</text>
+              <text x="720" y="80">超时 22:01:02</text>
+            </g>
+          </svg>
+          <div class="topo-legend">
+            <span><span class="sd sd-crit"></span>已观测影响</span>
+            <span><span class="sd sd-warn"></span>潜在影响</span>
+            <span><span class="sd sd-neu"></span>正常 / 未受影响</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4 工单区 -->
+      <div class="dsec tickets">
+        <h2>关联工单</h2>
+        <table class="tk">
+          <thead>
+            <tr><th>类型</th><th>编号</th><th>状态</th><th>追加记录</th><th>对账状态</th><th>更新时间</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>主单</td><td class="m">TCK-20261130-000088</td>
+              <td><span class="sev"><span class="sd sd-acc"></span>处理中</span></td>
+              <td class="m">APPEND:analysis_v3 ×1</td>
+              <td><span class="sev"><span class="sd sd-ok"></span>已对账</span></td>
+              <td class="m">22:03:12</td>
+            </tr>
+            <tr>
+              <td>外部单</td><td class="m">EMS-77213</td>
+              <td><span class="sev"><span class="sd sd-warn"></span>EXTERNAL_OPEN</span></td>
+              <td class="m">—</td>
+              <td><span class="sev"><span class="sd sd-ok"></span>已对账</span></td>
+              <td class="m">22:03:12</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 5 复核说明 -->
+      <div class="review">
+        <h5 style="font-size:12px;font-weight:600;color:var(--txt-2)">复核说明</h5>
+        <p>本页结论由规则 DB_CONNECTION_PRESSURE v2 与分析流水 analysis_run v3 自动生成，级别为 suspected；因缺失证据 pool_wait_time（UNKNOWN），终判需人工复核确认。确认窗（2m41s）内未确认将自动进入人工复核队列，时间线与工单状态随后续同步更新。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</body>
+</html>

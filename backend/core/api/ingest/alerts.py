@@ -68,4 +68,10 @@ def ingest_alerts(
         )
     finally:
         request_id_var.reset(token_var)
+    # 提交后唤醒归并（q.episode）：主记录已落 delivery_processing(PENDING)，
+    # 队列消息只是唤醒信号；投递失败由 beat delivery.rescan 兜底补投。
+    if isinstance(result, dict) and int(result.get("accepted") or 0) > 0:
+        from backend.core.workers.tasks.alerts import _wake_episode_merge
+
+        _wake_episode_merge()
     return {"data": result}

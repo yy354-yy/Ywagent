@@ -52,6 +52,7 @@ class Citation:
     section_path: str | None
     snippet: str
     document_version_id: int | None = None
+    chunk_id: int | None = None  # 评测/精确定位用；对外保持向后兼容的可选字段
 
 
 @dataclass
@@ -164,6 +165,7 @@ class CitationBuilder:
                 doc_id=doc_id, doc_name=doc_name, version=version,
                 chunk_seq=seq, section_path=section_path, snippet=snippet,
                 document_version_id=cand.version_id,
+                chunk_id=cand.chunk_id,
             ))
         return out
 

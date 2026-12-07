@@ -21,16 +21,12 @@ logger = logging.getLogger(__name__)
 
 @celery_app.task(base=ContextTask, name="document.index_consistency")
 def document_index_consistency() -> dict[str, int]:
-    from redis import Redis
-
     from backend.core.infrastructure.milvus import MilvusVectorStore
     from backend.core.modules.knowledge.service import KnowledgeService
-    from backend.settings import get_settings
     from backend.shared.persistence.base import current_session, transactional
 
-    url = get_settings().redis_url
-    if not url:
-        raise RuntimeError("OPS_REDIS_URL is required for document.index_consistency")
+    # 单活由 ContextTask 统一持有 `lock:beat:document.index_consistency`（M0-TK-08），
+    # 本任务体不再自建锁，避免同一任务重复加锁导致自我跳过。
     totals = {"checked": 0, "mismatched": 0, "unavailable": 0}
 
     @transactional()
@@ -41,31 +37,22 @@ def document_index_consistency() -> dict[str, int]:
     def enqueue(version_id: int, revision: int, collection: str) -> bool:
         return KnowledgeService.queue_index_rebuild(current_session(), version_id, revision, collection)
 
-    with Redis.from_url(url, socket_connect_timeout=5, socket_timeout=5) as redis:
-        lock = redis.lock("lock:beat:document.index_consistency", timeout=120, blocking=False)
-        if not lock.acquire():
-            return totals
-        try:
-            after_id = 0
-            while rows := snapshot(after_id):
-                for version_id, revision, collection, expected in rows:
-                    after_id = int(version_id)
-                    lock.reacquire()
-                    try:
-                        actual = MilvusVectorStore(collection).count_by_version(version_id)
-                    except Exception:
-                        logger.exception("Knowledge index check unavailable for version %s", version_id)
-                        totals["unavailable"] += 1
-                        continue
-                    totals["checked"] += 1
-                    if actual != expected:
-                        if enqueue(version_id, revision, collection):
-                            totals["mismatched"] += 1
-                            logger.warning("Knowledge index mismatch for version %s: database=%s milvus=%s",
-                                           version_id, expected, actual)
-        finally:
-            if lock.owned():
-                lock.release()
+    after_id = 0
+    while rows := snapshot(after_id):
+        for version_id, revision, collection, expected in rows:
+            after_id = int(version_id)
+            try:
+                actual = MilvusVectorStore(collection).count_by_version(version_id)
+            except Exception:
+                logger.exception("Knowledge index check unavailable for version %s", version_id)
+                totals["unavailable"] += 1
+                continue
+            totals["checked"] += 1
+            if actual != expected:
+                if enqueue(version_id, revision, collection):
+                    totals["mismatched"] += 1
+                    logger.warning("Knowledge index mismatch for version %s: database=%s milvus=%s",
+                                   version_id, expected, actual)
     return totals
 
 
@@ -131,14 +118,14 @@ def document_process(job_id: int) -> str:
         final = process_document(doc_version_id, rebuild_collection=(claimed.payload_json or {}).get("rebuild_collection"))
     except Exception as exc:  # noqa: BLE001 — 管道异常 → job FAILED（retryable）
         logger.error("document.process failed job=%s: %s", job_id, exc)
+        reason = f"{type(exc).__name__}: {exc}"[:500]
 
         @transactional()
         def _fail():
             from backend.shared.persistence.base import current_session
 
             TaskEngine(current_session()).fail(
-                job_id, claimed.execution_token, f"{type(exc).__name__}: {exc}"[:500],
-                retryable=True)
+                job_id, claimed.execution_token, reason, retryable=True)
 
         _fail()
         return "FAILED"

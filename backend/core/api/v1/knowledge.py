@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from pydantic import BaseModel, Field
 
@@ -44,12 +46,114 @@ class DeprecateIn(BaseModel):
     reason: str = Field(default="DELISTED", max_length=32)
 
 
+class WikiSourceIn(BaseModel):
+    """Wiki 同步源新建（M3-04）。"""
+
+    name: str = Field(min_length=1, max_length=128)
+    base_url: str = Field(min_length=1, max_length=512)
+    space_key: str = Field(min_length=1, max_length=128)
+    knowledge_set_ids: list[int] = Field(default_factory=list)
+    credential_ref: int | None = None
+
+
+class WikiSourcePatch(BaseModel):
+    """Wiki 同步源更新（仅提交的字段生效；expected_revision 做 CAS）。"""
+
+    name: str | None = Field(default=None, max_length=128)
+    base_url: str | None = Field(default=None, max_length=512)
+    space_key: str | None = Field(default=None, max_length=128)
+    knowledge_set_ids: list[int] | None = None
+    credential_ref: int | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class WikiStatusIn(BaseModel):
+    """Wiki 源启停。"""
+
+    status: str = Field(max_length=16)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class CaseIngestIn(BaseModel):
+    """已复核案例入库（可选知识集）。"""
+
+    knowledge_set_ids: list[int] = Field(default_factory=list)
+
+
+# ---- 知识集 CRUD（06 §8.4；前端表单交互） ------------------------------------
+class KnowledgeSetIn(BaseModel):
+    """新建知识库：名称 + 分类/分级 + 检索策略（策略键见 GET /sets/policy-fields）。"""
+
+    name: str = Field(min_length=1, max_length=256)
+    category: str | None = Field(default=None, max_length=64)
+    grade: str = Field(default="INTERNAL", max_length=16)
+    retriever_config: dict | None = None
+
+
+class KnowledgeSetPatch(BaseModel):
+    """更新知识库（仅提交字段生效；expected_revision 做 CAS）。"""
+
+    name: str | None = Field(default=None, max_length=256)
+    category: str | None = Field(default=None, max_length=64)
+    grade: str | None = Field(default=None, max_length=16)
+    retriever_config: dict | None = None
+    status: str | None = Field(default=None, max_length=16)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class KnowledgeSetMemberIn(BaseModel):
+    """挂载文档版本到知识集。"""
+
+    document_version_id: int = Field(ge=1)
+
+
+class ChunkConfigBody(BaseModel):
+    """分段配置（模式/分隔符/块大小/重叠）。范围校验由 pipeline.normalize 统一做。"""
+
+    mode: str = Field(default="PARENT_CHILD")
+    separator_preset: str = Field(default="PARAGRAPH")
+    separator: str | None = None
+    chunk_size: int = Field(default=128, ge=0)
+    overlap: int = Field(default=0, ge=0)
+    parent_size: int = Field(default=512, ge=0)
+
+
+def _operator(user: AuthContext) -> str:
+    return user.username or "api"
+
+
+def _parse_ks_ids(raw: str) -> list[int]:
+    """解析 upload 表单的 knowledge_set_ids：兼容 "1,2" 与 JSON 数组 "[1,2]"。
+
+    表单字段本身是字符串（multipart），前端历史上两种写法都出现过；
+    统一在此宽容解析，避免把 "[1,2]" 当成空列表导致成员未挂载。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            out: list[int] = []
+            for item in parsed:
+                try:
+                    out.append(int(str(item).strip()))
+                except (TypeError, ValueError):
+                    continue
+            return out
+    return [int(x) for x in text.split(",") if x.strip().isdigit()]
+
+
 @router.post("/documents")
 def upload_document(
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
     owner_org: str | None = Form(default=None),
     knowledge_set_ids: str = Form(default=""),   # 逗号分隔
+    chunk_config: str = Form(default=""),       # JSON 字符串；空 = 默认父子分段
     user: AuthContext = Depends(require_permission("knowledge:manage")),
 ) -> dict:
     """multipart 上传：文件入 MinIO 原件桶 + 建 UPLOADED 版本 → q.document 管道。"""
@@ -58,7 +162,19 @@ def upload_document(
         from backend.shared.common.errors import ApiError
 
         raise ApiError("COMMON-0422", details={"field": "file", "reason": "empty file"})
-    ks_ids = [int(x) for x in knowledge_set_ids.split(",") if x.strip().isdigit()]
+    ks_ids = _parse_ks_ids(knowledge_set_ids)
+    parsed_config: dict | None = None
+    if chunk_config.strip():
+        from backend.shared.common.errors import ApiError
+
+        try:
+            parsed_config = json.loads(chunk_config)
+        except json.JSONDecodeError as exc:
+            raise ApiError("COMMON-0422", details={
+                "field": "chunk_config", "reason": "invalid_json"}) from exc
+        if not isinstance(parsed_config, dict):
+            raise ApiError("COMMON-0422", details={
+                "field": "chunk_config", "reason": "must be object"})
 
     @transactional()
     def _run() -> dict:
@@ -67,6 +183,100 @@ def upload_document(
         return _svc().upload_document(
             current_session(), filename=file.filename or "upload.md", data=data,
             title=title, owner_org=owner_org, knowledge_set_ids=ks_ids,
+            created_by=user.username or "api", chunk_config=parsed_config,
+        )
+
+    return {"data": _run()}
+
+
+@router.get("/chunk-options")
+def get_chunk_options(
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """分段向导选项：模式说明、分隔符预设、默认值与取值约束。"""
+    return {"data": _svc().chunk_options()}
+
+
+@router.get("/documents/{doc_version_id}/chunks")
+def list_document_chunks(
+    doc_version_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    keyword: str | None = Query(default=None, max_length=128),
+    grouped: bool = Query(default=False),
+    user: AuthContext = Depends(require_permission("knowledge:read")),  # noqa: B008
+) -> dict:
+    """分段明细（父段/子段 + 正文），供页面查看与人工修改。
+
+    grouped=true：按父段分页的树形结构（父段下挂子段）。
+    """
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_chunks(
+            current_session(), doc_version_id,
+            page=page, page_size=page_size, keyword=keyword, grouped=grouped)
+
+    return {"data": _run()}
+
+
+class ChunkUpdateBody(BaseModel):
+    """人工修改分段正文。"""
+
+    content: str = Field(min_length=1, max_length=8000)
+
+
+@router.patch("/chunks/{chunk_id}")
+def update_chunk(
+    chunk_id: int,
+    body: ChunkUpdateBody,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),  # noqa: B008
+) -> dict:
+    """修改分段正文 → 重新分词/向量化并立即生效（写审计）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().update_chunk(
+            current_session(), chunk_id, body.content,
+            operator=user.username or "api")
+
+    return {"data": _run()}
+
+
+@router.get("/documents/{doc_version_id}/chunk-config")
+def get_document_chunk_config(
+    doc_version_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """读取版本分段配置 + 已落库父/子段数量。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().get_chunk_config(current_session(), doc_version_id)
+
+    return {"data": _run()}
+
+
+@router.put("/documents/{doc_version_id}/chunk-config")
+def update_document_chunk_config(
+    doc_version_id: int,
+    body: ChunkConfigBody,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """修改分段配置并重切（清空旧 chunk/term，重新入队）；仅未发布状态可改。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().update_chunk_config(
+            current_session(), doc_version_id, body.model_dump(),
             created_by=user.username or "api",
         )
 
@@ -76,18 +286,20 @@ def upload_document(
 @router.get("/documents")
 def list_documents(
     status: str | None = Query(default=None, max_length=24),
+    knowledge_set_id: int | None = Query(default=None, ge=1),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     user: AuthContext = Depends(require_permission("knowledge:manage")),
 ) -> dict:
-    """文档列表 + 管道状态（04 §8 状态机可视）。"""
+    """文档列表 + 管道状态（可按知识库过滤，返回所属知识库 id 列表）。"""
 
     @transactional()
     def _run() -> dict:
         from backend.shared.persistence.base import current_session
 
         return _svc().list_documents(
-            current_session(), status=status, page=page, page_size=page_size)
+            current_session(), status=status, page=page, page_size=page_size,
+            knowledge_set_id=knowledge_set_id)
 
     data = _run()
     return {"data": data["items"], "page": data["page"],
@@ -131,6 +343,23 @@ def deprecate_document(
     return {"data": _run()}
 
 
+@router.post("/documents/{doc_id}/republish")
+def republish_document(
+    doc_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """重新上架：DEPRECATED 版本重置后重新入队（复用原件与分段）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().republish_document(
+            current_session(), doc_id, created_by=user.username or "api")
+
+    return {"data": _run()}
+
+
 @router.post("/search")
 def search_knowledge(
     body: SearchIn,
@@ -164,3 +393,273 @@ def download_attachment(
         headers={"Content-Disposition": f'attachment; filename="attachment-{attachment_id}"',
                  "Cache-Control": "private, no-store"},
     )
+
+
+# ---- M3-04 知识库页面 / Wiki 增量同步 / 案例入库 -------------------------------
+@router.get("/sets")
+def list_knowledge_sets(
+    status: str | None = Query(default="ACTIVE", max_length=16),
+    include_disabled: bool = Query(default=False),
+    keyword: str | None = Query(default=None, max_length=128),
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """知识集列表（附成员数/文档数与引用数；默认只返回 ACTIVE）。"""
+
+    @transactional()
+    def _run() -> list:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_knowledge_sets(
+            current_session(), status=status, include_disabled=include_disabled,
+            keyword=keyword)
+
+    return {"data": _run()}
+
+
+@router.get("/sets/policy-fields")
+def knowledge_set_policy_fields(
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """检索策略字段目录（类型/默认值/范围），前端据此渲染表单。"""
+    return {"data": _svc().retriever_policy_fields()}
+
+
+@router.post("/sets")
+def create_knowledge_set(
+    body: KnowledgeSetIn,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """新建知识集：名称唯一，检索策略白名单校验。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().create_knowledge_set(
+            current_session(), name=body.name,
+            retriever_config=body.retriever_config, created_by=_operator(user),
+            owner_user_id=getattr(user, "user_id", None),
+            category=body.category, grade=body.grade)
+
+    return {"data": _run()}
+
+
+@router.get("/sets/{ks_id}")
+def get_knowledge_set(
+    ks_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """知识集详情（含 ACTIVE 成员文档列表）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().get_knowledge_set(current_session(), ks_id)
+
+    return {"data": _run()}
+
+
+@router.patch("/sets/{ks_id}")
+def update_knowledge_set(
+    ks_id: int,
+    body: KnowledgeSetPatch,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """更新名称/检索策略/状态；传 expected_revision 时 409 COMMON-1409。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        values = body.model_dump(exclude_unset=True)
+        expected = values.pop("expected_revision", None)
+        return _svc().update_knowledge_set(
+            current_session(), ks_id, values,
+            expected_revision=expected, updated_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.delete("/sets/{ks_id}")
+def delete_knowledge_set(
+    ks_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """删除知识集：有 ACTIVE 成员或仍被助手/Wiki 源引用时 409。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().delete_knowledge_set(
+            current_session(), ks_id, deleted_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.get("/sets/{ks_id}/members")
+def list_knowledge_set_members(
+    ks_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """知识集成员（ACTIVE；带文档与版本状态）。"""
+
+    @transactional()
+    def _run() -> list:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_set_members(current_session(), ks_id)
+
+    return {"data": _run()}
+
+
+@router.post("/sets/{ks_id}/members")
+def add_knowledge_set_member(
+    ks_id: int,
+    body: KnowledgeSetMemberIn,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """挂载文档版本到知识集（REMOVED 复活 / ACTIVE 幂等）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().add_set_member(
+            current_session(), ks_id, body.document_version_id,
+            created_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.delete("/sets/{ks_id}/members/{document_version_id}")
+def remove_knowledge_set_member(
+    ks_id: int,
+    document_version_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """从知识集移除（只置成员 REMOVED，不动文档/向量）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().remove_set_member(
+            current_session(), ks_id, document_version_id,
+            removed_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.get("/wiki-sources")
+def list_wiki_sources(
+    status: str | None = Query(default=None, max_length=16),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_wiki_sources(
+            current_session(), status=status, page=page, page_size=page_size)
+
+    data = _run()
+    return {"data": data["items"], "page": data["page"],
+            "page_size": data["page_size"], "total": data["total"]}
+
+
+@router.post("/wiki-sources")
+def create_wiki_source(
+    body: WikiSourceIn,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """新建 Wiki 源：保存前 EgressGuard 出站校验；名称唯一。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().create_wiki_source(
+            current_session(), name=body.name, base_url=body.base_url,
+            space_key=body.space_key, knowledge_set_ids=body.knowledge_set_ids,
+            credential_ref=body.credential_ref, created_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.put("/wiki-sources/{source_id}")
+def update_wiki_source(
+    source_id: int,
+    body: WikiSourcePatch,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """更新源；传 expected_revision 时做乐观锁（冲突 409 COMMON-1409）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        values = body.model_dump(exclude_unset=True)
+        expected = values.pop("expected_revision", None)
+        return _svc().update_wiki_source(
+            current_session(), source_id, values,
+            expected_revision=expected, updated_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.post("/wiki-sources/{source_id}/status")
+def set_wiki_source_status(
+    source_id: int,
+    body: WikiStatusIn,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().set_wiki_source_status(
+            current_session(), source_id, body.status,
+            expected_revision=body.expected_revision, actor=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.post("/wiki-sources/{source_id}/sync")
+def sync_wiki_source(
+    source_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """按水位增量同步：只取严格新于水位的页面，重复内容不升版本。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().sync_wiki(
+            current_session(), source_id, actor=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.post("/cases/{review_id}/ingest")
+def ingest_review_case(
+    review_id: int,
+    body: CaseIngestIn | None = None,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """已复核案例入库（doc_type=CASE，source=CASE_REVIEW，external_ref=review:{id}）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().ingest_review_case(
+            current_session(), review_id,
+            knowledge_set_ids=(body.knowledge_set_ids if body else []),
+            created_by=_operator(user))
+
+    return {"data": _run()}

@@ -17,6 +17,25 @@ from typing import Any, Protocol, runtime_checkable
 
 from backend.shared.common.errors import ApiError
 
+# ---- 内置只读工具清单（唯一来源；M2-AG-04） -----------------------------------
+# agent/tools/executor.py::declare_default_tools 按此清单注册并做一致性断言；
+# core/modules/assistant 懒播种「内置工具集」时引用此清单（core 禁止 import agent）。
+DEFAULT_TOOL_NAMES: tuple[str, ...] = (
+    "incident.search",        # 按资产/时间窗/状态查事件
+    "incident.get",           # 事件详情（授权裁剪）
+    "evidence.get",           # 证据摘要与事实卡
+    "ticket.search",          # 工单查询（只读）
+    "knowledge.search",       # 知识混合检索（按知识集授权）
+    "metric.query",           # 指标样本/聚合查询
+    "rule.list",              # 已发布规则清单
+    "rule.get",               # 按编码取已发布规则
+    "graph.query",            # 图谱预置模板查询（活动版本）
+    "datasource.sql_template",  # 只读参数化 SQL 模板（兼容保留）
+    "datasource.list_tables",   # 自主查询：列出可查表
+    "datasource.list_columns",  # 自主查询：查看字段
+    "datasource.query",         # 自主查询：单条只读 SELECT
+)
+
 
 @dataclass
 class AuthContext:
@@ -93,9 +112,19 @@ class TopologyContract(Protocol):
 
 @runtime_checkable
 class DataSourceContract(Protocol):
-    """数据源只读模板执行（工具 datasource.run_template）；出网经 EgressGuard。"""
+    """数据源只读查询（工具 datasource.*）；出网经 EgressGuard。
+
+    - run_template：管理员预置的参数化模板（兼容保留）；
+    - list_tables/list_columns/run_query：智能体自主查询（数据源开关默认关闭）。
+    """
 
     def run_template(self, template_code: str, params: dict[str, Any], run_token: str) -> dict[str, Any]: ...
+
+    def list_tables(self, datasource_id: int | None, schema: str | None, run_token: str) -> dict[str, Any]: ...
+
+    def list_columns(self, datasource_id: int | None, schema: str | None, table: str, run_token: str) -> dict[str, Any]: ...
+
+    def run_query(self, datasource_id: int | None, sql_text: str, run_token: str) -> dict[str, Any]: ...
 
 
 @runtime_checkable
@@ -131,6 +160,21 @@ class ConversationContract(Protocol):
     def finalize_message(self, message_id: str, content: dict[str, Any], status: str) -> None: ...
 
     def list_messages(self, conversation_id: str, limit: int = 50) -> list[dict[str, Any]]: ...
+
+    def effective_policy(self, conversation_id: str) -> dict[str, Any]: ...
+
+    def list_preferences(self, user_id: int) -> list[dict[str, Any]]: ...
+
+    def get_preference(self, user_id: int, key: str) -> dict[str, Any] | None: ...
+
+    def set_preference(
+        self, user_id: int, key: str, value: dict[str, Any], *,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]: ...
+
+    def delete_preference(
+        self, user_id: int, key: str, *, expected_revision: int | None = None,
+    ) -> dict[str, Any]: ...
 
 
 @runtime_checkable

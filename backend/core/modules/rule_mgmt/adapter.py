@@ -2,7 +2,7 @@
 
 - 指标：经 MetricService.query（modules/metric/service 公开接口，归一口径）；
 - 告警 episode：经 alert 域公开模型查询（alert_episode，跨模块只读）；
-- 拓扑：M1 图谱引擎未落地（M3）→ 返回 None（Evaluator 登记 missing_evidence）。
+- 拓扑：经 GraphEngine 有参通道取路径（活动 GRAPH 构建 + 规则 DSL 方向/深度）。
 
 任何异常都不外抛：取数失败 → 返回 None（三值逻辑置 UNKNOWN，绝不当 FALSE）。
 """
@@ -15,6 +15,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from backend.core.engines.graph.evidence import query_evidence_path
 from backend.core.modules.metric.service import MetricService
 
 logger = logging.getLogger(__name__)
@@ -29,8 +30,10 @@ class ServiceEvidenceAdapter:
 
     metric_service = MetricService()
 
-    def __init__(self, session: Any) -> None:
+    def __init__(self, session: Any, engine: Any = None, active_provider: Any = None) -> None:
         self._session = session
+        self._engine = engine
+        self._active_provider = active_provider
 
     # ── 指标序列 ───────────────────────────────────────────────────────
     def get_metric_series(self, *, metric_name: str, asset_id: int,
@@ -41,7 +44,7 @@ class ServiceEvidenceAdapter:
                 self._session, metric_id=md.metric_id, asset_id=asset_id,
                 start=start, end=end,
             )
-        except Exception:  # noqa: BLE001 — 查询失败置 UNKNOWN，不外抛
+        except Exception:
             logger.warning("rule evidence: metric query failed metric=%s", metric_name,
                            exc_info=True)
             return None
@@ -65,12 +68,44 @@ class ServiceEvidenceAdapter:
             row = self._session.execute(text(sql), params).one()
             return {"count": int(row.cnt or 0), "max_severity": None,
                     "last_triggered_at": row.last_ts}
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning("rule evidence: episode query failed type=%s", alert_type,
                            exc_info=True)
             return None
 
-    # ── 拓扑路径（M3 落地；M1 恒缺席 → missing_evidence）────────────────
+    # ── 拓扑路径（活动 GRAPH 构建 + 规则 DSL 方向/深度；缺席 → missing_evidence）──
     def get_topology_path(self, *, asset_id: int, relationship: str,
                           direction: str, max_depth: int) -> list[dict] | None:
-        return None  # 图谱引擎 M3（02 §8）；缺席由 Evaluator 登记为 unknown 证据
+        try:
+            build_id = self._active_build_id()
+        except Exception:
+            logger.warning("rule evidence: graph pointer read failed", exc_info=True)
+            return None
+        if build_id is None:
+            return None  # 无活动构建 → 缺席（由 Evaluator 登记 missing_evidence）
+        try:
+            return query_evidence_path(
+                self._engine_or_default(), build_id, asset_id=asset_id,
+                relationship=relationship, direction=direction, max_depth=max_depth)
+        except Exception:
+            logger.warning("rule evidence: topology query failed rel=%s asset=%s",
+                           relationship, asset_id, exc_info=True)
+            return None
+
+    def _engine_or_default(self) -> Any:
+        if self._engine is None:
+            from backend.core.engines.graph.engine import GraphEngine
+
+            self._engine = GraphEngine()
+        return self._engine
+
+    def _active_build_id(self) -> int | None:
+        if self._active_provider is not None:
+            return self._active_provider()
+        from backend.core.modules.release.service import ReleaseService
+
+        service = ReleaseService()
+        pointer = service.latest_pointer("GRAPH")
+        if pointer is None:
+            return None
+        return int(service.get_release(int(pointer["release_id"]))["object_ref"])

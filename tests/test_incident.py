@@ -510,6 +510,133 @@ def test_review_endpoint_and_conflict_409(db, client, source):
 
 
 # ---------------------------------------------------------------------------
+# IN-05：人工拆分（父子关系可追溯、发作迁移、两侧证据版本、审计、并发冲突）
+# ---------------------------------------------------------------------------
+
+def _split_fixture(db, source) -> tuple[int, list[int]]:
+    """构造同一事件下两个发作：返回 (incident_id, incident_alert_ids)。"""
+    tag = uuid.uuid4().hex[:6]
+    _ingest(source, [
+        _item(source, f"sp-{tag}-1", asset=f"db-sp-{tag}"),
+        {"delivery_key": f"TESTIN-sp-{tag}-2", "alert_type": "cpu_high",
+         "occurred_at": "2026-12-01T08:01:00+00:00", "source_timezone": "Asia/Shanghai",
+         "environment": "prod", "asset_ref": {"instance": f"db-sp-{tag}"},
+         "is_recovery": False, "late_flag": False, "labels": {}},
+    ])
+    _merge()
+    rows = db.execute(text(
+        "SELECT episode_id, incident_id FROM alert_episode WHERE source_id = :s "
+        "ORDER BY episode_id DESC LIMIT 2"), {"s": source.source_id},
+    ).all()
+    assert len(rows) == 2
+    iids = {int(r[1]) for r in rows}
+    assert len(iids) == 1  # 同簇（source+asset_key）归入同一事件
+    iid = iids.pop()
+    ids = [int(r[0]) for r in db.execute(
+        text("SELECT incident_alert_id FROM incident_alert WHERE incident_id = :i "
+             "ORDER BY incident_alert_id"), {"i": iid},
+    ).fetchall()]
+    assert len(ids) == 2
+    return iid, ids
+
+
+def test_split_endpoint_creates_traceable_child(db, client, source):
+    iid, link_ids = _split_fixture(db, source)
+    pub, rev = db.execute(
+        text("SELECT public_id, revision FROM incident WHERE incident_id = :i"), {"i": iid}
+    ).one()
+    ep_id = db.execute(text(
+        "SELECT alert_episode_id FROM incident_alert WHERE incident_alert_id = :l"
+    ), {"l": link_ids[1]}).scalar_one()
+
+    resp = client.post(
+        f"/api/v1/incidents/{pub}/split", headers={"Authorization": "Bearer t"},
+        json={"incident_alert_ids": [link_ids[1]], "reason": "误合并：第二个发作为独立故障",
+              "expected_revision": rev},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["incident_id"] == pub and data["parent_incident_id"] == pub
+    child_pub = data["new_incident_id"]
+    child = db.execute(
+        text("SELECT incident_id, parent_incident_id, status, biz_no FROM incident "
+             "WHERE public_id = :p"), {"p": child_pub},
+    ).one()
+    assert child.parent_incident_id == iid and child.status == "ACTIVE"
+    assert child.biz_no.startswith("INC-")
+    # 发作迁到子事件，源事件保留另一条并仍有唯一 ANCHOR
+    assert db.execute(text(
+        "SELECT incident_id FROM incident_alert WHERE incident_alert_id = :l"
+    ), {"l": link_ids[1]}).scalar_one() == child.incident_id
+    assert db.execute(text(
+        "SELECT incident_id FROM alert_episode WHERE episode_id = :e"
+    ), {"e": ep_id}).scalar_one() == child.incident_id
+    src_links = db.execute(text(
+        "SELECT count(*) FROM incident_alert WHERE incident_id = :i"), {"i": iid}
+    ).scalar_one()
+    assert src_links == 1
+    assert db.execute(text(
+        "SELECT role FROM incident_alert WHERE incident_id = :i"), {"i": iid}
+    ).scalar_one() == "ANCHOR"
+    assert db.execute(text(
+        "SELECT role FROM incident_alert WHERE incident_id = :c"), {"c": child.incident_id}
+    ).scalar_one() == "ANCHOR"
+    # 两侧证据版本：源 +1；子事件自 v1 起算
+    src_ev = db.execute(text(
+        "SELECT evidence_revision, revision FROM incident WHERE incident_id = :i"), {"i": iid}
+    ).one()
+    assert src_ev.evidence_revision >= 2
+    assert db.execute(text(
+        "SELECT evidence_revision FROM incident WHERE incident_id = :c"), {"c": child.incident_id}
+    ).scalar_one() == 1
+    # 审计 + 详情可追溯
+    detail = db.execute(text(
+        "SELECT detail_json FROM audit_log WHERE event_code = 'incident_split' "
+        "AND object_id = :o ORDER BY log_id DESC LIMIT 1"), {"o": str(iid)},
+    ).scalar_one()
+    assert detail["new_incident_public_id"] == child_pub
+    assert detail["moved_episode_ids"] == [ep_id]
+    body = client.get(f"/api/v1/incidents/{pub}", headers={"Authorization": "Bearer t"}).json()["data"]
+    assert body["split_children"][0]["public_id"] == child_pub
+
+
+def test_split_rejects_stale_revision_and_invalid_scope(db, client, source):
+    iid, link_ids = _split_fixture(db, source)
+    pub, rev = db.execute(
+        text("SELECT public_id, revision FROM incident WHERE incident_id = :i"), {"i": iid}
+    ).one()
+    body = {"incident_alert_ids": [link_ids[0]], "reason": "拆分", "expected_revision": rev + 1}
+    stale = client.post(f"/api/v1/incidents/{pub}/split",
+                        headers={"Authorization": "Bearer t"}, json=body)
+    assert stale.status_code == 409 and stale.json()["code"] == "COMMON-1409"
+
+    # 一次拆走全部发作 → 422 INC-1003
+    all_out = client.post(
+        f"/api/v1/incidents/{pub}/split", headers={"Authorization": "Bearer t"},
+        json={"incident_alert_ids": link_ids, "reason": "拆分", "expected_revision": rev},
+    )
+    assert all_out.status_code == 422 and all_out.json()["code"] == "INC-1003"
+
+    # 不属于该事件的 incident_alert → 422 INC-1003
+    foreign = client.post(
+        f"/api/v1/incidents/{pub}/split", headers={"Authorization": "Bearer t"},
+        json={"incident_alert_ids": [999999999], "reason": "拆分", "expected_revision": rev},
+    )
+    assert foreign.status_code == 422 and foreign.json()["code"] == "INC-1003"
+
+    # MERGED/CLOSED 终态只读 → 422 INC-1003
+    db.execute(text("UPDATE incident SET status = 'MERGED', cluster_fingerprint = NULL, "
+                    "revision = revision + 1 WHERE incident_id = :i"), {"i": iid})
+    db.commit()
+    merged = client.post(
+        f"/api/v1/incidents/{pub}/split", headers={"Authorization": "Bearer t"},
+        json={"incident_alert_ids": [link_ids[0]], "reason": "拆分",
+              "expected_revision": rev + 1},
+    )
+    assert merged.status_code == 422 and merged.json()["code"] == "INC-1003"
+
+
+# ---------------------------------------------------------------------------
 # IN-04：列表 / 详情端点（发作列表 + 最新状态）
 # ---------------------------------------------------------------------------
 
@@ -534,6 +661,7 @@ def test_incident_list_and_detail(db, client, source):
     assert detail["status"] == "ACTIVE" and detail["biz_no"].startswith("INC-")
     assert len(detail["episodes"]) == 1 and detail["episodes"][0]["status"] == "OPEN"
     assert detail["episodes"][0]["role"] == "ANCHOR"
+    assert isinstance(detail["episodes"][0]["incident_alert_id"], int)
 
     r3 = client.get("/api/v1/incidents/NOPE-not-exists", headers={"Authorization": "Bearer t"})
     assert r3.status_code == 404 and r3.json()["code"] == "COMMON-0404"

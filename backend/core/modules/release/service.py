@@ -20,8 +20,8 @@ from sqlalchemy import select
 
 from backend.core.modules.audit.service import record
 from backend.core.modules.release.models import (
-    ReleaseActivePointer,
     ReleaseActivationHistory,
+    ReleaseActivePointer,
     ReleaseRecord,
 )
 from backend.shared.common.errors import ApiError
@@ -259,6 +259,29 @@ class ReleaseService:
             "published_at": rel.published_at.isoformat() if rel.published_at else None,
             "published_by": rel.published_by,
         }
+
+    @transactional()
+    def list_releases(self, object_type: str, object_ref: str) -> list[dict]:
+        """某对象的历史快照列表（新版本在前；M3-05 配置发布页）。"""
+        if object_type not in OBJECT_TYPES:
+            raise ApiError("REL-1001", details={
+                "reason": f"unknown_object_type:{object_type}"})
+        session = _current()
+        rows = session.execute(
+            select(ReleaseRecord).where(
+                ReleaseRecord.object_type == object_type,
+                ReleaseRecord.object_ref == object_ref,
+            ).order_by(ReleaseRecord.version.desc())
+        ).scalars().all()
+        active_id = self.active_release_id(object_type, object_ref)
+        return [{
+            "release_id": int(rel.release_id), "public_id": rel.public_id,
+            "version": int(rel.version), "status": rel.status,
+            "is_active": int(rel.release_id) == active_id,
+            "published_at": rel.published_at.isoformat() if rel.published_at else None,
+            "published_by": rel.published_by,
+            "created_at": rel.created_at.isoformat() if rel.created_at else None,
+        } for rel in rows]
 
     # ------------------------------------------------------------ 内部
     @staticmethod

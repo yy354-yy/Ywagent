@@ -30,6 +30,8 @@ dependencies = [
     "python-docx>=1.1",       # Word 解析（知识入库按类型解析，TECH_STACK.md 已登记 M2-KN）
     "openpyxl>=3.1",          # Excel 解析（知识入库按类型解析，TECH_STACK.md 已登记 M2-KN）
     "pymilvus>=2.4",          # Milvus 向量库 SDK（VectorStore 唯一实现，TECH_STACK.md §2 已登记）
+    "sqlglot>=30.36",         # SQL 模板解析校验（单条 SELECT/只读，M2-AG-06；TECH_STACK.md §2 已登记）
+    "mcp>=2.3",               # MCP server 薄封装（五个只读工具面，M2-AG-05；TECH_STACK.md §2 已登记）
 ]
 
 [project.optional-dependencies]
@@ -104,6 +106,8 @@ ignore_imports = [
     "backend.core.modules.incident.service -> backend.core.modules.audit.service",
     # M1-MT/DS：datasource 保存/测试连接审计（03 §19 同事务口径）
     "backend.core.modules.datasource.service -> backend.core.modules.audit.service",
+    # M2-AG-06：SQL 模板执行按 credential_ref 解密只读账号（03 §12 运行时注入）
+    "backend.core.modules.datasource.service -> backend.core.modules.identity.service",
     # M1-WO：诊断编排候选落库后调 disposition.execute_intent（03 §21 同事务口径）
     "backend.core.modules.diagnosis.orchestrator -> backend.core.modules.disposition.service",
     "backend.core.modules.disposition.service -> backend.core.modules.ticket.service",
@@ -121,4 +125,20 @@ ignore_imports = [
     "backend.core.modules.release.service -> backend.core.modules.audit.service",
     # M2-KN：知识文档下架审计（03 §19 同事务口径）
     "backend.core.modules.knowledge.service -> backend.core.modules.audit.service",
+    # M4-03 开放 API：密钥/内嵌令牌签发与吊销审计（身份域服务）
+    "backend.core.modules.identity.openapi_service -> backend.core.modules.audit.service",
+    # M4-03 开放 API 兼容层：发布别名解析（assistant/release）+ 配额检查（model）
+    "backend.core.modules.openapi.service -> backend.core.modules.assistant.service",
+    "backend.core.modules.openapi.service -> backend.core.modules.release.service",
+    "backend.core.modules.openapi.service -> backend.core.modules.model.service",
+    # M4-06 外部工单 HTTP 适配器：运行时解密凭据 + 回写审计
+    "backend.core.modules.ticket.http_adapter -> backend.core.modules.identity.service",
+    "backend.core.modules.ticket.http_adapter -> backend.core.modules.audit.service",
+    # M4-14 Neo4j 连接：密码存密钥库（identity）+ 连接变更审计
+    "backend.core.modules.topology.connection -> backend.core.modules.identity.service",
+    "backend.core.modules.topology.connection -> backend.core.modules.audit.service",
+    # M4-13 对话策略：读取助手活动发布默认策略 + 覆盖变更审计/权限复核
+    "backend.core.modules.conversation.service -> backend.core.modules.assistant.service",
+    "backend.core.modules.conversation.service -> backend.core.modules.audit.service",
+    "backend.core.modules.conversation.service -> backend.core.modules.authorization.service",
 ]

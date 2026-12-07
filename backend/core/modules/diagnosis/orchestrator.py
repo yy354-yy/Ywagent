@@ -85,7 +85,13 @@ class _CollectingPort:
         return got
 
     def get_topology_path(self, **kw: Any) -> list[dict] | None:
-        return self._inner.get_topology_path(**kw)
+        got = self._inner.get_topology_path(**kw)
+        if got is not None:
+            self.snapshot[f"topology:{kw['relationship']}:{kw['direction']}"] = {
+                "relationship": kw["relationship"], "direction": kw["direction"],
+                "edges": got,
+            }
+        return got
 
 
 def load_snapshot(session: Any, ev_rows: list) -> dict:
@@ -107,6 +113,14 @@ def load_snapshot(session: Any, ev_rows: list) -> dict:
         elif ev.kind == "ALERT":
             snapshot[f"alert:{content.get('alert_type')}"] = {
                 "alert_type": content.get("alert_type"), "count": content.get("count"),
+            }
+        elif ev.kind == "TOPOLOGY":
+            if content.get("missing") or content.get("edges") is None:
+                continue  # 缺席明示行不参与回放（缺席在回放侧仍按缺席呈现）
+            snapshot[f"topology:{content.get('relationship')}:{content.get('direction')}"] = {
+                "relationship": content.get("relationship"),
+                "direction": content.get("direction"),
+                "edges": content.get("edges") or [],
             }
     return snapshot
 
@@ -136,35 +150,46 @@ def _persist_evidence(session: Any, run: Any, body: dict, snapshot: dict,
         return f"E{len(codes) + 1:02d}"
 
     for key, entry in snapshot.items():
-        kind = "METRIC" if key.startswith("metric:") else "ALERT"
-        payload = json.dumps({"points": entry.get("points", [])},
-                             ensure_ascii=False, default=str).encode("utf-8")
         blob_key = None
-        content = {k: v for k, v in entry.items() if k != "points"}
-        if kind == "METRIC" and len(payload) > BLOB_INLINE_LIMIT:
-            from backend.core.infrastructure.minio.client import blob_key_for
-
-            blob_seq += 1
-            store = _store()
-            blob_key = blob_key_for(run.public_id, f"blob{blob_seq:02d}")
-            store.put_bytes(blob_key, payload)
-            content["points_count"] = len(entry.get("points", []))
-            content["points"] = entry["points"][:2] + entry["points"][-2:]  # 首尾样本内联
-            content["truncated"] = True
+        if key.startswith("topology:"):
+            # 拓扑证据：边清单内联（规则声明 ≤3 跳，规模有限）
+            kind = "TOPOLOGY"
+            edges = entry.get("edges") or []
+            content = {
+                "relationship": entry.get("relationship"),
+                "direction": entry.get("direction"),
+                "edge_count": len(edges),
+                "edges": edges,
+            }
         else:
-            content["points"] = entry.get("points", [])
-        if kind == "METRIC":
-            pts = [p for p in entry.get("points", []) if p.get("value") is not None]
-            if pts:
-                last = pts[-1]
-                content["last_value"] = last.get("value")
-                content["last_ts"] = last.get("ts")
+            kind = "METRIC" if key.startswith("metric:") else "ALERT"
+            payload = json.dumps({"points": entry.get("points", [])},
+                                 ensure_ascii=False, default=str).encode("utf-8")
+            content = {k: v for k, v in entry.items() if k != "points"}
+            if kind == "METRIC" and len(payload) > BLOB_INLINE_LIMIT:
+                from backend.core.infrastructure.minio.client import blob_key_for
+
+                blob_seq += 1
+                store = _store()
+                blob_key = blob_key_for(run.public_id, f"blob{blob_seq:02d}")
+                store.put_bytes(blob_key, payload)
+                content["points_count"] = len(entry.get("points", []))
+                content["points"] = entry["points"][:2] + entry["points"][-2:]  # 首尾样本内联
+                content["truncated"] = True
+            else:
+                content["points"] = entry.get("points", [])
+            if kind == "METRIC":
+                pts = [p for p in entry.get("points", []) if p.get("value") is not None]
+                if pts:
+                    last = pts[-1]
+                    content["last_value"] = last.get("value")
+                    content["last_ts"] = last.get("ts")
         code = _next_code()
         codes.append(code)
         row = Evidence(
             run_id=run.run_id, evidence_code=code, kind=kind, blob_key=blob_key,
             content_json=content,
-            required_flag=True,  # METRIC/ALERT 均为必需证据源（M1 口径）
+            required_flag=True,  # METRIC/ALERT/TOPOLOGY 均为必需证据源
             supporting_flag=False,
         )
         row.created_by = row.updated_by = "system"

@@ -2,6 +2,9 @@
 
 - GET  /api/v1/incidents                 分页（filter status/business）
 - GET  /api/v1/incidents/{id}            详情（发作列表 + 最新状态 + 复核记录）
+- GET  /api/v1/incidents/review-cases    已复核案例分页（知识库案例入库下拉）
+- POST /api/v1/incidents/{id}/split      人工拆分（M1-IN-05；父子关系 + 审计 +
+                                          expected_revision 乐观锁）
 - POST /api/v1/incidents/{id}/reviews    复核（expected_revision 乐观锁；
                                          冲突 409 COMMON-1409 提示重新加载；
                                          MERGED 只读 409 INC-1004）
@@ -39,6 +42,35 @@ class MergeIn(BaseModel):
     expected_revision: int = Field(ge=1)
 
 
+class SplitIn(BaseModel):
+    """人工拆分请求体（07 §2.7，M1-IN-05）。"""
+
+    incident_alert_ids: list[int] = Field(min_length=1)
+    reason: str = Field(min_length=1, max_length=1000)
+    expected_revision: int = Field(ge=1)
+
+
+@router.post("/{incident_ref}/split")
+def split_incident(
+    incident_ref: str,
+    body: SplitIn,
+    user: AuthContext = Depends(require_permission("incident:manage")),
+) -> dict:
+    """人工拆分：选定发作迁入新事件，父子关系可追溯，同事务审计（M1-IN-05）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc.split_incident(
+            current_session(), incident_ref, body.incident_alert_ids,
+            expected_revision=body.expected_revision, reason=body.reason,
+            actor=user.username or "api",
+        )
+
+    return {"data": _run()}
+
+
 @router.post("/{incident_ref}/merge")
 def merge_incident(
     incident_ref: str,
@@ -73,6 +105,27 @@ def list_incidents(
         return _svc.list_incidents(
             current_session(), status=status, business=business,
             page=page, page_size=page_size,
+        )
+
+    data = _run()
+    return {"data": data["items"], "page": data["page"], "page_size": data["page_size"],
+            "total": data["total"]}
+
+
+@router.get("/review-cases")
+def list_review_cases(
+    keyword: str | None = Query(default=None, max_length=128),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    user: AuthContext = Depends(require_permission("incident:read")),
+) -> dict:
+    """已复核案例分页（知识库「案例入库」下拉选择，避免手填 review_id）。"""
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc.list_review_cases(
+            current_session(), keyword=keyword, page=page, page_size=page_size,
         )
 
     data = _run()

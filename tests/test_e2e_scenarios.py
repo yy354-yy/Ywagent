@@ -461,7 +461,16 @@ def test_s6a_no_model_gateway_dependency(db, monkeypatch):
         {"i": iid}).scalar() == 1  # 模型故障不阻断规则建单
 
 
-def test_s6b_graph_unavailable_topology_missing(db):
+def test_s6b_graph_unavailable_topology_missing(db, monkeypatch):
+    """图库不可用（引擎查询即失败）→ 拓扑证据缺席 → missing 登记，不阻断诊断。"""
+    from backend.core.modules.diagnosis import orchestrator
+    from backend.core.modules.diagnosis.adapter import DiagnosisEvidenceAdapter
+
+    class _GraphDown(DiagnosisEvidenceAdapter):
+        def _engine_or_default(self):
+            raise ApiError("TOP-1002", details={"reason": "graph_unavailable"})
+
+    monkeypatch.setattr(orchestrator, "DiagnosisEvidenceAdapter", _GraphDown)
     env = build_e2e_env(db, with_topology=True)  # 规则声明拓扑证据
     ingest = _ingest_client(env["source"].source_token)
     k = env["topo"]["db_external_key"]
@@ -483,6 +492,35 @@ def test_s6b_graph_unavailable_topology_missing(db):
     # 拓扑缺席降级证据等级（MEDIUM）→ 不建单（UNKNOWN 绝不建单口径保持）
     assert not any(i.get("ticket") for i in run["result"]["intents"]) or \
         run["result"]["verdict"] != "TRUE"
+
+
+def test_s6b2_topology_evidence_persisted_and_replayed(db):
+    """图库可用：拓扑路径落 evidence（边按真实方向），回放只读快照还原同一路径。"""
+    env = build_e2e_env(db, with_topology=True)
+    ingest = _ingest_client(env["source"].source_token)
+    k = env["topo"]["db_external_key"]
+    _post(ingest, [_item(f"TESTE2E-6e-{uid()}", "db_connections_high", k),
+                   _item(f"TESTE2E-6f-{uid()}", "db_acquire_timeout", k)])
+    _merge()
+    iid = _episodes(db, env["source"].source_id)[0]["incident_id"]
+    run = _diagnose(db, env, iid)
+
+    assert run["status"] == "SUCCEEDED"
+    assert run["evidence_completeness"] == "COMPLETE"
+    assert "topology_path" not in {m["source"] for m in run["missing_evidence"]}
+    rows = db.execute(text(
+        "SELECT content_json FROM evidence WHERE run_id = :r AND kind = 'TOPOLOGY'"),
+        {"r": run["run_id"]}).fetchall()
+    edges = [c["edges"] for (c,) in rows if c.get("edges")]
+    assert edges, rows  # 拓扑证据已落库
+    edge = edges[0][0]
+    assert edge["relationship"] == "DEPENDS_ON"
+    assert edge["to_asset"] == env["asset_id"]   # Application --DEPENDS_ON--> DatabaseInstance
+    assert edge["depth"] == 1
+
+    rep = DiagnosisService().replay_historical(db, run["run_id"])
+    assert rep["topology"]["path"] == edges[0], rep["topology"]
+    assert rep["topology"]["missing"] is None
 
 
 def test_s6c_worker_interrupt_and_recover(db):

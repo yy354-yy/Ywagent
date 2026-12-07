@@ -1,14 +1,14 @@
-"""入口：ywprobe [--config PATH] [--check]（03 §10.2 自检）。"""
+﻿"""入口：ywprobe [--config PATH] [--check]（03 §10.2 自检）。"""
 
 from __future__ import annotations
 
 import argparse
 import getpass
-import logging
 import socket
 import sys
 
 from .config import CREDENTIAL_PATH, DEFAULT_CONFIG_PATH, ConfigError, load_config
+from .logging_setup import configure_logging
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,17 +28,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ywprobe {__version__}")
         return 0
 
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:
         print(f"配置错误: {exc}", file=sys.stderr)
         return 2
+    configure_logging(cfg)
 
     from .agent import ProbeAgent  # 延迟导入：--check 不需要 psutil 初始化失败敏感
 
-    agent = ProbeAgent(cfg, args.buffer_db, args.credential)
+    agent = ProbeAgent(cfg, args.buffer_db, args.credential, config_path=args.config)
     if args.register:
         try:
             token = getpass.getpass("一次性注册凭证: ")
@@ -61,8 +60,20 @@ def main(argv: list[str] | None = None) -> int:
 def _check(agent, cfg) -> int:
     """自检输出：配置、凭证、连通性、缓冲状态（安装验收）。"""
     ok = True
-    print(f"config: {cfg.platform_base_url} ca={cfg.ca_file or '(系统信任库)'} "
+    if cfg.insecure_http:
+        ca_note = "(http 明文，不校验证书)"
+    else:
+        ca_note = cfg.ca_file or "(系统信任库)"
+    print(f"config: {cfg.platform_base_url} ca={ca_note} "
           f"collect={cfg.collect_interval_s}s heartbeat={cfg.heartbeat_interval_s}s")
+    if cfg.insecure_http:
+        print("security: WARNING 明文 http（不加密/不校验证书），仅限受信内网；"
+              "需要加密请改用 https 并设 allow_insecure_http: false")
+    if cfg.log_file:
+        print(f"log: file={cfg.log_file} level={cfg.log_level} "
+              f"max={cfg.log_max_bytes}B backups={cfg.log_backup_count}")
+    else:
+        print(f"log: journald/stdout level={cfg.log_level}")
     if agent.client.token():
         print("credential: 已配置")
     else:

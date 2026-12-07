@@ -6,18 +6,33 @@ import type {
   Citation,
   FactCard,
   MessagePart,
+  RunNode,
   SseEvent,
   ToolRun,
 } from '@/api/types'
+
+/** 常见运行失败码 → 值班可读文案（未知码保留原码） */
+const RUN_ERROR_TEXT: Record<string, string> = {
+  'AGENT-1420': '事件缓冲已过期，请重新发送问题',
+  'AGENT-1002': '当前会话已有运行中的任务，请稍后再试',
+  'AUTH-1403': '无权访问该会话或资源',
+  'COMMON-0500': '服务内部错误，请稍后重试',
+}
 
 export const useSessionStore = defineStore('session', () => {
   const sessionId = ref<string | null>(null)
   const runId = ref<string | null>(null)
   const runStatus = ref<'idle' | 'running' | 'completed' | 'failed' | 'canceled'>('idle')
+  const connectionState = ref<'idle' | 'connecting' | 'open' | 'retrying' | 'offline' | 'done'>('idle')
+  const lastSequence = ref(0)
   const messages = ref<ChatMessage[]>([])
   const candidateSet = ref<CandidateSet | null>(null)
   const chosenCandidateIndex = ref<number | null>(null)
   const runNotice = ref('')
+  const runNoticeTone = ref<'info' | 'warn' | 'error'>('info')
+  const runNodes = ref<RunNode[]>([])
+  const factCard = ref<FactCard | null>(null)
+  const cancelRequested = ref(false)
   let runMessageStart = 0
 
   function ensureAiPart(): { msg: ChatMessage; part: Extract<MessagePart, { kind: 'ai' }> } {
@@ -43,15 +58,61 @@ export const useSessionStore = defineStore('session', () => {
     runStatus.value = 'running'
   }
 
+  /** 开新一轮运行：记录本轮生成内容的起点，重置连接/节点/事实卡状态 */
+  function beginRun(id: string) {
+    runId.value = id
+    runStatus.value = 'running'
+    runMessageStart = messages.value.length
+    connectionState.value = 'connecting'
+    lastSequence.value = 0
+    runNotice.value = ''
+    runNoticeTone.value = 'info'
+    runNodes.value = []
+    factCard.value = null
+    candidateSet.value = null
+    chosenCandidateIndex.value = null
+    cancelRequested.value = false
+  }
+
+  function setConnection(state: typeof connectionState.value) {
+    connectionState.value = state
+  }
+
+  function upsertNode(d: Record<string, unknown>) {
+    const nodeId = String(d.node_id ?? '')
+    if (!nodeId) return
+    const attempt = Number(d.attempt ?? 1) || 1
+    const status = String(d.status ?? '')
+    const durationMs = d.duration_ms == null ? null : Number(d.duration_ms)
+    const row: RunNode = { node_id: nodeId, attempt, status, duration_ms: durationMs }
+    // node.completed 不带 attempt：优先更新同节点的最后一条运行中记录
+    let index = runNodes.value.findIndex((n) => n.node_id === nodeId && n.attempt === attempt)
+    if (index < 0) {
+      for (let i = runNodes.value.length - 1; i >= 0; i -= 1) {
+        if (runNodes.value[i].node_id === nodeId && runNodes.value[i].status === 'RUNNING') {
+          index = i
+          break
+        }
+      }
+    }
+    if (index >= 0) runNodes.value[index] = { ...runNodes.value[index], ...row }
+    else runNodes.value.push(row)
+  }
+
   /** 处理单条 SSE 事件 → 更新会话状态 */
   function applySseEvent(ev: SseEvent) {
-    runId.value = ev.runId
+    if (runId.value !== ev.runId) beginRun(ev.runId)
+    lastSequence.value = Math.max(lastSequence.value, ev.id)
     const d = ev.data
     switch (ev.event) {
       case 'run.started':
-        runMessageStart = messages.value.length
-        runNotice.value = ''
         runStatus.value = 'running'
+        break
+      case 'node.started':
+        upsertNode(d)
+        break
+      case 'node.completed':
+        upsertNode(d)
         break
       case 'tool.completed':
         pushPart({
@@ -65,7 +126,8 @@ export const useSessionStore = defineStore('session', () => {
         })
         break
       case 'evidence.ready':
-        pushPart({ kind: 'facts', card: d.fact_card as FactCard })
+        factCard.value = d.fact_card as FactCard
+        pushPart({ kind: 'facts', card: factCard.value })
         break
       case 'text.delta': {
         const { part } = ensureAiPart()
@@ -94,27 +156,53 @@ export const useSessionStore = defineStore('session', () => {
         break
       case 'run.completed':
         runStatus.value = 'completed'
-        {
-          const last = messages.value.at(-1)
-          if (last) for (const p of last.parts) if (p.kind === 'ai') p.streaming = false
-        }
+        connectionState.value = 'done'
+        cancelRequested.value = false
+        finishStreaming()
         break
-      case 'run.failed':
-      case 'run.interrupted':
+      case 'run.failed': {
         runStatus.value = 'failed'
+        connectionState.value = 'done'
+        cancelRequested.value = false
         finishStreaming()
-        runNotice.value = ev.event === 'run.interrupted' ? '本次运行已中断' : '本次运行失败'
+        const code = String(d.code ?? d.error_code ?? '')
+        runNotice.value = code
+          ? `运行失败（${code}）：${RUN_ERROR_TEXT[code] ?? String(d.message ?? '请稍后重试')}`
+          : '本次运行失败，请稍后重试'
+        runNoticeTone.value = 'error'
         break
-      case 'run.canceled':
-        runStatus.value = 'canceled'
+      }
+      case 'run.interrupted': {
+        runStatus.value = 'failed'
+        connectionState.value = 'done'
         finishStreaming()
-        if (d.reason === 'PERMISSION_REVOKED') {
+        runNotice.value = d.error_code === 'AGENT-1420'
+          ? '事件缓冲已过期，无法续传，请重新发送问题'
+          : '本次运行已中断'
+        runNoticeTone.value = 'error'
+        break
+      }
+      case 'run.canceled': {
+        runStatus.value = 'canceled'
+        connectionState.value = 'done'
+        cancelRequested.value = false
+        finishStreaming()
+        const reason = String(d.reason ?? '')
+        if (reason === 'PERMISSION_REVOKED') {
+          // 只清除本轮生成内容（runMessageStart 之后），保留用户提问
           messages.value.splice(runMessageStart)
           candidateSet.value = null
           chosenCandidateIndex.value = null
-          runNotice.value = '访问权限已撤销，本次运行已中断'
+          runNodes.value = []
+          factCard.value = null
+          runNotice.value = '访问权限已撤销，本次运行已中断，已隐藏生成的回答'
+          runNoticeTone.value = 'error'
+        } else {
+          runNotice.value = reason === 'USER' ? '已取消本次运行' : '本次运行已取消'
+          runNoticeTone.value = 'warn'
         }
         break
+      }
       default:
         break
     }
@@ -140,12 +228,28 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
+  /** 载入历史会话（只读渲染）：user 进气泡，assistant 进正文 + 引用 */
+  function loadHistory(id: string, rows: Array<{ role: string; content: string; citations?: Citation[] }>) {
+    reset()
+    sessionId.value = id
+    for (const row of rows) {
+      if (row.role === 'user') pushPart({ kind: 'user', who: '我', text: row.content })
+      else if (row.content) pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] })
+    }
+  }
+
   function reset() {
     messages.value = []
     candidateSet.value = null
     chosenCandidateIndex.value = null
     runMessageStart = 0
     runNotice.value = ''
+    runNoticeTone.value = 'info'
+    runNodes.value = []
+    factCard.value = null
+    cancelRequested.value = false
+    connectionState.value = 'idle'
+    lastSequence.value = 0
     runStatus.value = 'idle'
     sessionId.value = null
     runId.value = null
@@ -155,14 +259,23 @@ export const useSessionStore = defineStore('session', () => {
     sessionId,
     runId,
     runStatus,
+    connectionState,
+    lastSequence,
     runNotice,
+    runNoticeTone,
+    runNodes,
+    factCard,
+    cancelRequested,
     messages,
     candidateSet,
     chosenCandidateIndex,
     sendUser,
+    beginRun,
+    setConnection,
     applySseEvent,
     addTools,
     chooseCandidate,
+    loadHistory,
     reset,
   }
 })

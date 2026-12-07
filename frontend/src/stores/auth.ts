@@ -4,12 +4,35 @@ import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import { getToken, request, setToken } from '@/api/client'
 
-const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'true').toLowerCase() !== 'false'
+const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true'
 
 export interface Me {
   id: string
   username: string
   displayName: string
+  roles: string[]
+}
+
+/** 07 §2.0 登录响应（client.ts 已做 snake→camel） */
+interface LoginResp {
+  accessToken: string
+  tokenType: string
+  expiresIn: number
+  userId: number
+  username: string
+  permVersion: number
+  jti: string
+}
+
+/** 07 §2.0 GET /auth/me：identity 用户视图 + 权威权限快照 */
+interface MeResp {
+  userId: number
+  username: string
+  displayName: string | null
+  orgId: string | null
+  status: string
+  permVersion: number
+  permissionCodes: string[]
   roles: string[]
 }
 
@@ -32,12 +55,12 @@ export const useAuthStore = defineStore('auth', () => {
         }
         token.value = `mock-token-${Date.now().toString(36)}`
       } else {
-        const data = await request<{ token: string; user: Me }>('/api/v1/auth/login', {
+        const data = await request<LoginResp>('/api/v1/auth/login', {
           method: 'POST',
           body: { username, password },
+          envelope: false,
         })
-        token.value = data.token
-        me.value = data.user
+        token.value = data.accessToken
       }
       setToken(token.value)
       if (!me.value) await fetchMe()
@@ -51,19 +74,25 @@ export const useAuthStore = defineStore('auth', () => {
     if (USE_MOCK) {
       me.value = {
         id: '01JE8Q7XUSERDEMO0001',
-        username: 'demo',
-        displayName: '演示值班工程师',
-        roles: ['ops_oncall'],
+        username: 'admin',
+        displayName: '管理员',
+        roles: ['ADMIN'],
       }
       return me.value
     }
-    me.value = await request<Me>('/api/v1/auth/me')
+    const r = await request<MeResp>('/api/v1/auth/me', { envelope: false })
+    me.value = {
+      id: String(r.userId),
+      username: r.username,
+      displayName: r.displayName ?? r.username,
+      roles: r.roles ?? [],
+    }
     return me.value
   }
 
   async function logout(): Promise<void> {
     try {
-      if (!USE_MOCK) await request<void>('/api/v1/auth/logout', { method: 'POST' })
+      if (!USE_MOCK) await request<void>('/api/v1/auth/logout', { method: 'POST', envelope: false })
     } catch {
       /* 后端登出失败也继续本地清理 */
     }

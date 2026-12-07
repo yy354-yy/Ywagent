@@ -27,7 +27,7 @@ CREATOR = "pytest-m2ac"
 DIM = 32
 TERMINAL = ("SUCCEEDED", "FAILED", "CANCELED", "INTERRUPTED")
 
-REDIS_URL = "redis://127.0.0.1:16379/0"
+REDIS_URL = "redis://192.168.27.129:16379/0"
 
 MD_DOC = """# 运维手册
 
@@ -75,6 +75,7 @@ def cleanup(engine, prefixes=(PREFIX, PREFIX_E2E), collections=()) -> None:
                     "WHERE username LIKE 'TESTE2E-first%')")
     stmts = [
         "DELETE FROM assistant_config WHERE name LIKE 'TESTASST%' OR created_by = 'pytest-m2ac'",
+        "DELETE FROM prompt_version WHERE name LIKE 'TESTASST%' OR created_by = 'pytest-m2ac'",
         "DELETE FROM release_activation_history WHERE object_type = 'ASSISTANT' AND (created_by = 'pytest-m2ac' OR release_id IN (SELECT release_id FROM release_record WHERE object_type = 'ASSISTANT' AND (created_by = 'pytest-m2ac' OR snapshot_json::text LIKE '%TESTASST%')))",
         "DELETE FROM release_active_pointer WHERE object_type = 'ASSISTANT' AND (created_by = 'pytest-m2ac' OR release_id IN (SELECT release_id FROM release_record WHERE object_type = 'ASSISTANT' AND (created_by = 'pytest-m2ac' OR snapshot_json::text LIKE '%TESTASST%')))",
         "DELETE FROM release_record WHERE object_type = 'ASSISTANT' AND (created_by = 'pytest-m2ac' OR snapshot_json::text LIKE '%TESTASST%')",
@@ -94,8 +95,7 @@ def cleanup(engine, prefixes=(PREFIX, PREFIX_E2E), collections=()) -> None:
         f"DELETE FROM agent_run WHERE session_id IN (SELECT session_id FROM session_state WHERE {test_session}) OR created_by = 'pytest-m2ac'",
         f"DELETE FROM message WHERE session_id IN (SELECT session_id FROM session_state WHERE {test_session}) OR created_by = 'pytest-m2ac'",
         f"DELETE FROM session_state WHERE ({test_session}) OR created_by = 'pytest-m2ac'",
-        "DELETE FROM public.sys_session WHERE user_id IN (SELECT sys_user_id FROM public.sys_user WHERE username LIKE 'TESTASST%' OR username LIKE 'TESTE2E%')",
-        "DELETE FROM public.resource_grant WHERE created_by = 'pytest-m2ac' OR subject_id IN (SELECT sys_user_id FROM public.sys_user WHERE username LIKE 'TESTASST%' OR username LIKE 'TESTE2E%')",
+        "DELETE FROM public.sys_session WHERE user_id IN (SELECT sys_user_id FROM public.sys_user WHERE username LIKE 'TESTASST%' OR username LIKE 'TESTE2E%')",        "DELETE FROM public.resource_grant WHERE created_by = 'pytest-m2ac' OR subject_id IN (SELECT sys_user_id FROM public.sys_user WHERE username LIKE 'TESTASST%' OR username LIKE 'TESTE2E%')",
         "DELETE FROM public.sys_user_role WHERE user_id IN (SELECT sys_user_id FROM public.sys_user WHERE username LIKE 'TESTASST%' OR username LIKE 'TESTE2E%')",
         "DELETE FROM public.sys_role_permission WHERE role_id IN (SELECT role_id FROM public.sys_role WHERE code LIKE 'TESTASST%' OR code LIKE 'TESTE2E%')",
         "DELETE FROM public.sys_role WHERE code LIKE 'TESTASST%' OR code LIKE 'TESTE2E%'",
@@ -123,12 +123,14 @@ class FakeModel:
     def __init__(self) -> None:
         self.calls = 0
         self.route_keys: list = []
+        self.messages: list = []
         self.chunks = ["根据", "引用作答", "完毕"]
         self.delay_s = 0.0
 
     async def chat_stream(self, messages, *, route_key=None, **kw):  # noqa: ANN001, ANN202
         self.calls += 1
         self.route_keys.append(route_key)
+        self.messages.append(messages)
         import asyncio
 
         for piece in self.chunks:

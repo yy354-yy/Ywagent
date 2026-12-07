@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
 from backend.core.modules.asset.service import AssetService
+from backend.shared.persistence.base import transactional
 from backend.shared.security.deps import require_permission
 
 router = APIRouter(prefix="/assets", tags=["asset"])
@@ -37,6 +38,28 @@ class AssetCreateIn(BaseModel):
     aliases: list[str] | None = None
 
 
+@router.get("")
+def list_assets(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    keyword: str | None = Query(default=None, max_length=128),
+    asset_type: str | None = Query(default=None, max_length=32),
+    status: str | None = Query(default=None, max_length=16),
+    origin: str | None = Query(default=None, max_length=32),
+    user: Any = Depends(require_permission("asset:manage")),  # noqa: B008
+) -> dict:
+    """资产列表：配置页选择器用（名称/ID/外部键模糊搜索）。"""
+    from backend.shared.persistence.base import current_session
+
+    @transactional()
+    def _run() -> dict:
+        return AssetService().list_assets(
+            current_session(), keyword=keyword, asset_type=asset_type,
+            status=status, origin=origin, page=page, page_size=page_size)
+
+    return {"data": _run()}
+
+
 @router.post("")
 def create_asset(
     body: AssetCreateIn,
@@ -49,6 +72,35 @@ def create_asset(
         managed_by=body.managed_by, located_in=body.located_in,
         aliases=body.aliases,
         operator=getattr(user, "username", None) or "operator",
+    )}
+
+
+class AssetUpdateIn(BaseModel):
+    """人工修正资产（写入字段会锁定，自动同步不再覆盖）。"""
+
+    name: str | None = Field(default=None, max_length=256)
+    asset_type: str | None = Field(default=None, max_length=32)
+    environment: str | None = Field(default=None, max_length=64)
+    business: str | None = Field(default=None, max_length=128)
+    managed_by: str | None = Field(default=None, max_length=128)
+    located_in: str | None = Field(default=None, max_length=128)
+    status: str | None = Field(default=None, max_length=16)
+    unlock: bool = False
+
+
+@router.patch("/{asset_id}")
+def update_asset(
+    asset_id: int,
+    body: AssetUpdateIn,
+    user: Any = Depends(require_permission("asset:manage")),  # noqa: B008
+) -> dict:
+    """修正资产；unlock=true 清空人工锁定，恢复自动同步。"""
+    values = body.model_dump(exclude_unset=True)
+    unlock = bool(values.pop("unlock", False))
+    return {"data": AssetService().update_asset(
+        asset_id, values,
+        operator=getattr(user, "username", None) or "operator",
+        unlock=unlock,
     )}
 
 

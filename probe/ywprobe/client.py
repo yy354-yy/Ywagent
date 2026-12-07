@@ -1,7 +1,9 @@
 """httpx 上报客户端：register / heartbeat / reports / backfill（03 §10.2、§10.3）。
 
-HTTPS + 校验平台证书（ca_file 可配）；Bearer 为探针专属身份凭证；
-每条带 seq（持久化 SQLite）与 captured_at（UTC）；时间戳+seq 防重放。
+默认允许明文 http（内网部署常态）；`allow_insecure_http: false` 可强制 https。
+https 下可用 ca_file 指定自签 CA（http 下该配置被忽略）。
+Bearer 为探针专属身份凭证；每条带 seq（持久化 SQLite）与 captured_at（UTC）；
+时间戳+seq 防重放。
 """
 
 from __future__ import annotations
@@ -10,7 +12,10 @@ import datetime as _dt
 import json
 import os
 import pathlib
+import platform
+import socket
 import tempfile
+import urllib.parse
 
 import httpx
 
@@ -19,13 +24,37 @@ def _utcnow_ms() -> int:
     return int(_dt.datetime.now(_dt.timezone.utc).timestamp() * 1000)
 
 
+def _normalize_arch(machine: str) -> str:
+    """platform.machine() → 平台枚举（x86_64 / aarch64）。"""
+    value = (machine or "").strip().lower()
+    if value in ("x86_64", "amd64", "x64", "i686", "i386"):
+        return "x86_64"
+    if value in ("aarch64", "arm64", "armv8l"):
+        return "aarch64"
+    return value or "x86_64"
+
+
+def _local_ip(base_url: str) -> str | None:
+    """取本机到平台的出口地址（UDP connect 不实际发包），用于管理页展示。"""
+    try:
+        host = urllib.parse.urlparse(base_url).hostname
+        if not host:
+            return None
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((host, 80))
+            return sock.getsockname()[0]
+    except OSError:
+        return None
+
+
 class ProbeClient:
     def __init__(self, base_url: str, ca_file: str | None, credential_path: str,
                  timeout_s: float = 10.0, *, probe_id: int | None = None) -> None:
         self._base = base_url.rstrip("/")
         self._credential_path = credential_path
         self._legacy_probe_id = probe_id
-        verify = ca_file if ca_file else True  # 系统信任库或指定 CA；不做 verify=False
+        # 明文 http 下 httpx 会忽略 verify，这里只在 https 时传 CA，避免误以为已校验证书
+        verify = ca_file if (ca_file and base_url.startswith("https://")) else True
         self._http = httpx.Client(base_url=self._base, verify=verify, timeout=timeout_s)
 
     def _credential(self) -> dict:
@@ -62,8 +91,19 @@ class ProbeClient:
 
     def register(self, one_time_credential: str, asset_id: str, host: str) -> dict:
         """§10.3 七步注册：一次性凭证 + 资产标识 → 下发专属身份凭证。"""
-        r = self._http.post("/api/v1/probes/register", json={"register_token": one_time_credential,
-                            "host_info": {"asset_id": asset_id, "host_identifier": host}})
+        from . import __version__
+
+        r = self._http.post("/api/v1/probes/register", json={
+            "register_token": one_time_credential,
+            "host_info": {
+                "asset_id": asset_id,
+                "host_identifier": host,
+                "hostname": socket.gethostname(),
+                "host_ip": _local_ip(self._base),
+                "arch": _normalize_arch(platform.machine()),
+                "agent_version": __version__,
+            },
+        })
         r.raise_for_status()
         data = r.json()["data"]
         self.save_credential(data["identity_secret"], int(data["probe_id"]))
@@ -81,7 +121,13 @@ class ProbeClient:
         return response.json()["data"]
 
     def heartbeat(self, body: dict) -> dict:
-        return self._post("heartbeat", {**body, "ts": _dt.datetime.now(_dt.timezone.utc).isoformat()})
+        from . import __version__
+
+        return self._post("heartbeat", {
+            **body,
+            "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "agent_version": __version__,
+        })
 
     def reports(self, events: list[dict]) -> dict:
         """实时上报；返回 {"results":[{"seq":n,"verdict":"FIRST|DUPLICATE|..."}]}。"""

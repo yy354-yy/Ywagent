@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<style>
+:root{
+  --brand:#4D6BFE; --brand-weak:#EAEEFF; --brand-border:#C9D4FF;
+  --bg:#F9FAFB; --panel:#FFFFFF; --line:#E5E9F0; --line-soft:#F0F2F7;
+  --txt:#1B1F2D; --txt-2:#5B6472; --txt-3:#9AA1AE;
+  --red:#E5484D; --red-bg:#FEECEB; --org:#DE7802; --org-bg:#FFF4E5;
+  --grn:#30A46C; --grn-bg:#E9F9F0;
+  --radius:12px; --radius-lg:16px;
+}
+*{margin:0;padding:0;box-sizing:border-box;font-family:"Inter","HarmonyOS Sans SC","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;}
+body{background:#EDF0F5;display:flex;gap:28px;padding:28px;}
+.frame{width:745px;height:1000px;background:var(--panel);border-radius:20px;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 8px 32px rgba(23,26,40,.10),0 1px 3px rgba(23,26,40,.06);}
+.cap{display:flex;align-items:center;gap:10px;padding:10px 18px;background:#10131C;color:#fff;font-size:12.5px;letter-spacing:.5px;}
+.cap b{color:#fff;} .cap span{color:#7C86A0;}
+
+/* ============ Screen 1: Chat ============ */
+.app{display:flex;flex:1;min-height:0;}
+.side{width:216px;background:var(--bg);border-right:1px solid var(--line-soft);display:flex;flex-direction:column;padding:14px 10px;}
+.brand{display:flex;align-items:center;gap:9px;padding:6px 10px 18px;}
+.brand .mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#4D6BFE,#7A5AF8);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:15px;}
+.brand .name{font-weight:700;font-size:14.5px;color:var(--txt);}
+.newchat{display:flex;align-items:center;gap:8px;margin:0 4px 14px;padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:#fff;color:var(--txt);font-size:13px;font-weight:600;box-shadow:0 1px 2px rgba(23,26,40,.04);}
+.newchat .plus{color:var(--brand);font-weight:800;}
+.side-cap{font-size:11px;color:var(--txt-3);padding:6px 12px;letter-spacing:.4px;}
+.conv{padding:9px 12px;border-radius:10px;font-size:12.5px;color:var(--txt-2);cursor:pointer;margin:1px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.conv.active{background:var(--brand-weak);color:var(--brand);font-weight:600;}
+.conv:hover{background:var(--line-soft);}
+.side-foot{margin-top:auto;padding:10px 12px;display:flex;align-items:center;gap:9px;border-top:1px solid var(--line-soft);}
+.avatar{width:28px;height:28px;border-radius:50%;background:linear-gradient(135deg,#FFB86C,#F86C6C);color:#fff;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;}
+.side-foot .who{font-size:12.5px;color:var(--txt);font-weight:600;} .side-foot .role{font-size:11px;color:var(--txt-3);}
+
+.main{flex:1;display:flex;flex-direction:column;min-width:0;background:#fff;}
+.topbar{height:56px;display:flex;align-items:center;gap:12px;padding:0 22px;border-bottom:1px solid var(--line-soft);}
+.assistant-name{font-size:14.5px;font-weight:700;color:var(--txt);}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:600;}
+.pill.mode{background:var(--brand-weak);color:var(--brand);}
+.pill .dot{width:6px;height:6px;border-radius:50%;background:var(--brand);}
+.ver{margin-left:auto;font-size:12px;color:var(--txt-3);display:flex;align-items:center;gap:6px;}
+.ver .chk{color:var(--grn);}
+.chat{flex:1;overflow:hidden;padding:20px 30px 12px;display:flex;flex-direction:column;gap:18px;}
+.col{max-width:640px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:18px;}
+.msg-user{align-self:flex-end;background:var(--brand-weak);color:var(--txt);padding:11px 16px;border-radius:18px 18px 4px 18px;font-size:13.5px;line-height:1.65;max-width:78%;}
+.msg-ai{display:flex;gap:11px;max-width:100%;}
+.ai-dot{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,#4D6BFE,#7A5AF8);flex-shrink:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:11px;font-weight:800;}
+.ai-body{flex:1;min-width:0;}
+
+.factcard{border:1px solid var(--line);background:linear-gradient(180deg,#FBFCFF,#FFFFFF);border-radius:var(--radius-lg);padding:14px 16px;box-shadow:0 1px 2px rgba(23,26,40,.04);}
+.fc-head{display:flex;align-items:center;gap:8px;margin-bottom:11px;}
+.fc-badge{font-size:11px;font-weight:700;color:var(--brand);background:var(--brand-weak);padding:3px 9px;border-radius:999px;letter-spacing:.5px;}
+.fc-src{font-size:11px;color:var(--txt-3);}
+.fc-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 20px;}
+.fc-item{font-size:12.5px;display:flex;gap:8px;min-width:0;}
+.fc-item .k{color:var(--txt-3);flex-shrink:0;width:56px;}
+.fc-item .v{color:var(--txt);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:11px;padding-top:10px;border-top:1px dashed var(--line);}
+.chip{font-size:11px;padding:3px 10px;border-radius:999px;font-weight:600;display:inline-flex;align-items:center;gap:4px;}
+.chip.crit{background:var(--red-bg);color:var(--red);} .chip.org{background:var(--org-bg);color:var(--org);}
+.chip.grn{background:var(--grn-bg);color:var(--grn);} .chip.gray{background:var(--line-soft);color:var(--txt-2);}
+.chip i{width:5px;height:5px;border-radius:50%;background:currentColor;font-style:normal;}
+
+.ai-text{font-size:13.5px;line-height:1.8;color:var(--txt);padding:2px 0;}
+.ai-text .lbl{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--txt-3);margin-bottom:6px;}
+.ai-text .lbl .pulse{width:7px;height:7px;border-radius:50%;background:var(--grn);box-shadow:0 0 0 3px rgba(48,164,108,.15);}
+.caret{display:inline-block;width:7px;height:15px;background:var(--brand);border-radius:2px;vertical-align:-2px;margin-left:2px;animation:blink 1.1s infinite;}
+@keyframes blink{50%{opacity:0}}
+.cite{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;border-radius:5px;background:var(--brand-weak);color:var(--brand);font-size:10px;font-weight:700;padding:0 4px;vertical-align:1px;margin:0 1px;}
+
+.cands{border:1px solid var(--brand-border);background:#FBFCFF;border-radius:var(--radius-lg);padding:13px 15px;}
+.cands-head{font-size:12px;font-weight:700;color:var(--txt);margin-bottom:9px;display:flex;align-items:center;gap:7px;}
+.cands-head .tag-set{font-size:10.5px;color:var(--txt-3);font-weight:500;font-family:ui-monospace,monospace;background:var(--line-soft);padding:2px 7px;border-radius:6px;}
+.cand{display:flex;align-items:center;gap:10px;padding:9px 11px;border:1px solid var(--line);border-radius:11px;margin-bottom:7px;background:#fff;cursor:pointer;transition:.15s;}
+.cand:hover{border-color:var(--brand-border);box-shadow:0 2px 8px rgba(77,107,254,.10);}
+.cand.sel{border-color:var(--brand);background:var(--brand-weak);}
+.cand .radio{width:16px;height:16px;border-radius:50%;border:1.5px solid var(--txt-3);flex-shrink:0;}
+.cand.sel .radio{border:5px solid var(--brand);}
+.cand .t{font-size:12.5px;color:var(--txt);font-weight:600;}
+.cand .d{font-size:11px;color:var(--txt-3);margin-left:auto;font-family:ui-monospace,monospace;}
+.cands-foot{font-size:11px;color:var(--org);display:flex;align-items:center;gap:5px;margin-top:2px;}
+.countdown{margin-left:auto;font-family:ui-monospace,monospace;color:var(--txt-2);font-weight:600;}
+
+.inputwrap{padding:12px 30px 0;}
+.inputcol{max-width:640px;margin:0 auto;width:100%;}
+.inputbox{border:1px solid var(--line);border-radius:22px;background:#fff;box-shadow:0 4px 16px rgba(23,26,40,.06);padding:13px 16px;display:flex;align-items:center;gap:12px;}
+.inputbox .ph{flex:1;font-size:13.5px;color:var(--txt-3);}
+.tools{display:flex;gap:8px;align-items:center;}
+.toolbtn{width:30px;height:30px;border-radius:9px;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;color:var(--txt-3);font-size:13px;background:#fff;}
+.send{height:32px;padding:0 20px;border-radius:999px;background:var(--brand);color:#fff;font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;box-shadow:0 2px 8px rgba(77,107,254,.35);}
+.disclaimer{text-align:center;font-size:11px;color:var(--txt-3);padding:9px 0 10px;}
+.sse-strip{border-top:1px solid var(--line-soft);background:#FCFDFE;padding:7px 30px;font-size:11px;color:var(--txt-3);display:flex;justify-content:center;gap:22px;font-family:ui-monospace,SFMono-Regular,monospace;}
+.sse-strip .ok{color:var(--grn);}
+
+/* ============ Screen 2: Incident detail ============ */
+.det{flex:1;background:var(--bg);display:flex;flex-direction:column;min-height:0;}
+.crumb{padding:14px 26px 0;font-size:12px;color:var(--txt-3);display:flex;gap:6px;align-items:center;}
+.crumb .cur{color:var(--txt);font-weight:600;}
+.hero{margin:10px 26px;background:#fff;border:1px solid var(--line);border-radius:var(--radius-lg);padding:16px 20px;box-shadow:0 1px 2px rgba(23,26,40,.04);}
+.hero-top{display:flex;align-items:center;gap:12px;}
+.hero-top h1{font-size:16.5px;font-weight:700;color:var(--txt);letter-spacing:.2px;}
+.st-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:600;background:var(--org-bg);color:var(--org);}
+.st-pill i{width:7px;height:7px;border-radius:50%;background:var(--org);animation:pulse 1.6s infinite;font-style:normal;}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(222,120,2,.35);}50%{box-shadow:0 0 0 5px rgba(222,120,2,0);}}
+.hero-actions{margin-left:auto;display:flex;gap:8px;}
+.abtn{padding:7px 15px;border-radius:10px;font-size:12.5px;font-weight:600;}
+.abtn.p{background:var(--brand);color:#fff;box-shadow:0 2px 6px rgba(77,107,254,.3);}
+.abtn.gh{border:1px solid var(--line);color:var(--txt-2);background:#fff;}
+.hero-meta{display:flex;gap:26px;margin-top:12px;font-size:12px;color:var(--txt-2);flex-wrap:wrap;}
+.hero-meta b{color:var(--txt);font-weight:600;}
+.hero-meta .mono{font-family:ui-monospace,monospace;color:var(--txt-3);font-size:11.5px;}
+.grid{flex:1;display:grid;grid-template-columns:1.35fr 1fr;gap:14px;padding:0 26px 18px;min-height:0;}
+.card{background:#fff;border:1px solid var(--line);border-radius:var(--radius-lg);padding:15px 17px;box-shadow:0 1px 2px rgba(23,26,40,.04);display:flex;flex-direction:column;min-height:0;}
+.card-h{display:flex;align-items:center;gap:8px;margin-bottom:12px;}
+.card-h h3{font-size:13px;font-weight:700;color:var(--txt);}
+.card-h .aux{margin-left:auto;font-size:11px;color:var(--txt-3);}
+.tl-row{display:flex;gap:12px;position:relative;padding:7px 0;}
+.tl-rail{display:flex;flex-direction:column;align-items:center;width:14px;}
+.tl-rail .nd{width:9px;height:9px;border-radius:50%;margin-top:4px;flex-shrink:0;}
+.nd.red{background:var(--red);box-shadow:0 0 0 3px var(--red-bg);} .nd.org{background:var(--org);box-shadow:0 0 0 3px var(--org-bg);}
+.nd.blu{background:var(--brand);box-shadow:0 0 0 3px var(--brand-weak);} .nd.grn{background:var(--grn);box-shadow:0 0 0 3px var(--grn-bg);}
+.tl-rail .ln{flex:1;width:1.5px;background:var(--line);margin-top:3px;}
+.tl-time{font-size:11px;color:var(--txt-3);font-family:ui-monospace,monospace;width:56px;flex-shrink:0;padding-top:2px;}
+.tl-body{flex:1;font-size:12.5px;color:var(--txt);line-height:1.55;}
+.tl-body small{display:block;color:var(--txt-3);font-size:11px;margin-top:2px;}
+.tl-body .chip{margin-left:4px;}
+.topo{flex:1;background:#FBFCFE;border:1px solid var(--line-soft);border-radius:12px;position:relative;overflow:hidden;min-height:130px;}
+.topo svg{position:absolute;inset:0;width:100%;height:100%;}
+.node{position:absolute;transform:translate(-50%,-50%);text-align:center;z-index:1;}
+.node .circ{width:44px;height:44px;border-radius:14px;margin:0 auto;display:flex;align-items:center;justify-content:center;color:#fff;font-size:10.5px;font-weight:700;box-shadow:0 3px 10px rgba(23,26,40,.15);}
+.node .lb{font-size:10.5px;color:var(--txt-2);margin-top:5px;background:#fff;border:1px solid var(--line);padding:1px 8px;border-radius:999px;display:inline-block;}
+.node.alert .circ{background:linear-gradient(135deg,#E5484D,#DE7802);}
+.node.hit .circ{background:linear-gradient(135deg,#4D6BFE,#7A5AF8);}
+.node.idle .circ{background:#AEB6C4;}
+.topo-note{position:absolute;right:10px;bottom:8px;font-size:10px;color:var(--txt-3);background:rgba(255,255,255,.85);padding:2px 8px;border-radius:999px;}
+.rc-main{display:flex;align-items:center;gap:12px;background:var(--red-bg);border:1px solid #F9C6C8;border-radius:12px;padding:11px 13px;margin-bottom:12px;}
+.rc-main .ico{width:34px;height:34px;border-radius:10px;background:#fff;display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0;box-shadow:0 1px 3px rgba(23,26,40,.1);}
+.rc-main .t1{font-size:13px;font-weight:700;color:var(--txt);}
+.rc-main .t2{font-size:11.5px;color:var(--txt-2);margin-top:2px;}
+.rc-bar{margin:4px 0 12px;}
+.rc-bar .bar-top{display:flex;justify-content:space-between;font-size:11.5px;color:var(--txt-2);margin-bottom:5px;}
+.rc-bar .bar-top b{color:var(--txt);}
+.bar-track{height:7px;border-radius:999px;background:var(--line-soft);overflow:hidden;}
+.bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#4D6BFE,#E5484D);width:96%;}
+.ev-list{display:flex;flex-direction:column;gap:7px;}
+.ev{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--txt-2);padding:8px 11px;border:1px solid var(--line-soft);border-radius:10px;background:#FBFCFE;}
+.ev .k{font-family:ui-monospace,monospace;font-size:11px;color:var(--txt);}
+.ev .s{margin-left:auto;}
+.tk{border:1px solid var(--line);border-radius:12px;padding:11px 13px;margin-bottom:10px;}
+.tk .r1{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;color:var(--txt);}
+.tk .r2{font-size:11.5px;color:var(--txt-2);margin-top:5px;display:flex;gap:14px;}
+.tk .r2 .ok{color:var(--grn);font-weight:600;}
+.notice{font-size:11px;color:var(--txt-3);background:var(--line-soft);border-radius:9px;padding:8px 11px;line-height:1.6;}
+.notice b{color:var(--txt-2);}
+</style>
+</head>
+<body>
+
+<!-- ============ 页面 1：智能对话 ============ -->
+<div class="frame">
+  <div class="cap"><b>页面 1 · 智能对话</b><span>DeepSeek 风格 · SSE 流式 · 事实卡先渲染 · 候选快照</span></div>
+  <div class="app">
+    <div class="side">
+      <div class="brand"><div class="mark">O</div><div class="name">智能运维助手</div></div>
+      <div class="newchat"><span class="plus">＋</span> 新建对话</div>
+      <div class="side-cap">今 天</div>
+      <div class="conv active">订单库连接告警根因分析</div>
+      <div class="conv">支付服务超时事件跟进</div>
+      <div class="conv">生成 11 月值班的周报</div>
+      <div class="side-cap">7 天内</div>
+      <div class="conv">知识库：磁盘扩容手册检索</div>
+      <div class="conv">CMDB 映射核对</div>
+      <div class="side-foot"><div class="avatar">Y</div><div><div class="who">YG</div><div class="role">值班员 · 订单业务域</div></div></div>
+    </div>
+    <div class="main">
+      <div class="topbar">
+        <span class="assistant-name">订单生产运维助手</span>
+        <span class="pill mode"><span class="dot"></span>根因分析</span>
+        <span class="ver"><span class="chk">✓</span>REL-20261130-000012 · v3 已发布</span>
+      </div>
+      <div class="chat">
+        <div class="col">
+          <div class="msg-user">看一下昨晚订单服务数据库连接告警的根因</div>
+          <div class="msg-ai">
+            <div class="ai-dot">AI</div>
+            <div class="ai-body">
+              <div class="factcard">
+                <div class="fc-head"><span class="fc-badge">事实卡</span><span class="fc-src">后端直接渲染 · evidence.ready · 先于 AI 解释</span></div>
+                <div class="fc-grid">
+                  <div class="fc-item"><span class="k">故障事件</span><span class="v">INC-20261130-000143</span></div>
+                  <div class="fc-item"><span class="k">严重程度</span><span class="v"><span class="chip crit"><i></i>HIGH</span></span></div>
+                  <div class="fc-item"><span class="k">故障时间</span><span class="v">11-30 22:00:14 – 22:07:03</span></div>
+                  <div class="fc-item"><span class="k">故障资产</span><span class="v">order-db-01（金仓主库）</span></div>
+                  <div class="fc-item"><span class="k">关键指标</span><span class="v" style="color:var(--red);font-weight:700;">连接占用峰值 96.4%</span></div>
+                  <div class="fc-item"><span class="k">诊断规则</span><span class="v">DB_CONNECTION_PRESSURE v2</span></div>
+                </div>
+                <div class="chips">
+                  <span class="chip org"><i></i>恢复确认中 · 剩 2m41s</span>
+                  <span class="chip crit"><i></i>订单服务 · 已观测影响</span>
+                  <span class="chip crit"><i></i>支付服务 · 已观测影响</span>
+                  <span class="chip gray"><i></i>库存服务 · 潜在影响</span>
+                </div>
+              </div>
+              <div class="ai-text" style="margin-top:14px;">
+                <div class="lbl"><span class="pulse"></span>AI 解释 · text.delta 流式 · 引用已校验</div>
+                疑似根因为订单库连接压力：22:00 起连接占用持续超阈 5m42s<span class="cite">1</span>，同时段订单、支付服务出现获取连接超时<span class="cite">2</span>，拓扑依赖（DEPENDS_ON 反向 2 跳）支持该判断。建议核对连接池上限与慢事务<span class="cite">3</span>，详细处置步骤见运维手册《数据库连接异常处置》§4.2……<span class="caret"></span>
+              </div>
+            </div>
+          </div>
+          <div class="msg-ai">
+            <div class="ai-dot">AI</div>
+            <div class="ai-body">
+              <div class="cands">
+                <div class="cands-head">继续分析哪个事件？<span class="tag-set">candidate_set CS-001</span></div>
+                <div class="cand sel"><span class="radio"></span><span class="t">INC-…-000143 · 订单库连接压力</span><span class="d">HIGH</span></div>
+                <div class="cand"><span class="radio"></span><span class="t">INC-…-000139 · 支付服务超时</span><span class="d">MEDIUM</span></div>
+                <div class="cands-foot">⏸ 选择按快照定位，过期后需重新查询<span class="countdown">07:42</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="inputwrap"><div class="inputcol">
+        <div class="inputbox">
+          <span class="ph">输入消息，支持「选 1」按序号选择候选…</span>
+          <span class="tools"><span class="toolbtn">＋</span><span class="toolbtn">⌁</span><span class="send">发送 ↵</span></span>
+        </div>
+        <div class="disclaimer">AI 回复由已发布规则与授权知识生成，重要事实以后端事实卡为准</div>
+      </div></div>
+      <div class="sse-strip"><span class="ok">● SSE 已连接</span><span>run RN-01J4F…8FQ2 · seq 42</span><span>tool.completed: metric.query 320ms</span><span>knowledge.search 812ms</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 页面 2：事件详情 ============ -->
+<div class="frame">
+  <div class="cap"><b>页面 2 · 运维事件详情</b><span>状态机驱动 · 当时拓扑取证 · 三值结论 · 工单闭环</span></div>
+  <div class="det">
+    <div class="crumb">运维事件 / 告警中心 / <span class="cur">INC-20261130-000143</span></div>
+    <div class="hero">
+      <div class="hero-top">
+        <h1>订单数据库连接压力</h1>
+        <span class="st-pill"><i></i>RECOVERING · 恢复确认中</span>
+        <span class="chip crit" style="margin-top:-2px;"><i></i>HIGH</span>
+        <div class="hero-actions"><span class="abtn gh">导出报告</span><span class="abtn gh">证据回放</span><span class="abtn p">提交人工复核</span></div>
+      </div>
+      <div class="hero-meta">
+        <span>资产 <b>order-db-01</b> · 金仓主库</span>
+        <span>业务 / 环境 <b>订单 / 生产</b></span>
+        <span>发生 <b>11-30 22:00:14</b> · 持续 <b>6m49s</b></span>
+        <span class="mono">拓扑 BLD 01J4F…9K3P（11-05 发布）· rev 8</span>
+      </div>
+    </div>
+    <div class="grid">
+      <div style="display:flex;flex-direction:column;gap:14px;min-height:0;">
+        <div class="card">
+          <div class="card-h"><h3>事件时间线</h3><span class="aux">告警 12 条 · 归并为 1 次发作 · 抖动 2 次</span></div>
+          <div class="tl-row"><div class="tl-rail"><span class="nd red"></span><span class="ln"></span></div><span class="tl-time">22:00:14</span><div class="tl-body">连接占用超阈告警 <span class="chip org"><i></i>探针本地阈值</span><small>delivery 首次触发 · source_id + delivery_key 去重通过</small></div></div>
+          <div class="tl-row"><div class="tl-rail"><span class="nd org"></span><span class="ln"></span></div><span class="tl-time">22:01:02</span><div class="tl-body">订单服务连接获取超时 ×1<small>db_acquire_timeout · 同拓扑簇归并候选</small></div></div>
+          <div class="tl-row"><div class="tl-rail"><span class="nd org"></span><span class="ln"></span></div><span class="tl-time">22:02:47</span><div class="tl-body">支付服务连接获取超时 ×2<small>重复上报已归并计数</small></div></div>
+          <div class="tl-row"><div class="tl-rail"><span class="nd blu"></span><span class="ln"></span></div><span class="tl-time">22:03:10</span><div class="tl-body">规则命中 → 自动建单 TCK-20261130-000088<small>DB_CONNECTION_PRESSURE v2 · 三值结论 suspected</small></div></div>
+          <div class="tl-row"><div class="tl-rail"><span class="nd grn"></span></div><span class="tl-time">22:07:03</span><div class="tl-body">连接占用回落 71% · 确认窗 300s 计时中</div></div>
+        </div>
+        <div class="card" style="flex:1;">
+          <div class="card-h"><h3>传播链</h3><span class="aux">DEPENDS_ON 反向 · 限深 2 · 按当时 build_id 取证</span></div>
+          <div class="topo">
+            <svg><line x1="19%" y1="52%" x2="46%" y2="30%" stroke="#C9D4FF" stroke-width="1.6"/><line x1="19%" y1="52%" x2="46%" y2="72%" stroke="#C9D4FF" stroke-width="1.6"/><line x1="55%" y1="50%" x2="82%" y2="50%" stroke="#DDE3EE" stroke-width="1.6" stroke-dasharray="5 4"/></svg>
+            <div class="node alert" style="left:19%;top:52%;"><div class="circ">DB</div><div class="lb">order-db-01</div></div>
+            <div class="node hit" style="left:46%;top:29%;"><div class="circ">SVC</div><div class="lb">订单服务</div></div>
+            <div class="node hit" style="left:46%;top:73%;"><div class="circ">SVC</div><div class="lb">支付服务</div></div>
+            <div class="node idle" style="left:82%;top:50%;"><div class="circ">SVC</div><div class="lb">库存服务</div></div>
+            <div class="topo-note">已观测 / 潜在影响</div>
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:14px;min-height:0;">
+        <div class="card">
+          <div class="card-h"><h3>根因候选</h3><span class="aux">analysis_run v3 · superseded_by_run_id 为空</span></div>
+          <div class="rc-main"><div class="ico">⚠</div><div><div class="t1">order-db-01 · 疑似连接压力</div><div class="t2">结论 suspected · 证据等级 medium · 等待人工复核登记实际根因</div></div></div>
+          <div class="rc-bar"><div class="bar-top"><span>connection_usage 峰值 <b>96.4%</b></span><span>覆盖率 0.94 · 必需证据 3/3</span></div><div class="bar-track"><div class="bar-fill"></div></div></div>
+          <div class="ev-list">
+            <div class="ev"><span class="chip crit"><i></i>支持</span><span class="k">anchor_alert</span>db_connections_high ×1</div>
+            <div class="ev"><span class="chip crit"><i></i>支持</span><span class="k">symptom_alert</span>获取连接超时 ×3</div>
+            <div class="ev"><span class="chip grn"><i></i>支持</span><span class="k">active_dependency</span>当时拓扑 DEPENDS_ON ×2 跳</div>
+            <div class="ev"><span class="chip gray"><i></i>缺失</span><span class="k">pool_wait_time</span>应用埋点未接入 → UNKNOWN<span class="s chip gray">不判 FALSE</span></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>工单</h3><span class="aux">主单键 incident + 目的端 + purpose</span></div>
+          <div class="tk">
+            <div class="r1">TCK-20261130-000088 · 主单<span class="chip org" style="margin-left:auto;"><i></i>处理中</span></div>
+            <div class="r2"><span>外部工单 <b style="color:var(--txt)">EMS-77213</b></span><span class="ok">EXTERNAL_OPEN · 已对账</span></div>
+            <div class="r2"><span>追加 APPEND:analysis_v3 ×1</span><span style="color:var(--txt-3)">同键重试去重生效</span></div>
+          </div>
+          <div class="notice"><b>复核需填写</b>：实际根因 / 依据 / 处置结果。提交携带预期修订号 rev 8，冲突将提示重新加载；登记后纳入规则效果评估样本。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

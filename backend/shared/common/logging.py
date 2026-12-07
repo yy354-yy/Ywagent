@@ -23,7 +23,7 @@ _REDACT_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)\b(password|passwd|pwd)(\s*[:=]\s*)([^\s&\"']+)", ), r"\1\2***"),
     # Bearer / token 令牌
     (re.compile(r"(?i)\b(bearer|token|api[_-]?key|access[_-]?token|refresh[_-]?token)\b[:\s=]+([A-Za-z0-9._~+/=-]{6,})"), r"\1 ***"),
-    # Redact passwords embedded in connection URLs.
+    # DSN 密码段：scheme://user:password@host
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^:/\s@]+:)([^@\s/]+)(@)"), r"\1***\3"),
     # 手机号（大陆 11 位，1 开头第二位 3-9）
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), r"1**********"),

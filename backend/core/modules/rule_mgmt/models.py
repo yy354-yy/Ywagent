@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, ForeignKey, Integer, JSON, String
+from sqlalchemy import JSON, BigInteger, ForeignKey, Integer, String
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from backend.shared.common.timeutil import utcnow
@@ -60,6 +60,34 @@ class RuleRuleDep(RuleBase):
         BigInteger, ForeignKey("rule_version.rule_version_id"), primary_key=True)
     depends_on_rule_version_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("rule_version.rule_version_id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")
+
+
+class AbsenceState(RuleBase):
+    """absence_state（M3-06；一行 = 一个缺席期，02 §5.6 四态）。
+
+    UX(rule_version_id, asset_id, absence_episode_seq)：同一缺席期内重复评估 /
+    迟到补数不产生新行（幂等键 `rule_version:{id}:asset:{id}:absence:{seq}`）。
+    """
+
+    __tablename__ = "absence_state"
+
+    absence_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    rule_version_id: Mapped[int] = mapped_column(BigInteger)
+    asset_id: Mapped[int] = mapped_column(BigInteger)
+    absence_episode_seq: Mapped[int] = mapped_column(Integer, default=1)
+    # SAMPLES_PRESENT / ABSENT / UNKNOWN / LATE_SAMPLE
+    state: Mapped[str] = mapped_column(String(16))
+    last_sample_at: Mapped[datetime | None] = mapped_column()
+    window_start: Mapped[datetime | None] = mapped_column()
+    window_end: Mapped[datetime | None] = mapped_column()
+    opened_at: Mapped[datetime | None] = mapped_column()
+    closed_at: Mapped[datetime | None] = mapped_column()
+    detail_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     created_by: Mapped[str] = mapped_column(default="system")
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)

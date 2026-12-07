@@ -3,7 +3,7 @@
 - 短期窗口：会话最近 N 条消息，经 shared/contracts ConversationContract.list_messages
   读取（core message 表；实现侧 composition 绑定，单测注入 DB-backed fake）。
 - 会话状态：session_state.dynamic_state_json 读写 + state_revision CAS（冲突 COMMON-1409）。
-- 长期偏好：user_preference 表占位（M3 落地；get/set_preference 抛 NotImplementedError 注明）。
+- 长期偏好：user_preference 经 shared/contracts ConversationContract 读写（M4-17）。
 - 候选快照：candidate_set（options_json 不可变 + expires_at）；resolve_candidate CAS
   写 resolved_index：过期 AGENT-1410 / 越界 COMMON-0422 / 无权 AUTH-1403；
   重复确认返回同一 resolved_run_id 不重复执行。
@@ -73,9 +73,24 @@ class MemoryManager:
 
     # ---- 短期窗口（02 §2.1 short_term_window） -------------------------------
 
-    def short_term_window(self, session_public_id: str, limit: int = 12) -> list[dict[str, Any]]:
-        """会话最近 N 条消息（经 ConversationContract 契约读取 core message 表）。"""
+    def short_term_window(
+        self, session_public_id: str, limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """会话最近 N 条消息（经 ConversationContract 契约读取 core message 表）。
+
+        limit 缺省时读生效对话策略的 short_term_window（M4-13）；契约实现未提供
+        effective_policy 或读取失败时回落 12，保持旧行为。
+        """
         conversation = contracts.contract_impl("conversation")
+        if limit is None:
+            limit = 12
+            resolver = getattr(conversation, "effective_policy", None)
+            if callable(resolver):
+                try:
+                    policy = resolver(session_public_id).get("policy") or {}
+                    limit = int(policy.get("short_term_window") or 12)
+                except Exception:  # noqa: BLE001 - 策略读取失败不阻断窗口装配
+                    limit = 12
         return list(conversation.list_messages(session_public_id, limit=limit))
 
     # ---- 动态状态（session_state revision CAS） ------------------------------
@@ -114,14 +129,20 @@ class MemoryManager:
                 "state_revision": expected_revision + 1,
             }
 
-    # ---- 长期偏好（占位，M3） -----------------------------------------------
+    # ---- 长期偏好（user_preference；M4-17） ----------------------------------
+    # 偏好属 core 业务表，agent 不直接连表：经 ConversationContract 读写
+    # （02 §2.1）。契约未绑定时按依赖装配失败处理，不静默吞掉。
 
     def get_preference(self, user_id: int, key: str) -> dict[str, Any] | None:
-        """TODO(M3)：user_preference 表读写（02 §2.2 长期记忆仅用户显式设置项）。"""
-        raise NotImplementedError("长期偏好 user_preference M3 落地（M2-AG-07 占位）")
+        """读取用户显式设置的长期偏好；无记录返回 None。"""
+        conversation = contracts.contract_impl("conversation")
+        row = conversation.get_preference(user_id, key)
+        return dict(row.get("value") or {}) if row else None
 
     def set_preference(self, user_id: int, key: str, value: dict[str, Any]) -> None:
-        raise NotImplementedError("长期偏好 user_preference M3 落地（M2-AG-07 占位）")
+        """写入/更新用户长期偏好（revision 由 core 维护）。"""
+        conversation = contracts.contract_impl("conversation")
+        conversation.set_preference(user_id, key, value)
 
     # ---- 候选快照（02 §2.2 / 06 §12.10） ------------------------------------
 

@@ -31,6 +31,22 @@ def _parse_ts(value: str, field: str) -> datetime:
     return dt
 
 
+@router.get("/definitions")
+def list_definitions(
+    enabled: bool | None = Query(default=None),
+    user: AuthContext = Depends(require_permission("metric:read")),
+) -> dict:
+    """指标口径目录（风险指标配置等的下拉数据源）。"""
+
+    @transactional()
+    def _run() -> list[dict]:
+        from backend.shared.persistence.base import current_session
+
+        return _svc.list_definitions(current_session(), enabled=enabled)
+
+    return {"data": _run()}
+
+
 @router.get("/query")
 def query_metric(
     metric_id: int = Query(ge=1),

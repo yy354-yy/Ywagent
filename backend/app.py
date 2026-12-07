@@ -98,6 +98,14 @@ def create_app(settings: Any | None = None) -> FastAPI:
     @app.get("/healthz")
     def healthz() -> dict:
         b: BootstrapResult = app.state.bootstrap
+        # 运行期补建默认 CHAT 路由后自愈（启动期探测只在启动时跑一次）
+        try:
+            from backend.bootstrap.lifecycle import refresh_llm_component
+            from backend.settings import get_settings
+
+            refresh_llm_component(b, get_settings())
+        except Exception:  # noqa: BLE001 —— 健康检查不允许因刷新失败而报错
+            pass
         components = {
             name: {"status": c.status, "detail": c.detail}
             for name, c in sorted(b.components.items())
@@ -128,6 +136,9 @@ def create_app(settings: Any | None = None) -> FastAPI:
 
     # ---- 路由与异常处理器 ----
     app.include_router(api_v1_router)
+    from backend.core.api.v1.openapi_compat import public_router as openapi_public_router
+
+    app.include_router(openapi_public_router)
     from backend.agent.api.runs import agent_router
 
     app.include_router(agent_router)

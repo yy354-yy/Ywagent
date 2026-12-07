@@ -45,12 +45,16 @@ export function camelToSnake(key: string): string {
   return key.replace(/[A-Z0-9]/g, (m) => `_${m.toLowerCase()}`)
 }
 
+/* 这些键的值是「自由字典」（键由用户/外部系统定义），不能做 camel↔snake 改写。
+ * 例：工单 severity_mapping 的键是 HIGH/MEDIUM/LOW，能力路由的键是能力码。 */
+const OPAQUE_VALUE_KEY_RE = /^(severity|queue|duty_?group)_?mapping$|^(capability_?routes|tool_?enabled)$/i
+
 function mapKeysDeep(value: unknown, mapKey: (k: string) => string): unknown {
   if (Array.isArray(value)) return value.map((v) => mapKeysDeep(v, mapKey))
   if (value && typeof value === 'object' && !(value instanceof Date)) {
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[mapKey(k)] = mapKeysDeep(v, mapKey)
+      out[mapKey(k)] = OPAQUE_VALUE_KEY_RE.test(k) ? v : mapKeysDeep(v, mapKey)
     }
     return out
   }
@@ -101,12 +105,106 @@ function handleSessionExpired(): void {
 }
 
 interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   headers?: Record<string, string>
   signal?: AbortSignal
   /** 关闭响应体 camelCase 转换（按原始 snake_case 契约类型消费时使用） */
   raw?: boolean
+  /** 关闭请求体 camelCase → snake_case 键映射（字典键不可改写时使用） */
+  rawBody?: boolean
+  /** 响应是否为 {data: ...} 信封；identity 的 /auth/* 直接返回裸对象，置 false */
+  envelope?: boolean
+}
+
+/** multipart 上传（知识库原件）：不设 Content-Type，交给浏览器生成 boundary */
+export async function requestForm<T>(path: string, form: FormData): Promise<T> {
+  const requestId = makeRequestId()
+  const token = getToken()
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'X-Request-ID': requestId,
+      Accept: 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: form,
+  })
+  if (!res.ok) {
+    let envelope: ApiError = {
+      code: `COMMON-0${res.status === 404 ? '404' : '500'}`,
+      message: res.statusText || '请求失败',
+      request_id: res.headers.get('X-Request-ID') ?? requestId,
+    }
+    try {
+      const data = (await res.json()) as Partial<ApiError>
+      if (data && typeof data.code === 'string' && typeof data.message === 'string') {
+        envelope = {
+          code: data.code,
+          message: data.message,
+          details: data.details,
+          request_id: data.request_id ?? envelope.request_id,
+        }
+      }
+    } catch {
+      /* 非 JSON 错误体，保留默认信封 */
+    }
+    if (res.status === 401 || SESSION_EXPIRED_CODES.has(envelope.code)) {
+      handleSessionExpired()
+    }
+    throw new ApiClientError(res.status, envelope)
+  }
+  const json = (await res.json()) as { data: unknown }
+  return deserialize<unknown>(json.data) as T
+}
+
+/** 下载二进制资源（附件/原件）：带 Bearer，失败按错误信封抛出 */
+export async function downloadFile(path: string, fallbackName = 'attachment'): Promise<void> {
+  const requestId = makeRequestId()
+  const token = getToken()
+  const res = await fetch(path, {
+    headers: {
+      'X-Request-ID': requestId,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+  })
+  if (!res.ok) {
+    let envelope: ApiError = {
+      code: `COMMON-0${res.status === 404 ? '404' : '500'}`,
+      message: res.statusText || '下载失败',
+      request_id: res.headers.get('X-Request-ID') ?? requestId,
+    }
+    try {
+      const data = (await res.json()) as Partial<ApiError>
+      if (data && typeof data.code === 'string' && typeof data.message === 'string') {
+        envelope = {
+          code: data.code,
+          message: data.message,
+          details: data.details,
+          request_id: data.request_id ?? envelope.request_id,
+        }
+      }
+    } catch {
+      /* 非 JSON 错误体 */
+    }
+    if (res.status === 401 || SESSION_EXPIRED_CODES.has(envelope.code)) {
+      handleSessionExpired()
+    }
+    throw new ApiClientError(res.status, envelope)
+  }
+  const blob = await res.blob()
+  let filename = fallbackName
+  const disposition = res.headers.get('Content-Disposition') ?? ''
+  const match = /filename="?([^";]+)"?/i.exec(disposition)
+  if (match) filename = decodeURIComponent(match[1])
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 /** fetch 封装：JSON 编解码 + 错误信封解析 + X-Request-ID + Bearer token + 边界映射 */
@@ -122,7 +220,10 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers ?? {}),
     },
-    body: options.body !== undefined ? JSON.stringify(serialize(options.body)) : undefined,
+    body:
+      options.body !== undefined
+        ? JSON.stringify(options.rawBody ? options.body : serialize(options.body))
+        : undefined,
     signal: options.signal,
   })
 
@@ -151,7 +252,25 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     throw new ApiClientError(res.status, envelope)
   }
 
-  const json = (await res.json()) as { data: unknown }
-  const data = options.raw ? json.data : deserialize<unknown>(json.data)
+  const json = (await res.json()) as {
+    data: unknown
+    page?: unknown
+    page_size?: unknown
+    total?: unknown
+  }
+  /* 分页信封：后端统一 {data: [...], page, page_size, total} → 还原为 PageResult
+   * identity /auth/* 为裸对象（无 data 键），envelope:false 时整体透传 */
+  const payload =
+    options.envelope === false
+      ? json
+      : Array.isArray(json.data) && typeof json.total === 'number'
+        ? {
+            items: json.data,
+            total: json.total,
+            page: json.page ?? 1,
+            page_size: json.page_size ?? json.data.length,
+          }
+        : json.data
+  const data = options.raw ? payload : deserialize<unknown>(payload)
   return data as T
 }

@@ -15,7 +15,7 @@ services:
     command: ["server","/data","--console-address",":9001"]
     environment:
       - MINIO_ROOT_USER=ywops
-      - MINIO_ROOT_PASSWORD=${OPS_MINIO_SECRET_KEY:?Set OPS_MINIO_SECRET_KEY}
+      - MINIO_ROOT_PASSWORD=ywops-minio-2026
     ports: ["19000:9000","19001:9001"]
     volumes: ["ywops_minio:/data"]
     mem_limit: 384m
@@ -25,7 +25,7 @@ services:
     image: neo4j:5-community
     container_name: ywops-neo4j
     environment:
-      - NEO4J_AUTH=neo4j/${OPS_NEO4J_PASSWORD:?Set OPS_NEO4J_PASSWORD}
+      - NEO4J_AUTH=neo4j/ywops-neo4j-2026
       - NEO4J_server_memory_heap_max__size=512m
       - NEO4J_server_memory_pagecache_size=256m
     ports: ["17474:7474","17687:7687"]
@@ -44,11 +44,11 @@ services:
       - COMMON_STORAGETYPE=remote
       - MINIO_ADDRESS=ywops-minio:9000
       - MINIO_ACCESSKEYID=ywops
-      - MINIO_SECRETACCESSKEY=${OPS_MINIO_SECRET_KEY:?Set OPS_MINIO_SECRET_KEY}
+      - MINIO_SECRETACCESSKEY=ywops-minio-2026
       - MINIO_BUCKETNAME=ywops-milvus
       - MINIO_ROOTPATH=ywops
       - MINIO_ACCESS_KEY_ID=ywops
-      - MINIO_SECRET_ACCESS_KEY=${OPS_MINIO_SECRET_KEY:?Set OPS_MINIO_SECRET_KEY}
+      - MINIO_SECRET_ACCESS_KEY=ywops-minio-2026
       - MINIO_BUCKET_NAME=ywops-milvus
       - MINIO_USE_SSL=false
     ports: ["19530:19530","19091:9091"]

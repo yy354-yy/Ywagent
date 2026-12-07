@@ -1,7 +1,7 @@
 """M0-ENV-04 冒烟：pymilvus 建集合 → 插入 → 检索"""
 from pymilvus import MilvusClient, DataType
 
-c = MilvusClient(uri="http://127.0.0.1:19530")
+c = MilvusClient(uri="http://192.168.27.129:19530")
 name = "smoke_env04"
 if c.has_collection(name):
     c.drop_collection(name)

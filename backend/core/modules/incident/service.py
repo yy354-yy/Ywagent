@@ -298,6 +298,162 @@ class IncidentService:
         )
         return incident
 
+    # ------------------------------------------------------- 人工拆分（IN-05）
+    def split_incident(
+        self, session: Any, source_ref: str, incident_alert_ids: list[int], *,
+        expected_revision: int, reason: str, actor: str,
+    ) -> dict:
+        """人工拆分（M1-IN-05；07 §2.7、04 §4）：
+
+        - 把选定的 incident_alert 行（发作）从源事件迁到新建事件，源事件按剩余
+          发作重算状态；新事件记 parent_incident_id = 源事件（可追溯父子关系）。
+        - SPLIT 是动作不是状态；源/子都保留原状态机语义。
+        - 并发：expected_revision CAS（冲突 COMMON-1409）；约束不满足 INC-1003。
+        - 两侧证据版本：源事件 evidence_revision+1（证据相关变化），子事件从 v1
+          起算；源事件复核状态因证据变化回 PENDING。
+        - 同事务写审计 incident_split。
+        """
+        source_id = self.resolve_incident_ref(session, source_ref)
+        ids = sorted({int(i) for i in (incident_alert_ids or [])})
+        if not ids or not str(reason or "").strip():
+            raise ApiError("INC-1003", details={"reason": "invalid_split_request"})
+        source = session.execute(
+            select(Incident).where(Incident.incident_id == source_id).with_for_update()
+        ).scalar_one_or_none()
+        if source is None:
+            raise ApiError("COMMON-0404", details={"resource": "incident", "ref": source_ref})
+        if source.status in (ST_CLOSED, ST_MERGED):
+            raise ApiError("INC-1003", details={"reason": "source_terminal",
+                                                "status": source.status})
+        if int(source.revision) != int(expected_revision):
+            raise ApiError("COMMON-1409", details={"current_revision": int(source.revision)})
+
+        links = session.execute(
+            select(IncidentAlert)
+            .where(IncidentAlert.incident_id == source_id)
+            .order_by(IncidentAlert.incident_alert_id)
+        ).scalars().all()
+        by_id = {int(link.incident_alert_id): link for link in links}
+        missing = [i for i in ids if i not in by_id]
+        if missing:
+            raise ApiError("INC-1003", details={"reason": "link_not_in_incident",
+                                                "incident_alert_ids": missing})
+        if len(ids) >= len(links):
+            raise ApiError("INC-1003", details={"reason": "cannot_split_all_episodes"})
+
+        moving = [by_id[i] for i in ids]
+        moving_episode_ids = [int(link.alert_episode_id) for link in moving]
+        episode_rows = session.execute(
+            text(
+                "SELECT episode_id, status, first_triggered_at FROM public.alert_episode "
+                "WHERE episode_id IN (" + ",".join(str(e) for e in moving_episode_ids) + ")"
+            )
+        ).mappings().all()
+        if len(episode_rows) != len(moving_episode_ids):
+            raise ApiError("INC-1003", details={"reason": "episode_missing"})
+        statuses = [r["status"] for r in episode_rows]
+        if any(s == EP_OPEN for s in statuses):
+            child_status = ST_ACTIVE
+        elif all(s == EP_RECOVERED for s in statuses):
+            child_status = ST_RECOVERED
+        else:
+            child_status = ST_RECOVERING
+        first_alert_at = min(
+            (r["first_triggered_at"] for r in episode_rows if r["first_triggered_at"]),
+            default=None,
+        )
+
+        child = Incident(
+            public_id=new_public_id(),
+            biz_no=next_biz_no(session, "INC"),
+            status=child_status,
+            title=f"拆分：{source.title}"[:256],
+            business=source.business,
+            environment=source.environment,
+            # 人工拆分产物不参与自动关联（cluster_fingerprint 唯一约束与源事件冲突）
+            cluster_fingerprint=None,
+            parent_incident_id=source.incident_id,
+            build_id=source.build_id,
+            first_alert_at=first_alert_at,
+            review_status="PENDING",
+            created_by=actor,
+            updated_by=actor,
+        )
+        if child_status == ST_RECOVERED:
+            child.recovered_at = utcnow()
+        if child_status == ST_RECOVERING:
+            child.recovery_deadline_at = session.execute(
+                text(
+                    "SELECT min(ae.recovery_deadline_at) FROM public.alert_episode ae "
+                    "WHERE ae.episode_id IN ("
+                    + ",".join(str(e) for e in moving_episode_ids) + ")"
+                )
+            ).scalar()
+        session.add(child)
+        session.flush()
+
+        session.execute(
+            text("UPDATE public.incident_alert SET incident_id = :child "
+                 "WHERE incident_alert_id IN (" + ",".join(str(i) for i in ids) + ")"),
+            {"child": child.incident_id},
+        )
+        session.execute(
+            text("UPDATE public.alert_episode SET incident_id = :child, updated_at = now(), "
+                 "updated_by = :actor WHERE episode_id IN ("
+                 + ",".join(str(e) for e in moving_episode_ids) + ")"),
+            {"child": child.incident_id, "actor": actor},
+        )
+        self._normalize_anchor(session, child.incident_id)
+        self._normalize_anchor(session, source.incident_id)
+
+        # 源事件：证据相关变化 + 复核失效 + revision 递增（CAS 已消费）
+        source.evidence_revision = int(source.evidence_revision or 1) + 1
+        source.revision = int(source.revision or 1) + 1
+        source.review_status = "PENDING"
+        source.updated_at = utcnow()
+        source.updated_by = actor
+        session.flush()
+        self.recompute_from_episodes(session, source, actor=actor)
+
+        AuditRecorder.record(
+            session, event_code="incident_split", object_type="incident",
+            object_id=str(source.incident_id), created_by=actor,
+            detail={
+                "new_incident_id": child.incident_id,
+                "new_incident_public_id": child.public_id,
+                "moved_incident_alert_ids": ids,
+                "moved_episode_ids": moving_episode_ids,
+                "reason": reason,
+            },
+        )
+        return {
+            "incident_id": source.public_id,
+            "status": source.status,
+            "revision": source.revision,
+            "new_incident_id": child.public_id,
+            "new_status": child.status,
+            "new_revision": child.revision,
+            "parent_incident_id": source.public_id,
+        }
+
+    @staticmethod
+    def _normalize_anchor(session: Any, incident_id: int) -> None:
+        """每个事件恰保留一个 ANCHOR（最早一行）；其余降为 SYMPTOM。"""
+        links = session.execute(
+            select(IncidentAlert)
+            .where(IncidentAlert.incident_id == incident_id)
+            .order_by(IncidentAlert.incident_alert_id)
+        ).scalars().all()
+        if not links:
+            return
+        anchors = [link for link in links if link.role == ROLE_ANCHOR]
+        keep = (anchors[0] if anchors else links[0]).incident_alert_id
+        for link in links:
+            target = ROLE_ANCHOR if link.incident_alert_id == keep else (
+                ROLE_SYMPTOM if link.role == ROLE_ANCHOR else link.role)
+            if link.role != target:
+                link.role = target
+
     def merge_incidents(self, session: Any, source_ref: str, target_ref: str, *,
                         expected_revision: int, reason: str, actor: str) -> dict:
         source_id = self.resolve_incident_ref(session, source_ref)
@@ -490,6 +646,38 @@ class IncidentService:
         return {"total": int(total or 0), "page": page, "page_size": page_size,
                 "items": [dict(r) for r in rows]}
 
+    def list_review_cases(
+        self, session: Any, *, keyword: str | None = None,
+        page: int = 1, page_size: int = 20,
+    ) -> dict:
+        """已复核案例分页（M3-04 知识入库下拉；review_record ⋈ incident）。"""
+        cond = ["1=1"]
+        params: dict[str, Any] = {}
+        if keyword and keyword.strip():
+            cond.append(
+                "(i.title ILIKE :kw OR i.biz_no ILIKE :kw OR r.actual_root_cause ILIKE :kw)"
+            )
+            params["kw"] = f"%{keyword.strip()}%"
+        where = " AND ".join(cond)
+        base = (
+            "FROM public.review_record r JOIN public.incident i "
+            "ON i.incident_id = r.incident_id"
+        )
+        total = session.execute(
+            text(f"SELECT count(*) {base} WHERE {where}"), params
+        ).scalar()
+        rows = session.execute(
+            text(
+                "SELECT r.review_id, r.reviewer, r.actual_root_cause, r.cause_code, "
+                f"r.created_at, r.incident_id, i.public_id AS incident_public_id, "
+                f"i.biz_no, i.title, i.business, i.environment {base} "
+                f"WHERE {where} ORDER BY r.review_id DESC LIMIT :lim OFFSET :off"
+            ),
+            {**params, "lim": page_size, "off": (page - 1) * page_size},
+        ).mappings().all()
+        return {"total": int(total or 0), "page": page, "page_size": page_size,
+                "items": [dict(r) for r in rows]}
+
     def get_incident(self, session: Any, incident_id: int) -> dict:
         """详情：事件 + 发作列表（含各发作最新状态）。"""
         incident = session.execute(
@@ -499,9 +687,9 @@ class IncidentService:
             raise ApiError("COMMON-0404", details={"resource": "incident", "id": incident_id})
         episodes = session.execute(
             text(
-                "SELECT ae.episode_id, ae.public_id, ae.status, ae.alert_type, "
-                "ae.environment, ae.first_triggered_at, ae.last_triggered_at, "
-                "ae.trigger_count, ae.jitter_count, ia.role "
+                "SELECT ia.incident_alert_id, ae.episode_id, ae.public_id, ae.status, "
+                "ae.alert_type, ae.environment, ae.first_triggered_at, ae.last_triggered_at, "
+                "ae.trigger_count, ae.jitter_count, ae.recovered_at, ia.role "
                 "FROM public.incident_alert ia "
                 "JOIN public.alert_episode ae ON ae.episode_id = ia.alert_episode_id "
                 "WHERE ia.incident_id = :iid ORDER BY ia.incident_alert_id"
@@ -516,6 +704,19 @@ class IncidentService:
             ),
             {"iid": incident_id},
         ).mappings().all()
+        children = session.execute(
+            text(
+                "SELECT public_id, biz_no, status, revision FROM public.incident "
+                "WHERE parent_incident_id = :iid ORDER BY incident_id"
+            ),
+            {"iid": incident_id},
+        ).mappings().all()
+        parent_public_id = None
+        if incident.parent_incident_id:
+            parent_public_id = session.scalar(
+                text("SELECT public_id FROM public.incident WHERE incident_id = :pid"),
+                {"pid": incident.parent_incident_id},
+            )
         return {
             "incident_id": incident.incident_id,
             "public_id": incident.public_id,
@@ -529,6 +730,8 @@ class IncidentService:
             "title": incident.title,
             "first_alert_at": incident.first_alert_at,
             "recovered_at": incident.recovered_at,
+            "parent_incident_id": parent_public_id,
+            "split_children": [dict(r) for r in children],
             "episodes": [dict(r) for r in episodes],
             "reviews": [dict(r) for r in reviews],
         }
@@ -545,6 +748,32 @@ class IncidentService:
         if row is None:
             raise ApiError("COMMON-0404", details={"resource": "incident", "ref": ref})
         return int(row[0])
+
+    def count_open_by_build(self, session: Any, build_id: int) -> int:
+        """未结事件引用数（图谱旧版本清理引用检查，M3-03；跨模块只经本方法）。"""
+        return int(session.execute(
+            text("SELECT count(*) FROM public.incident "
+                 "WHERE build_id = :bid AND status NOT IN ('CLOSED', 'CANCELLED')"),
+            {"bid": int(build_id)},
+        ).scalar_one())
+
+    def get_review_case(self, session: Any, review_id: int) -> dict:
+        """已复核案例读取（M3-04 知识入库；跨模块只经本方法）。"""
+        row = session.execute(
+            text(
+                "SELECT r.review_id, r.reviewer, r.actual_root_cause, r.cause_code, "
+                "r.basis, r.disposal_result, r.created_at, r.incident_id, "
+                "i.public_id AS incident_public_id, i.biz_no, i.title, "
+                "i.business, i.environment, i.status AS incident_status "
+                "FROM public.review_record r JOIN public.incident i "
+                "ON i.incident_id = r.incident_id WHERE r.review_id = :rid"
+            ),
+            {"rid": int(review_id)},
+        ).mappings().first()
+        if row is None:
+            raise ApiError("COMMON-0404", details={"resource": "review_record",
+                                                   "review_id": int(review_id)})
+        return dict(row)
 
 
 def recompute_incident_for_episode(session: Any, episode_id: int) -> None:

@@ -14,7 +14,7 @@ import { mockIncidentList, mockIncidentRecord } from '@/api/mock'
 import { ApiClientError } from '@/api/client'
 import { fetchIncident, fetchIncidents, submitReview as apiSubmitReview } from '@/api/endpoints'
 
-const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'true').toLowerCase() !== 'false'
+const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true'
 
 /* ---------- DTO → 视图模型映射 ---------- */
 function severityTone(s: string): 'critical' | 'warning' | 'ok' | 'neutral' {
@@ -31,21 +31,33 @@ function statusTone(s: string): 'ok' | 'warn' | 'sev' | 'na' {
 }
 
 function recordToDetail(dto: IncidentRecordDto): IncidentDetail {
+  const episodes = dto.episodes ?? []
+  const reviews = dto.reviews ?? []
   const timeline: TimelineEntry[] = []
-  for (const ep of dto.episodes) {
+  for (const ep of episodes) {
+    const no = ep.episodeNo ?? ep.publicId ?? (ep.episodeId ? `EP-${ep.episodeId}` : 'EP')
+    const started = ep.startedAt ?? ep.firstTriggeredAt ?? ''
+    const ended = ep.endedAt ?? ep.recoveredAt ?? null
+    const note = ep.note ?? ep.alertType ?? ''
     timeline.push({
-      time: ep.startedAt.slice(11) || ep.startedAt,
-      text: `发作 ${ep.episodeNo}`,
-      sub: `${ep.note} · 状态 ${ep.status}`,
+      time: started ? started.slice(11) || started : '—',
+      text: `发作 ${no}`,
+      sub: `${note} · 状态 ${ep.status}`,
       state: ep.status === 'RECOVERING' ? 'run' : 'warn',
     })
-    if (ep.endedAt) {
-      timeline.push({ time: ep.endedAt.slice(11) || ep.endedAt, text: '发作结束', sub: `episode ${ep.episodeNo} 关闭`, state: 'normal' })
+    if (ended) {
+      timeline.push({
+        time: ended.slice(11) || ended,
+        text: '发作结束',
+        sub: `episode ${no} 关闭`,
+        state: 'normal',
+      })
     }
   }
-  for (const rv of dto.reviews) {
+  for (const rv of reviews) {
+    const created = rv.createdAt ?? ''
     timeline.push({
-      time: rv.createdAt.slice(11) || rv.createdAt,
+      time: created ? created.slice(11) || created : '—',
       text: `人工复核（${rv.reviewer}）`,
       sub: rv.actualRootCause,
       state: 'normal',
@@ -54,16 +66,17 @@ function recordToDetail(dto: IncidentRecordDto): IncidentDetail {
   timeline.sort((a, b) => a.time.localeCompare(b.time))
 
   const tickets: TicketRow[] = [] // 工单表由 tickets store / 后续接口填充
-  const latestReview = dto.reviews[dto.reviews.length - 1]
+  const latestReview = reviews[reviews.length - 1]
+  const scope = [dto.business, dto.environment].filter((x): x is string => Boolean(x)).join(' / ')
   return {
-    id: dto.bizNo,
+    id: dto.bizNo || dto.id || '',
     title: dto.title,
-    severity: dto.severity,
+    severity: dto.severity ?? '—',
     status: dto.status,
-    statusRemain: dto.statusRemain,
-    impact: dto.impact,
-    asset: dto.asset,
-    triggeredAt: dto.occurredAt,
+    statusRemain: dto.statusRemain ?? '',
+    impact: dto.impact ?? (scope || '—'),
+    asset: dto.asset ?? '—',
+    triggeredAt: dto.occurredAt ?? dto.firstAlertAt ?? '—',
     timeline,
     rca: {
       conclusion: latestReview?.actualRootCause ?? '待复核确认',
@@ -74,17 +87,20 @@ function recordToDetail(dto: IncidentRecordDto): IncidentDetail {
       analysisRun: '—',
     },
     tickets,
-    episodes: dto.episodes.map((ep) => ({
-      episodeNo: ep.episodeNo,
-      start: ep.startedAt,
-      end: ep.endedAt ?? '—',
-      duration: ep.endedAt ? '已结束' : '进行中',
-      state: { text: ep.status, tone: statusTone(ep.status) },
-      note: ep.note,
-    })),
+    episodes: episodes.map((ep) => {
+      const ended = ep.endedAt ?? ep.recoveredAt ?? null
+      return {
+        episodeNo: ep.episodeNo ?? ep.publicId ?? (ep.episodeId ? `EP-${ep.episodeId}` : 'EP'),
+        start: (ep.startedAt ?? ep.firstTriggeredAt) || '—',
+        end: ended ?? '—',
+        duration: ended ? '已结束' : '进行中',
+        state: { text: ep.status, tone: statusTone(ep.status) },
+        note: ep.note ?? ep.alertType ?? '',
+      }
+    }),
     topology: { nodes: [], edges: [] },
     reviewNote: latestReview
-      ? `最近复核（${latestReview.reviewer} · ${latestReview.createdAt}）：${latestReview.basis}；处置：${latestReview.disposalResult}`
+      ? `最近复核（${latestReview.reviewer} · ${latestReview.createdAt ?? '—'}）：${latestReview.basis ?? '—'}；处置：${latestReview.disposalResult ?? '—'}`
       : '尚无人工复核记录，请在确认恢复前完成复核。',
     auditNote: '全部时间线与工单动作均已记录操作人与时间戳，对账以外部系统回执为准。',
   }
@@ -162,7 +178,7 @@ export const useIncidentStore = defineStore('incident', () => {
       if (record.value) {
         record.value = {
           ...record.value,
-          expectedRevision: record.value.expectedRevision + 1,
+          expectedRevision: (record.value.expectedRevision ?? 0) + 1,
           reviews: [
             ...record.value.reviews,
             {

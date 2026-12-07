@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -163,31 +164,189 @@ def init_graph_driver(settings: Settings, result: BootstrapResult) -> None:
 # ---------------------------------------------------------------------------
 
 def init_vector_store(settings: Settings, result: BootstrapResult) -> None:
-    """Milvus（standalone/Lite 同 SDK）集合自检。"""
+    """Milvus 健康探测：建连 + 列集合（只读，不建表不写数据）。
+
+    pymilvus 3.x 推荐 MilvusClient；连不上/超时按 01 §5 降级，不阻断启动。
+    """
     if not settings.milvus_uri:
         result.mark(ComponentState("milvus", "degraded", "未配置 OPS_MILVUS_URI"))
         return
+    client: Any = None
     try:
-        # TODO(M1): pymilvus 落地 list_collections 自检
-        raise NotImplementedError("Milvus 探测未实现（骨架占位）")
-    except NotImplementedError as exc:
-        result.mark(ComponentState("milvus", "degraded", str(exc)))
+        from pymilvus import MilvusClient
+
+        client = MilvusClient(uri=settings.milvus_uri)
+        collections = list(client.list_collections())
+        result.mark(ComponentState(
+            "milvus", "ok",
+            detail=f"collections={len(collections)}",
+            client={"uri": settings.milvus_uri, "collections": collections},
+        ))
+    except Exception as exc:  # noqa: BLE001 —— 步骤 5~8 失败降级（01 §5）
+        result.mark(ComponentState("milvus", "degraded", str(exc)[:120]))
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 —— 关闭失败不影响探测结论
+                pass
 
 
 # ---------------------------------------------------------------------------
 # 步骤 8：模型服务
 # ---------------------------------------------------------------------------
 
-def init_model_registry(settings: Settings, result: BootstrapResult) -> None:
-    """从 model_provider/config/route 装载路由表，并对 LLM base_url 做探测。"""
-    if not settings.llm_base_url:
-        result.mark(ComponentState("llm", "degraded", "未配置 OPS_LLM_BASE_URL"))
+def _probe_llm_models(
+    base_url: str, api_key: str | None, timeout_s: int,
+) -> tuple[bool, str]:
+    """LLM 可达性探测：GET {base_url}/models（OpenAI 兼容）。
+
+    只读请求，不发送业务数据；2xx/3xx 视为可达，4xx/5xx 记录状态码。
+    返回 (ok, detail)。
+    """
+    import httpx
+
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    timeout = float(min(max(timeout_s, 1), 10))
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.get(f"{base_url.rstrip('/')}/models", headers=headers)
+    if resp.status_code >= 400:
+        return False, f"HTTP {resp.status_code}"
+    try:
+        body = resp.json()
+    except Exception:  # noqa: BLE001 —— 非 JSON 端点仍视为可达
+        return True, "reachable"
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, list):
+        return True, f"models={len(data)}"
+    return True, "reachable"
+
+
+def _db_chat_endpoint() -> tuple[str, str | None] | None:
+    """库中已启用的平台默认 CHAT 路由（provider/config/route 全 enabled）。
+
+    模型接入表单化（M4-19）后，供应商与模型可能只存在于数据库；启动探测
+    在环境变量未配置时应回落到该路由，避免 `/healthz` 与实际可用性不一致。
+    """
+    try:
+        from sqlalchemy import select
+
+        from backend.core.engines.model_gateway.engine import decrypt_secret
+        from backend.core.engines.model_gateway.models import (
+            ModelConfig,
+            ModelProvider,
+            ModelRoute,
+        )
+        from backend.shared.persistence.base import current_session, transactional
+
+        @transactional()
+        def _query() -> tuple[str, str | None] | None:
+            session = current_session()
+            row = session.execute(
+                select(ModelProvider.base_url, ModelProvider.api_key_cipher)
+                .join(ModelConfig, ModelConfig.provider_id == ModelProvider.provider_id)
+                .join(ModelRoute, ModelRoute.config_id == ModelConfig.config_id)
+                .where(
+                    ModelProvider.enabled.is_(True),
+                    ModelConfig.enabled.is_(True),
+                    ModelRoute.enabled.is_(True),
+                    ModelConfig.capability == "CHAT",
+                    ModelRoute.route_key.is_(None),
+                )
+                .order_by(ModelRoute.priority.desc())
+                .limit(1)
+            ).first()
+            if row is None:
+                return None
+            api_key = decrypt_secret(bytes(row[1])) if row[1] else None
+            return str(row[0]), api_key
+
+        return _query()
+    except Exception:  # noqa: BLE001 —— 未迁移/库不可达时视为未配置，不阻断启动
+        return None
+
+
+def init_model_registry(settings: Settings, result: BootstrapResult,
+                        timeout_s: float | None = None) -> None:
+    """LLM 服务探测 + 说明路由装配入口。
+
+    路由表（model_provider/config/route）由 ModelGateway 在首次调用时按库装载，
+    这里只做启动期可达性探测（环境变量优先，未配置时回落库内默认 CHAT 路由）；
+    无法达时降级继续（01 §5）。
+    """
+    base_url = settings.llm_base_url
+    api_key = settings.llm_api_key
+    source = "OPS_LLM_BASE_URL"
+    if not base_url:
+        db_endpoint = _db_chat_endpoint()
+        if db_endpoint is not None:
+            base_url, api_key = db_endpoint
+            source = "model_route"
+    if not base_url:
+        result.mark(ComponentState(
+            "llm", "degraded",
+            "未配置 OPS_LLM_BASE_URL，且库内无已启用的默认 CHAT 路由"))
         return
     try:
-        # TODO(M1): httpx GET {base_url}/models 或厂商健康端点探测 + 路由表装载
-        raise NotImplementedError("模型服务探测未实现（骨架占位）")
-    except NotImplementedError as exc:
-        result.mark(ComponentState("llm", "degraded", str(exc)))
+        ok, detail = _probe_llm_models(
+            base_url, api_key, timeout_s or settings.llm_timeout_s)
+        if ok:
+            result.mark(ComponentState(
+                "llm", "ok", detail=f"{detail}（source={source}）",
+                client={"base_url": base_url},
+            ))
+        else:
+            result.mark(ComponentState(
+                "llm", "degraded", f"模型服务不可达：{detail}（source={source}）"))
+    except Exception as exc:  # noqa: BLE001 —— 步骤 8 失败降级（01 §5）
+        result.mark(ComponentState("llm", "degraded", str(exc)[:120]))
+
+
+# 运行期自愈：页面上补建默认 CHAT 路由后，/healthz 不必等重启。
+_LLM_REFRESH_INTERVAL_S = 30.0
+_last_llm_refresh: float = 0.0
+
+
+def refresh_llm_component(result: BootstrapResult, settings: Settings) -> bool:
+    """运行期校正 llm 组件状态（≤1 次/30 秒）。
+
+    三条路径：
+    1. degraded + 库内已有启用默认 CHAT 路由 → 重探（页面补建路由后自愈）；
+    2. ok + 库内已无启用路由 → 直接降级（不再维护陈旧「ok」）；
+    3. ok + 库内端点与上次探测的 base_url 不同 → 重探。
+    探测超时上限 5s，避免拖慢 /healthz。返回状态是否发生变化。
+    """
+    global _last_llm_refresh
+
+    comp = result.components.get("llm")
+    if comp is None or settings.llm_base_url:
+        return False
+    now = time.monotonic()
+    if now - _last_llm_refresh < _LLM_REFRESH_INTERVAL_S:
+        return False
+    try:
+        endpoint = _db_chat_endpoint()
+    except Exception:  # noqa: BLE001 —— 探测失败保持原状态
+        return False
+    _last_llm_refresh = now
+
+    if endpoint is None:
+        if comp.status == "ok":
+            comp.status = "degraded"
+            comp.detail = "库内已无启用的默认 CHAT 路由（模型或路由被停用/删除）"
+            return True
+        return False
+
+    if comp.status == "ok":
+        current = (comp.client or {}).get("base_url") if isinstance(
+            comp.client, dict) else None
+        if current == endpoint[0]:
+            return False
+
+    before = (comp.status, comp.detail)
+    init_model_registry(settings, result, timeout_s=min(settings.llm_timeout_s, 5.0))
+    after = result.components.get("llm")
+    return after is not None and (after.status, after.detail) != before
 
 
 # ---------------------------------------------------------------------------

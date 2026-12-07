@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import logging
 
+from backend.core.workers.base import ContextTask
 from backend.core.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(name="probe.offline_scan")
+@celery_app.task(base=ContextTask, name="probe.offline_scan")
 def probe_offline_scan() -> int:
     """探针离线/过期扫描；返回本轮状态迁移数。"""
     from backend.core.modules.probe.service import ProbeService

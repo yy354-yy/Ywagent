@@ -1,7 +1,8 @@
 """诊断域证据取数适配器（EvidenceSourcePort 进程内实现；复用 rule_mgmt/adapter 模式）。
 
 - live 诊断：经 MetricService 公开接口取指标、alert_episode 只读 SQL 取发作计数
-  （与 rule_mgmt.adapter 同口径）；拓扑 M3 未落地 → 缺席登记 missing_evidence；
+  （与 rule_mgmt.adapter 同口径）；拓扑经 GraphEngine 的有参通道取路径（活动
+  GRAPH 构建 + 规则 DSL 的方向/深度），无活动构建 → 缺席登记 missing_evidence；
 - 与 rule_mgmt.adapter 的差异：取数失败时记录 unavailable_sources 登记项
   （原因码 DIAG-1101~1106，04 §5 PARTIAL 判据），供编排器判定 PARTIAL/
   partial_reusable；对 Evaluator 仍按端口契约返回 None（三值置 UNKNOWN）。
@@ -17,6 +18,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from backend.core.engines.graph.evidence import query_evidence_path
 from backend.core.modules.metric.service import MetricService
 from backend.shared.common.errors import ApiError
 
@@ -32,8 +34,10 @@ class DiagnosisEvidenceAdapter:
 
     metric_service = MetricService()
 
-    def __init__(self, session: Any) -> None:
+    def __init__(self, session: Any, engine: Any = None, active_provider: Any = None) -> None:
         self._session = session
+        self._engine = engine
+        self._active_provider = active_provider
         self.unavailable_sources: list[dict] = []
 
     def _mark_unavailable(self, source: str, reason: str, **extra: Any) -> None:
@@ -96,11 +100,47 @@ class DiagnosisEvidenceAdapter:
             self._mark_unavailable(f"alert:{alert_type}", "TIMEOUT", asset_id=asset_id)
             return None
 
-    # ── 拓扑路径（M3 落地；缺席 → Evaluator 登记 missing_evidence，
-    #    不计入 unavailable_sources——缺席不是数据源故障）
+    # ── 拓扑路径（活动 GRAPH 构建 + 规则 DSL 方向/深度）────────────────────
     def get_topology_path(self, *, asset_id: int, relationship: str,
                           direction: str, max_depth: int) -> list[dict] | None:
-        return None
+        """取拓扑路径；无活动构建或图库不可达 → None。
+
+        拓扑是支撑证据（02 §5.3）：不可得由 Evaluator 登记 missing_evidence，
+        不计入 unavailable_sources——诊断状态不因此降级（M1 口径保持）。
+        """
+        try:
+            build_id = self._active_build_id()
+        except Exception:  # noqa: BLE001 — 指针读取失败按缺席处理，不外抛
+            logger.warning("diagnosis evidence: graph pointer read failed", exc_info=True)
+            return None
+        if build_id is None:
+            return None  # 无活动 GRAPH 发布 → 缺席
+        try:
+            return query_evidence_path(
+                self._engine_or_default(), build_id, asset_id=asset_id,
+                relationship=relationship, direction=direction, max_depth=max_depth)
+        except Exception:  # noqa: BLE001 — 图库不可达 → 缺席（三值置 UNKNOWN）
+            logger.warning("diagnosis evidence: topology query failed rel=%s asset=%s",
+                           relationship, asset_id, exc_info=True)
+            return None
+
+    def _engine_or_default(self) -> Any:
+        if self._engine is None:
+            from backend.core.engines.graph.engine import GraphEngine
+
+            self._engine = GraphEngine()
+        return self._engine
+
+    def _active_build_id(self) -> int | None:
+        if self._active_provider is not None:
+            return self._active_provider()
+        from backend.core.modules.release.service import ReleaseService
+
+        service = ReleaseService()
+        pointer = service.latest_pointer("GRAPH")
+        if pointer is None:
+            return None
+        return int(service.get_release(int(pointer["release_id"]))["object_ref"])
 
     @property
     def partial_reusable(self) -> bool:
@@ -135,4 +175,8 @@ class SnapshotEvidencePort:
 
     def get_topology_path(self, *, asset_id: int, relationship: str,
                           direction: str, max_depth: int) -> list[dict] | None:
-        return None  # 拓扑 M1 恒缺席（与 live 口径一致）
+        """回放只读已存快照（02 §6.4）；快照无该声明 → None（缺席标注）。"""
+        entry = self._snapshot.get(f"topology:{relationship}:{direction}")
+        if entry is None:
+            return None
+        return list(entry.get("edges") or [])

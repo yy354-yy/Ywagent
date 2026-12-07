@@ -37,13 +37,22 @@ def load_registered_codes(path: Path = ERRORS_YAML) -> set[str]:
     return set(data["codes"].keys())
 
 
+GENERATED_ERROR_MODULE = Path("shared") / "common" / "error_codes.py"
+
+
 def scan_error_code_literals(root: Path = BACKEND) -> dict[str, list[str]]:
-    """返回 {错误码: [出现文件相对路径]}（backend/**.py 全量文本扫描）。"""
+    """返回 {错误码: [出现文件相对路径]}（backend/**.py 全量文本扫描）。
+
+    跳过生成文件 `shared/common/error_codes.py`：它是 errors.yaml 的镜像，
+    计入会掩盖"业务代码自造码"这一检查目标。
+    """
     found: dict[str, list[str]] = {}
     for f in sorted(root.rglob("*.py")):
         if "__pycache__" in f.parts:
             continue
         rel = str(f.relative_to(root))
+        if Path(rel) == GENERATED_ERROR_MODULE:
+            continue
         for m in ERROR_CODE_RE.finditer(f.read_text(encoding="utf-8")):
             found.setdefault(m.group(1), []).append(rel)
     return found
@@ -113,15 +122,38 @@ def check_module_cross_imports() -> list[str]:
     return violations
 
 
+def check_generated_error_codes() -> list[str]:
+    """生成文件与 errors.yaml 同步（M0-SH-02）：不一致须重跑 gen_error_codes.py。"""
+    import importlib.util
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+
+    from backend.shared.common.error_codes import ERROR_CODES
+
+    spec = importlib.util.spec_from_file_location(
+        "gen_error_codes", ROOT / "scripts" / "gen_error_codes.py")
+    if spec is None or spec.loader is None:  # pragma: no cover - 文件缺失
+        return ["缺少 scripts/gen_error_codes.py"]
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    generated = module.load_entries()
+    if generated != ERROR_CODES:
+        return ["error_codes.py 与 errors.yaml 不一致：运行 python scripts/gen_error_codes.py"]
+    return []
+
+
 def main() -> int:
-    violations = check_error_codes() + check_schemas() + check_module_cross_imports()
+    violations = (check_error_codes() + check_schemas() + check_module_cross_imports()
+                  + check_generated_error_codes())
     if violations:
         print(f"[check_contracts] 发现 {len(violations)} 项违规：")
         for v in violations:
             print(f"  - {v}")
         return 1
     codes = len(scan_error_code_literals())
-    print(f"[check_contracts] 通过：错误码字面量 {codes} 种全部已注册；双 Schema 合法；"
+    print(f"[check_contracts] 通过：错误码字面量 {codes} 种全部已注册；error_codes.py 与 "
+          f"errors.yaml 同步；双 Schema 合法；"
           f"modules 横向依赖合规；文档冻结样例 {len(DOC_FROZEN_SAMPLES)} 项（跳过实物校验）。")
     return 0
 

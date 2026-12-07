@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+from backend.core.workers.base import ContextTask
 from backend.core.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -16,7 +17,7 @@ logger = logging.getLogger(__name__)
 PARTITION_TABLES = ("metric_sample", "metric_aggregate")
 
 
-@celery_app.task(name="partition.maintainer")
+@celery_app.task(base=ContextTask, name="partition.maintainer")
 def partition_maintainer() -> dict:
     """滚动运维全部分区表；返回 {table: {created, dropped}}。"""
     from backend.core.modules.metric.partitioning import rolling_maintain

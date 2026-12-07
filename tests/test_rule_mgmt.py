@@ -20,7 +20,7 @@ import yaml
 
 from backend.core.modules.metric.models import MetricDefinition
 from backend.core.modules.metric.service import MetricService
-from backend.core.modules.rule_mgmt.models import RuleVersion
+from backend.core.modules.rule_mgmt.models import RuleSet, RuleVersion
 from backend.core.modules.rule_mgmt.service import RuleService
 from backend.shared.common.errors import ApiError
 from backend.shared.persistence.base import transactional
@@ -236,3 +236,27 @@ def test_import_yaml_ok_and_bad(sessionmaker_) -> None:
     with pytest.raises(ApiError) as exc:
         _run_tx(lambda s: _svc.import_yaml(s, "code: [unclosed", user="pytest-m1ru"))
     assert exc.value.code == "COMMON-0422"
+
+
+# ---------------------------------------------------------------- 删除
+
+def test_delete_draft_cascades_set_and_published_guard() -> None:
+    """草稿可删且空规则集级联；已发布先停用才能删。"""
+    draft = _run_tx(lambda s: _draft(s, _code()))
+    rv_id = draft["rule_version_id"]
+    rule_set_id = _run_tx(lambda s: s.get(RuleVersion, rv_id).rule_set_id)
+
+    out = _run_tx(lambda s: _svc.delete_version(s, rv_id, user="pytest-m1ru"))
+    assert out["deleted"] is True
+    assert out["rule_set_deleted"] is True
+    assert _run_tx(lambda s: s.get(RuleVersion, rv_id)) is None
+    assert _run_tx(lambda s: s.get(RuleSet, rule_set_id)) is None
+
+    published = _run_tx(lambda s: _draft(s, _code()))
+    pub_id = published["rule_version_id"]
+    _run_tx(lambda s: _svc.publish(
+        s, pub_id, user="pytest-m1ru", expected_revision=1))
+    with pytest.raises(ApiError) as exc:
+        _run_tx(lambda s: _svc.delete_version(s, pub_id, user="pytest-m1ru"))
+    assert exc.value.code == "COMMON-1409"
+    assert exc.value.details["reason"] == "published_must_disable"

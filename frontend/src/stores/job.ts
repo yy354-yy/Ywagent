@@ -4,9 +4,9 @@ import { ref } from 'vue'
 import type { JobDto, JobReconcileBody } from '@/api/types'
 import { mockJobs } from '@/api/mock'
 import { ApiClientError } from '@/api/client'
-import { cancelJob, fetchJobs, reconcileJob, retryJob } from '@/api/endpoints'
+import { cancelJob, fetchJob, fetchJobs, reconcileJob, retryJob } from '@/api/endpoints'
 
-const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'true').toLowerCase() !== 'false'
+const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true'
 
 let mockStore: JobDto[] = [...mockJobs.items]
 
@@ -45,10 +45,10 @@ export const useJobStore = defineStore('job', () => {
 
   async function retry(id: string): Promise<void> {
     if (USE_MOCK) {
-      const j = mockStore.find((x) => x.id === id)
+      const j = mockStore.find((x) => String(x.jobId) === id)
       if (!j) throw new ApiClientError(404, { code: 'COMMON-0404', message: '任务不存在' })
       const idx = mockStore.indexOf(j)
-      mockStore[idx] = { ...j, status: 'RUNNING', error: '' }
+      mockStore[idx] = { ...j, status: 'RUNNING', errorSummary: '' }
       applyMock(page.value)
       return
     }
@@ -57,7 +57,7 @@ export const useJobStore = defineStore('job', () => {
 
   async function cancel(id: string): Promise<void> {
     if (USE_MOCK) {
-      const j = mockStore.find((x) => x.id === id)
+      const j = mockStore.find((x) => String(x.jobId) === id)
       if (!j) throw new ApiClientError(404, { code: 'COMMON-0404', message: '任务不存在' })
       const idx = mockStore.indexOf(j)
       mockStore[idx] = { ...j, status: 'CANCELED' }
@@ -70,25 +70,28 @@ export const useJobStore = defineStore('job', () => {
   /** 对账：POST /jobs/{id}/reconcile {expectedRevision, conclusion, basis}；冲突 COMMON-1409 原样抛出 */
   async function reconcile(id: string, body: JobReconcileBody): Promise<void> {
     if (USE_MOCK) {
-      const j = mockStore.find((x) => x.id === id)
+      const j = mockStore.find((x) => String(x.jobId) === id)
       if (!j) throw new ApiClientError(404, { code: 'COMMON-0404', message: '任务不存在' })
-      if (body.expectedRevision !== j.expectedRevision) {
+      if (body.expectedRevision !== j.revision) {
         throw new ApiClientError(409, { code: 'COMMON-1409', message: '他人已更新，请刷新后重试' })
       }
       const idx = mockStore.indexOf(j)
-      mockStore[idx] = { ...j, status: 'SUCCESS', error: '' }
+      mockStore[idx] = { ...j, status: 'SUCCESS', errorSummary: '' }
       applyMock(page.value)
       return
     }
     await reconcileJob(id, body)
   }
 
+  /** 单条刷新（对账冲突后）：GET /jobs/{id} */
   async function refreshOne(id: string): Promise<void> {
     if (USE_MOCK) {
       applyMock(page.value)
       return
     }
-    await fetchJobs(page.value)
+    const one = await fetchJob(id)
+    const idx = jobs.value.findIndex((j) => String(j.jobId) === id)
+    if (idx >= 0) jobs.value[idx] = one
   }
 
   return { jobs, total, page, loading, error, load, retry, cancel, reconcile, refreshOne }

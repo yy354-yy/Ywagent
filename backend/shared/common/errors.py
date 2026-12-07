@@ -1,7 +1,11 @@
 """错误码注册表与 ApiError 异常族（README §4.6、07 §1.3/§8）。
 
-唯一来源是仓库根 `contracts/schemas/errors.yaml`，本模块首次使用时加载；
-未注册的码直接抛 ValueError，防止散落自造码。信封固定 {code, message, details, request_id}。
+唯一来源是仓库根 `contracts/schemas/errors.yaml`；`backend/shared/common/error_codes.py`
+由 `scripts/gen_error_codes.py` 生成（M0-SH-02），运行期直接读常量，避免解析 YAML
+和拼写漂移。未注册的码直接抛 ValueError，防止散落自造码。
+信封固定 {code, message, details, request_id}。
+
+`OPS_ERRORS_YAML` 仍可指向另一份 YAML（联调/测试替换用），此时按文件装载。
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import yaml
 
 from backend.shared.common.logging import request_id_var
 
-_DEFAULT_PATH = Path(__file__).resolve().parents[3] / "contracts" / "schemas" / "errors.yaml"
+from .error_codes import ERROR_CODES
 
 
 @dataclass(frozen=True)
@@ -29,11 +33,15 @@ class ErrorSpec:
 
 @lru_cache(maxsize=1)
 def load_registry() -> dict[str, ErrorSpec]:
-    p = Path(os.environ.get("OPS_ERRORS_YAML") or _DEFAULT_PATH)
-    data = yaml.safe_load(p.read_text(encoding="utf-8"))
+    override = os.environ.get("OPS_ERRORS_YAML")
+    if override:
+        data = yaml.safe_load(Path(override).read_text(encoding="utf-8"))
+        items = data["codes"].items()
+    else:
+        items = ERROR_CODES.items()
     return {
         code: ErrorSpec(code, v["name"], v.get("http"), v["message"])
-        for code, v in data["codes"].items()
+        for code, v in items
     }
 
 

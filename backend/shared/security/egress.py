@@ -16,9 +16,13 @@ Wiki 同步（M3）、通知通道。规则（02 §11，六条）：
 from __future__ import annotations
 
 import ipaddress
+import json
+import logging
 import socket
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 DENY_NETS: tuple[ipaddress._BaseNetwork, ...] = tuple(
     ipaddress.ip_network(n)
@@ -32,6 +36,35 @@ DENY_NETS: tuple[ipaddress._BaseNetwork, ...] = tuple(
 )
 
 ALLOWED_SCHEMES = ("http", "https")
+
+# 「仅允许公网」用途：无论 OPS_EGRESS_PRIVATE_ALLOW 是否登记了同名键，
+# 私网段一律拒绝（规则 3 的可选收紧口径，供数据源「出站策略」下拉使用）。
+# 之所以显式硬编码：purpose 允许列表是运维配置，名称写错或大小写不符会静默变成
+# 「仅公网」，把「允许出站」配成看似放行实则拒绝。这里把两种策略的语义钉死在代码里。
+PUBLIC_ONLY_PURPOSES: frozenset[str] = frozenset({"DATASOURCE_PUBLIC"})
+
+
+def guard_from_settings() -> "EgressGuard":
+    """按配置构造 EgressGuard（空配置 = 私网默认拒绝，保持 fail-closed）。
+
+    数据源、Wiki 同步等出站通道共用同一份配置解析（M3-04）。
+    """
+    from backend.settings import get_settings
+
+    cfg = get_settings()
+    private_allow: dict[str, list[str]] = {}
+    if cfg.egress_private_allow:
+        try:
+            raw = json.loads(cfg.egress_private_allow)
+            if isinstance(raw, dict):
+                private_allow = {
+                    str(k): [str(n) for n in (v or [])]
+                    for k, v in raw.items() if isinstance(v, list)
+                }
+        except json.JSONDecodeError:
+            logger.warning("OPS_EGRESS_PRIVATE_ALLOW 不是合法 JSON，按空白名单处理")
+    internal = [h.strip() for h in (cfg.egress_internal_hosts or "").split(",") if h.strip()]
+    return EgressGuard(private_allow=private_allow, internal_hosts=internal)
 
 
 @dataclass(frozen=True)
@@ -71,15 +104,33 @@ class EgressGuard:
                                for p, nets in (private_allow or {}).items()}
         self._internal = set(internal_hosts or [])
 
+    def allowed_private_networks(self, purpose: str) -> list[str]:
+        """该用途下已放行的私网段（供 UI 展示"当前策略能否到达内网目标"）。"""
+        if purpose in PUBLIC_ONLY_PURPOSES:
+            return []
+        return [str(net) for net in self._private_allow.get(purpose, [])]
+
+    def is_public_only(self, purpose: str) -> bool:
+        return purpose in PUBLIC_ONLY_PURPOSES
+
     def check_url(self, url: str, *, purpose: str) -> ResolvedTarget:
         """保存配置时与每次建连前调用；任一解析 IP 被拒则整体拒绝。"""
         parsed = urlparse(url)
         if parsed.scheme not in ALLOWED_SCHEMES:
             raise EgressDenied(f"scheme not allowed: {parsed.scheme}")
         host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return self._resolve(host, port, purpose, scheme=parsed.scheme)
+
+    def check_host(self, host: str, port: int, *, purpose: str) -> ResolvedTarget:
+        """TABLE 连接器出站校验（无 URL scheme；解析后逐 IP 校验，规则 1/2/3）。"""
+        if not str(host or "").strip():
+            raise EgressDenied("empty host")
+        return self._resolve(str(host), int(port), purpose, scheme="tcp")
+
+    def _resolve(self, host: str, port: int, purpose: str, *, scheme: str) -> ResolvedTarget:
         if not host or host in self._internal:
             raise EgressDenied("internal component address")
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
             infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
         except socket.gaierror as exc:
@@ -96,25 +147,24 @@ class EgressGuard:
                 ips.append(str(ip))
         if not ips:
             raise EgressDenied("no address resolved")
-        return ResolvedTarget(host=host, port=port, scheme=parsed.scheme,
-                              ips=tuple(ips), purpose=purpose,
-                              allow_private=bool(allow_nets))
+        return ResolvedTarget(host=host, port=port, scheme=scheme, ips=tuple(ips),
+                              purpose=purpose, allow_private=bool(allow_nets))
 
-    def client(self, purpose: str, timeout_s: float):  # noqa: ANN201
+    def client(self, purpose: str, timeout_s: float):
         """已挂 transport 钩子的 httpx.Client（follow_redirects=False，规则 4）。"""
         import httpx  # 延迟导入：探针/worker 无出网需求时不加载
 
         guard = self
 
         class _PinnedTransport(httpx.HTTPTransport):
-            def handle_request(self, request):  # noqa: ANN001, ANN202
+            def handle_request(self, request):
                 guard.check_url(str(request.url), purpose=purpose)
                 return super().handle_request(request)
 
         return httpx.Client(timeout=timeout_s, follow_redirects=False,
                             transport=_PinnedTransport())
 
-    def async_client(self, purpose: str, timeout_s: float):  # noqa: ANN201
+    def async_client(self, purpose: str, timeout_s: float):
         """异步门面 httpx.AsyncClient（M0-MG-02 补齐）：同一 check_url 复检钩子，
         follow_redirects=False（规则 4）。供 model_gateway 异步门面等使用。"""
         import httpx  # 延迟导入：探针/worker 无出网需求时不加载
@@ -122,7 +172,7 @@ class EgressGuard:
         guard = self
 
         class _PinnedAsyncTransport(httpx.AsyncHTTPTransport):
-            async def handle_async_request(self, request):  # noqa: ANN001, ANN202
+            async def handle_async_request(self, request):
                 guard.check_url(str(request.url), purpose=purpose)
                 return await super().handle_async_request(request)
 
@@ -130,6 +180,9 @@ class EgressGuard:
                                  transport=_PinnedAsyncTransport())
 
     def _denied(self, ip: ipaddress._BaseAddress, purpose: str) -> bool:
+        if purpose in PUBLIC_ONLY_PURPOSES:
+            # 「仅允许公网」：配置里即便误登记了同名允许列表也不放行私网（规则 3 收紧）
+            return any(ip in net for net in DENY_NETS)
         if any(ip in net for net in self._private_allow.get(purpose, [])):
             return False  # purpose 允许列表优先于私网默认拒绝（规则 3）
         return any(ip in net for net in DENY_NETS)

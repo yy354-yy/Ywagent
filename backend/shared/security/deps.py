@@ -9,8 +9,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import jwt
 from fastapi import Request
@@ -21,7 +22,11 @@ from backend.shared.security import perm_cache
 
 @dataclass
 class AuthContext:
-    """请求身份与权限上下文（agent 侧 run_token 解析结果同构）。"""
+    """请求身份与权限上下文（agent 侧 run_token 解析结果同构）。
+
+    M4-03 扩展：auth_kind=USER/API_KEY/EMBED，api_key_id/app_ref/assistant_ref
+    用于开放 API 与内嵌 SDK 的计量、范围与审计归属。
+    """
 
     user_id: int = 0
     username: str = ""
@@ -29,6 +34,10 @@ class AuthContext:
     permission_codes: frozenset[str] = field(default_factory=frozenset)
     roles: tuple[str, ...] = ()
     session_jti: str = ""
+    auth_kind: str = "USER"
+    api_key_id: int | None = None
+    app_ref: str | None = None
+    assistant_ref: str | None = None
 
 
 @dataclass
@@ -39,6 +48,8 @@ class Principal(AuthContext):
 # ---- resolver 注入点（组合根 backend/bootstrap 绑定 core 实现） ----------------
 _resolver: Callable[[dict[str, Any]], perm_cache.PermSnapshot] | None = None
 _denied_auditor: Callable[[AuthContext | None, str, str], None] | None = None
+_api_key_resolver: Callable[[str], AuthContext] | None = None
+_embed_token_resolver: Callable[[str, str | None], AuthContext] | None = None
 
 
 def set_authorization_resolver(fn: Callable[[dict[str, Any]], perm_cache.PermSnapshot] | None) -> None:
@@ -51,6 +62,26 @@ def set_denied_auditor(fn: Callable[[AuthContext | None, str, str], None] | None
     """注入越权拒绝审计器（core AuditRecorder.record_standalone；shared 不感知 core）。"""
     global _denied_auditor
     _denied_auditor = fn
+
+
+def set_api_key_resolver(fn: Callable[[str], AuthContext] | None) -> None:
+    """注入开放 API 密钥解析器（core ApiKeyService.resolve；M4-03）。
+
+    未注入时 X-Api-Key / ywk_ 令牌一律拒绝（deny-only）。
+    """
+    global _api_key_resolver
+    _api_key_resolver = fn
+
+
+def set_embed_token_resolver(
+    fn: Callable[[str, str | None], AuthContext] | None,
+) -> None:
+    """注入内嵌令牌解析器（core EmbedTokenService.resolve；M4-03）。
+
+    第二参数为请求 Origin（Origin 白名单校验在 resolver 内完成）。
+    """
+    global _embed_token_resolver
+    _embed_token_resolver = fn
 
 
 def decode_token(token: str, secret: str | None = None, algorithm: str | None = None) -> dict[str, Any]:
@@ -119,10 +150,43 @@ def resolve_from_claims(claims: dict[str, Any], use_cache: bool = True) -> AuthC
 
 
 def current_user(request: Request) -> AuthContext:
-    """身份依赖：解析 Bearer（不做权限判断）。"""
+    """身份依赖：解析 Bearer / X-Api-Key / emb_ 令牌（不做权限判断）。"""
+    return _resolve_request_identity(request)
+
+
+API_KEY_PREFIX = "ywk_"
+EMBED_TOKEN_PREFIX = "emb_"
+
+
+def _resolve_request_identity(request: Request) -> AuthContext:
+    """请求身份解析（M4-03）：X-Api-Key > emb_ 内嵌令牌 > ywk_ 密钥 > JWT。
+
+    - X-Api-Key / ywk_：开放 API 密钥（core ApiKeyService 权威解析）。
+    - emb_：iframe/JS SDK 短时令牌（Origin 白名单在 resolver 内校验）。
+    - 其余按 Bearer JWT 处理（既有用户身份通道）。
+    """
+    api_key = (request.headers.get("X-Api-Key") or "").strip()
+    if api_key:
+        return _resolve_api_key(api_key)
     token = _extract_bearer(request)
+    if token.startswith(EMBED_TOKEN_PREFIX):
+        return _resolve_embed_token(token, request.headers.get("Origin"))
+    if token.startswith(API_KEY_PREFIX):
+        return _resolve_api_key(token)
     claims = decode_token(token)
     return resolve_from_claims(claims)
+
+
+def _resolve_api_key(api_key: str) -> AuthContext:
+    if _api_key_resolver is None:
+        raise ApiError("AUTH-1403", details={"reason": "api_key_resolver_unbound"})
+    return _api_key_resolver(api_key)
+
+
+def _resolve_embed_token(token: str, origin: str | None) -> AuthContext:
+    if _embed_token_resolver is None:
+        raise ApiError("AUTH-1403", details={"reason": "embed_token_resolver_unbound"})
+    return _embed_token_resolver(token, origin)
 
 
 def _audit_denied(ctx: AuthContext | None, code: str, path: str) -> None:
@@ -143,9 +207,7 @@ def require_permission(code: str):
     """权限依赖工厂：require_permission("incident:read")（03 §20）。"""
 
     def _dep(request: Request) -> AuthContext:
-        token = _extract_bearer(request)
-        claims = decode_token(token)
-        ctx = resolve_from_claims(claims)
+        ctx = _resolve_request_identity(request)
         if code not in ctx.permission_codes:
             _audit_denied(ctx, code, request.url.path)
             raise ApiError("AUTH-1403", details={"required": code})

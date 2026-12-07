@@ -1,4 +1,4 @@
-# GitHub Actions 版 CI（M0-CI-03）。与 .gitlab-ci.yml 等价镜像；**内网实际使用 GitLab 版**，
+﻿# GitHub Actions 版 CI（M0-CI-03）。与 .gitlab-ci.yml 等价镜像；**内网实际使用 GitLab 版**，
 # 本文件供镜像仓库/开源侧使用，job 划分与 GitLab 版一致，修改须双向同步。
 
 name: ci

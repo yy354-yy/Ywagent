@@ -1,38 +1,106 @@
 /* ============================================================
-   智能运维助手 · 主题 token（照抄设计定稿-方向B §2）+ 基础样式
+   智能运维助手 · 主题 token（"珍珠玻璃"材质体系 · 移植自 scaffold-master DESIGN.md）
+   四种玻璃配方 + 近实色阅读面：差别只靠「不透明度 + 模糊 + 饱和度 + 白边强度」
    ============================================================ */
 :root {
-  /* 中性面 */
-  --bg: #101216;
-  --panel: #171a20;
-  --panel-2: #1d212a;
-  --line: #2a2f3a;
-  --line-hi: #3a4150;
+  /* 中性面（近实色阅读面 + 玻璃浮层分离：表格/正文不再透底，保证可读性） */
+  --bg: #090b0c;
+  --stage: #090b0c;
+  --canvas: #121517;
+  --sidebar: rgba(22, 26, 28, 0.94);
+  --panel: #121517;
+  --panel-2: rgba(255, 255, 255, 0.05);
+  --raised: rgba(255, 255, 255, 0.08);
+  --active: rgba(255, 255, 255, 0.11);
+  --line: rgba(255, 255, 255, 0.07);
+  --line-hi: rgba(255, 255, 255, 0.1);
+  --glass-line: rgba(255, 255, 255, 0.1);
+  --glass-line-soft: rgba(255, 255, 255, 0.07);
 
-  /* 文字 */
-  --txt: #e6e9f0;
-  --txt-strong: #d6dae4;
-  --txt-2: #9aa2b1;
-  --txt-3: #8a92a2;
+  /* 文字（珍珠玻璃墨色四档） */
+  --txt: #eef2f1;
+  --txt-strong: #dfe6f0;
+  --txt-2: #b0babd;
+  --txt-3: #8d979a;
 
-  /* 品牌强调色（唯一） */
-  --acc: #6c8cff;
-  --acc-12: rgba(108, 140, 255, 0.12);
+  /* 品牌强调色（珍珠蓝） */
+  --acc: #4c8dff;
+  --acc-2: #4c8dff;
+  --acc-grad: linear-gradient(135deg, #4c8dff 0%, #6aa6ff 100%);
+  --acc-12: rgba(76, 141, 255, 0.16);
 
   /* 语义色（仅业务状态） */
-  --sev: #f2777a;
-  --sev-bg: rgba(242, 119, 122, 0.12);
+  --sev: #ff7a71;
+  --sev-bg: rgba(255, 90, 80, 0.16);
   --warn: #e2a336;
-  --warn-bg: rgba(226, 163, 54, 0.12);
-  --ok: #4cc38a;
-  --ok-bg: rgba(76, 195, 138, 0.12);
-  --na: #8b93a5;
-  --na-bg: rgba(139, 147, 165, 0.12);
+  --warn-bg: rgba(226, 163, 54, 0.14);
+  --ok: #9be35a;
+  --ok-bg: rgba(130, 221, 45, 0.16);
+  --na: #8d979a;
+  --na-bg: rgba(141, 151, 154, 0.14);
 
-  --focus: #6c8cff;
+  --focus: rgba(76, 141, 255, 0.85);
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
 
-  --font-ui: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
-  --font-mono: 'Cascadia Code', Consolas, ui-monospace, monospace;
+  /* 阴影与内高光（珍珠玻璃三档） */
+  --e1: 0 1px 2px rgba(0, 0, 0, 0.3), 0 5px 14px rgba(0, 0, 0, 0.2);
+  --e2: 0 1px 3px rgba(0, 0, 0, 0.32), 0 12px 30px rgba(0, 0, 0, 0.28);
+  --e3: 0 2px 6px rgba(0, 0, 0, 0.36), 0 22px 50px rgba(0, 0, 0, 0.42);
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --edge-strong: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+
+  /* 液态玻璃材质 token（兼容既有组件引用） */
+  --blur: 22px;
+  --glass-bg: rgba(18, 21, 23, 0.92);
+  --glass-border: rgba(255, 255, 255, 0.1);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --glass-shadow: var(--e2);
+  --rail-bg: rgba(22, 26, 28, 0.94);
+  --float-bg: rgba(16, 20, 24, 0.92);
+
+  /* 表格密度（珍珠玻璃口径） */
+  --row-h: 48px;
+  --cell-px: 16px;
+  --control-h: 32px;
+
+  --font-ui: 'Fira Sans', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-mono: 'Fira Code', 'Cascadia Code', Consolas, ui-monospace, monospace;
+}
+
+/* ── 四种玻璃配方 + 近实色阅读面（材质类，页面/组件可直接引用） ── */
+/* 1. 导航轨：几乎实色的深面，只留一点通透 */
+.m-rail {
+  background: var(--rail-bg);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+/* 2. 高亮玻璃块（导航选中、次级按钮）：白边最亮的一块 */
+.m-pill {
+  border: 1px solid var(--glass-line);
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.04));
+  box-shadow: var(--e2), var(--edge-strong);
+  backdrop-filter: blur(22px) saturate(1.18);
+  -webkit-backdrop-filter: blur(22px) saturate(1.18);
+}
+/* 3. 浮层（下拉、命令面板、提示）：模糊最重，压住底下的一切 */
+.m-float {
+  border: 1px solid var(--glass-line);
+  background: var(--float-bg);
+  box-shadow: var(--e3), var(--edge-strong);
+  backdrop-filter: blur(28px) saturate(1.08);
+  -webkit-backdrop-filter: blur(28px) saturate(1.08);
+}
+/* 4. 阅读面（卡片、表格容器、弹窗）：接近实色，保证正文可读性 */
+.m-surface {
+  border: 1px solid var(--line-hi);
+  background: var(--canvas);
+  box-shadow: var(--edge), var(--e1);
+}
+/* 槽：分段控件底座等，几乎无模糊，一道内高光显凹 */
+.m-groove {
+  border: 1px solid var(--glass-line-soft);
+  background: rgba(0, 0, 0, 0.22);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
 }
 
 /* ---------- 基础 reset ---------- */
@@ -48,13 +116,27 @@ body {
 body {
   background: var(--bg);
   color: var(--txt);
-  font: 13px/1.65 var(--font-ui);
+  font: 14px/1.55 var(--font-ui);
   -webkit-font-smoothing: antialiased;
 }
 #app {
   height: 100vh;
   display: flex;
   flex-direction: column;
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------- 环境漫射光（珍珠玻璃：画布上两团极淡静态漫射） ---------- */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(900px 620px at 6% -8%, rgba(35, 109, 233, 0.07), transparent 62%),
+    radial-gradient(820px 540px at 102% 108%, rgba(130, 221, 45, 0.05), transparent 62%);
 }
 svg {
   flex: none;
@@ -97,9 +179,9 @@ textarea {
   outline-offset: 1px;
 }
 .btn {
-  height: 30px;
+  height: 32px;
   padding: 0 14px;
-  border-radius: 6px;
+  border-radius: 8px;
   border: 1px solid var(--line);
   background: transparent;
   color: var(--txt-2);
@@ -126,7 +208,7 @@ textarea {
   background: var(--acc);
   border-color: var(--acc);
   color: #0e1117;
-  font-weight: 600;
+  font-weight: 500;
 }
 .btn.pri:hover {
   filter: brightness(1.08);
@@ -212,4 +294,118 @@ textarea {
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* ---------- 液态玻璃材质层 ---------- */
+.glass {
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--blur)) saturate(1.5);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.5);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--glass-shadow);
+}
+
+/* 品牌渐变主按钮质感（供组件内 .btn.pri / .ui-btn--primary 复用） */
+.btn-glow {
+  box-shadow:
+    0 4px 18px rgba(106, 166, 255, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+::selection {
+  background: rgba(106, 166, 255, 0.32);
+  color: var(--txt);
+}
+
+/* ============================================================
+   全局原生控件基线（珍珠玻璃统一：未被 Base 组件包裹的原生控件）
+   ============================================================ */
+input[type="text"],
+input[type="password"],
+input[type="number"],
+input[type="search"],
+input[type="date"],
+input[type="datetime-local"],
+input[type="email"],
+textarea,
+select {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--txt);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  transition: border-color 180ms var(--ease), box-shadow 180ms var(--ease),
+    background 180ms var(--ease);
+}
+input[type="text"]:focus,
+input[type="password"]:focus,
+input[type="number"]:focus,
+input[type="search"]:focus,
+input[type="date"]:focus,
+input[type="datetime-local"]:focus,
+input[type="email"]:focus,
+textarea:focus,
+select:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  border-color: var(--acc);
+  background: rgba(255, 255, 255, 0.07);
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--txt-3);
+}
+input:disabled,
+textarea:disabled,
+select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 原生下拉：玻璃底 + 品牌箭头（appearance:none 统一外观） */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%238d97a9' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  cursor: pointer;
+}
+select option,
+select optgroup {
+  background: #121517;
+  color: var(--txt);
+}
+
+/* 复选/单选：品牌色 */
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--acc);
+  cursor: pointer;
+}
+
+/* 裸按钮基线（无 class 的 button 统一珍珠玻璃质感；带类的由各自类覆盖） */
+button {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--txt-2);
+  cursor: pointer;
+  transition: background 180ms var(--ease), border-color 180ms var(--ease),
+    color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+button:hover:not(:disabled) {
+  background: var(--raised);
+  border-color: var(--line-hi);
+  color: var(--txt);
+}
+button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }

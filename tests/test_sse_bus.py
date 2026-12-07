@@ -1,4 +1,4 @@
-"""M2-SSE-01 SseBus 单测（真 Redis redis://127.0.0.1:16379/0；TESTM2 键清理）。
+"""M2-SSE-01 SseBus 单测（真 Redis redis://192.168.27.129:16379/0；TESTM2 键清理）。
 
 覆盖：publish/replay、`0-{seq}` 显式 ID、续传语义（after_seq=N 从 N+1 开始）、
 乱序/重复 seq 拒绝、缓冲过期 TTL。
@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-REDIS_URL = os.environ.get("OPS_REDIS_URL", "redis://127.0.0.1:16379/0")
+REDIS_URL = os.environ.get("OPS_REDIS_URL", "redis://192.168.27.129:16379/0")
 
 
 @pytest.fixture()

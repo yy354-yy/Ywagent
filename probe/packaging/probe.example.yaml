@@ -1,11 +1,21 @@
 # /etc/ywprobe/probe.yaml 示例（03 §10.2）
-platform_base_url: https://ops.example.com   # 必须_https（校验平台证书）
-ca_file: /etc/ywprobe/platform-ca.pem        # 自签 CA；用系统信任库时可省略
+# 平台地址：内网通常直接写 http://<ip>:<port>；有 HTTPS 时优先 https://（校验证书）。
+platform_base_url: https://ops.example.com
+ca_file: /etc/ywprobe/platform-ca.pem        # 仅 https + 自签证书需要；http 下自动忽略
+# 默认允许明文 http（内网常态）。需要强制加密时改成 false，此时 http:// 地址会被拒绝。
+allow_insecure_http: true
 collect_interval_s: 30
 heartbeat_interval_s: 30
 buffer_max_rows: 10000
 buffer_max_bytes: 524288000                  # 500MB
 log_keywords: []                             # 可选：本地日志关键字计数
+
+# 探针运行日志（M4-01）：不填则只写 stdout，由 systemd/journald 轮转；
+# 需要独立文件时填写（目录须在 systemd ReadWritePaths 内，默认 /var/lib/ywprobe）。
+# log_file: /var/lib/ywprobe/ywprobe.log
+# log_level: INFO                            # DEBUG/INFO/WARNING/ERROR/CRITICAL
+# log_max_bytes: 10485760                    # 10MB，超过即轮转
+# log_backup_count: 5                        # 保留 5 个历史文件
 
 metrics:                                     # 阈值本地判断：越线 ALERT，回落 RECOVERY
   cpu_percent: { warn_pct: 85 }
@@ -13,4 +23,10 @@ metrics:                                     # 阈值本地判断：越线 ALERT
   disk_percent: { warn_pct: 90 }
   disk_inode_percent: { warn_pct: 85 }
   process:                                   # 进程存活：{名称: pid}
-    mysqld: 0                                # 0 = 按名称匹配（骨架阶段按 pid）
+    mysqld: 0                                # 0 = 按进程名匹配
+    # nginx: { pid: 1234, expect_alive: true } # 也可显式给 pid；expect_alive:false 表示不告警
+
+# 网络为计数器采集项（net_sent_bytes/net_recv_bytes/net_err_total/net_drop_total），
+# 由平台按采集序列算增量，不在探针侧定义速率阈值。
+disk_path: /                                 # 磁盘/inode 采集路径；Windows 默认系统盘
+environment: prod                            # 随告警 payload 上报的环境标识

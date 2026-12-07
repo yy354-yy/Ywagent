@@ -15,3 +15,9 @@ build/
 *.db
 *.pem
 *.key
+_backup_v13/
+_backup_v14/
+_v14/
+.github-docs-publish/
+*.zip
+*.out

@@ -39,3 +39,54 @@ class GraphBuild(TopologyBase):
     created_by: Mapped[str] = mapped_column(default="system")
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_by: Mapped[str] = mapped_column(default="system")
+
+
+class GraphRelationSource(TopologyBase):
+    """graph_relation_source（M4-21）：库表/接口 → 图谱关系的可复用映射。
+
+    config_json：取数配置（TABLE: table/sql_text/limit；HTTP: url/row_path）；
+    mapping_json：字段映射（from_field/to_field/type|type_field/asset_type 等）。
+    只存配置，不存业务数据行。
+    """
+
+    __tablename__ = "graph_relation_source"
+
+    relation_source_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    datasource_id: Mapped[int] = mapped_column(BigInteger)
+    kind: Mapped[str] = mapped_column(String(16))
+    config_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    mapping_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")
+
+
+class GraphConnection(TopologyBase):
+    """graph_connection（M4-14）：Neo4j 连接配置；密码只在 credential 表。"""
+
+    __tablename__ = "graph_connection"
+
+    connection_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    uri: Mapped[str] = mapped_column(String(256))
+    username: Mapped[str] = mapped_column(String(128))
+    credential_ref: Mapped[str] = mapped_column(String(128))
+    database: Mapped[str | None] = mapped_column(String(64))
+    default_build_id: Mapped[int | None] = mapped_column(BigInteger)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
+    last_test_at: Mapped[datetime | None] = mapped_column()
+    last_test_ok: Mapped[bool | None] = mapped_column(Boolean)
+    last_test_error: Mapped[str | None] = mapped_column(String(512))
+    last_test_latency_ms: Mapped[int | None] = mapped_column(Integer)
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")

@@ -36,6 +36,8 @@ class Incident(IncidentBase):
     recovered_at: Mapped[datetime | None] = mapped_column()
     closed_at: Mapped[datetime | None] = mapped_column()
     merged_into_incident_id: Mapped[int | None] = mapped_column(BigInteger)
+    # 人工拆分产物指向源事件（M1-IN-05；SPLIT 是动作不是状态，04 §4）
+    parent_incident_id: Mapped[int | None] = mapped_column(BigInteger)
     build_id: Mapped[int | None] = mapped_column(BigInteger)   # 逻辑引用 graph_build
     latest_analysis_version: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)

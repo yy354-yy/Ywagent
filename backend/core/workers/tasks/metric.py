@@ -20,6 +20,7 @@ from typing import Any
 
 from sqlalchemy import select, text
 
+from backend.core.workers.base import ContextTask
 from backend.core.workers.celery_app import celery_app
 from backend.shared.common.errors import ApiError
 from backend.shared.common.timeutil import utcnow
@@ -95,7 +96,7 @@ def _parse_ts(value: Any) -> datetime:
     return dt
 
 
-@celery_app.task(name="metric.collect")
+@celery_app.task(base=ContextTask, name="metric.collect")
 def metric_collect(datasource_id: int | None = None) -> dict:
     """数据源周期采集（HTTP 通道）；返回 {collected, throttled}。"""
     from backend.core.modules.datasource.models import Datasource
@@ -104,6 +105,7 @@ def metric_collect(datasource_id: int | None = None) -> dict:
 
     @transactional()
     def _run() -> dict:
+        from backend.core.workers.beat_lock import beat_single_active
         from backend.shared.persistence.base import current_session
 
         session = current_session()
@@ -111,26 +113,35 @@ def metric_collect(datasource_id: int | None = None) -> dict:
         stmt = select(Datasource).where(Datasource.status == "ACTIVE")
         if datasource_id is not None:
             stmt = stmt.where(Datasource.datasource_id == int(datasource_id))
-        collected, throttled = 0, 0
+        collected, throttled, skipped = 0, 0, 0
         for ds in session.execute(stmt).scalars().all():
             if ds.type != "HTTP":
                 logger.info("metric.collect skip TABLE datasource=%s（TODO M1-DS-02）",
                             ds.datasource_id)
                 continue
-            try:
-                n = _collect_http(ds, session)
-                svc.note_collect_success(ds)  # 降频复位
-                collected += n
-            except Exception as exc:  # noqa: BLE001 — 失败进降频登记，不中断其余数据源
-                period = svc.note_collect_failure(ds, exc)
-                if period > MetricService.BASE_PERIOD_S:
-                    throttled += 1
-        return {"collected": collected, "throttled": throttled}
+            # 每数据源单活（06 §13.10）：按数据源维度加锁，不与其他分片互相跳过。
+            lock_period = int(
+                ((ds.sync_cursor_json or {}).get("throttle") or {}).get("period_s")
+                or MetricService.BASE_PERIOD_S
+            )
+            with beat_single_active(f"metric.collect:{ds.datasource_id}", lock_period) as acquired:
+                if not acquired:
+                    skipped += 1
+                    continue
+                try:
+                    n = _collect_http(ds, session)
+                    svc.note_collect_success(ds)  # 降频复位
+                    collected += n
+                except Exception as exc:  # noqa: BLE001 — 失败进降频登记，不中断其余数据源
+                    fail_period = svc.note_collect_failure(ds, exc)
+                    if fail_period > MetricService.BASE_PERIOD_S:
+                        throttled += 1
+        return {"collected": collected, "throttled": throttled, "skipped": skipped}
 
     return _run()
 
 
-@celery_app.task(name="metric.aggregate")
+@celery_app.task(base=ContextTask, name="metric.aggregate")
 def metric_aggregate(window_minutes: int = 120) -> int:
     """近期样本 → 1H 聚合桶（对有样本的定义 × 资产执行；幂等覆盖）。返回桶数。"""
     from backend.core.modules.metric.service import MetricService

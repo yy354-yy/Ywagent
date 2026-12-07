@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Identity, LargeBinary, String
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Identity, LargeBinary, String
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from backend.shared.common.timeutil import utcnow
@@ -72,6 +72,62 @@ class SysSession(IdentityBase):
     login_mode: Mapped[str] = mapped_column(String(16), default="PASSWORD")
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     created_by: Mapped[str] = mapped_column(String(64), default="system")
+
+
+class SysApiKey(IdentityBase):
+    """sys_api_key（06 §3.7；M4-03 开放 API/嵌入令牌身份）。
+
+    - key_hash = SHA-256(完整密钥)，库中不存明文；key_prefix 仅用于展示。
+    - scopes 为权限码快照；perm_version 随 APP 授权变更递增（06 §3.5）。
+    """
+
+    __tablename__ = "sys_api_key"
+    __table_args__ = {"schema": "public"}
+
+    api_key_id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    key_prefix: Mapped[str] = mapped_column(String(12))
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    owner_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    owner_app: Mapped[str | None] = mapped_column(String(64))
+    scopes_json: Mapped[list | None] = mapped_column(JSON, default=list)
+    assistant_ref: Mapped[str | None] = mapped_column(String(128))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    perm_version: Mapped[int] = mapped_column(BigInteger, default=1)
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(64), default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(64), default="system")
+
+
+class EmbedToken(IdentityBase):
+    """embed_token（M4-03 iframe/JS SDK）：短时、限 Origin、限范围、可撤销。
+
+    token_hash = SHA-256(完整令牌)；审计只记 public_id/前缀，不落令牌。
+    """
+
+    __tablename__ = "embed_token"
+    __table_args__ = {"schema": "public"}
+
+    embed_token_id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    assistant_ref: Mapped[str] = mapped_column(String(128))
+    origins_json: Mapped[list | None] = mapped_column(JSON, default=list)
+    scopes_json: Mapped[list | None] = mapped_column(JSON, default=list)
+    issued_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(64), default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(64), default="system")
 
 
 class Credential(IdentityBase):

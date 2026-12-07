@@ -32,10 +32,15 @@ def _minio_config() -> tuple[str, str, str, str]:
 
 
 class ArtifactStore:
-    """MinIO 薄封装（put/get/exists；bucket 不存在自动创建）。"""
+    """MinIO 薄封装（put/get/exists；bucket 不存在自动创建）。
 
-    def __init__(self) -> None:
+    bucket 缺省取 `OPS_MINIO_BUCKET`（默认 ops-artifacts）；知识库原件传
+    `ORIGINALS_BUCKET`（ops-originals）与运行大对象隔离。
+    """
+
+    def __init__(self, bucket: str | None = None) -> None:
         endpoint, access, secret, self.bucket = _minio_config()
+        self.bucket = bucket or self.bucket
         if not endpoint:
             raise RuntimeError("OPS_MINIO_ENDPOINT 未配置，无法写入对象存储")
         from minio import Minio
@@ -78,3 +83,14 @@ class ArtifactStore:
 def blob_key_for(run_public_id: str, seq: str) -> str:
     """不可变对象键（02 §6.3）：{analysis_run_public_id}/{seq}。"""
     return f"analysis-run/{run_public_id}/{seq}"
+
+
+ORIGINALS_BUCKET = "ops-originals"   # 知识库原件桶（06 §8.2）
+
+
+def read_original(key: str) -> bytes:
+    """读知识库原件：优先原件桶，兼容早期误落在默认桶的历史对象。"""
+    try:
+        return ArtifactStore(ORIGINALS_BUCKET).get_bytes(key)
+    except Exception:  # noqa: BLE001 —— 老对象在默认桶，再试一次
+        return ArtifactStore().get_bytes(key)

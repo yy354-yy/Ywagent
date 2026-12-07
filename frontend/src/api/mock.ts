@@ -21,8 +21,8 @@ export const mockFactCard: FactCard = {
     asset: 'order-db-01 · 金仓主库',
   },
   root_cause_status: {
-    verdict: 'suspected',
-    evidence_level: 'medium',
+    conclusion: 'SUSPECTED',
+    evidence_completeness: 'PARTIAL',
     review_required: true,
   },
   candidates: [
@@ -52,7 +52,7 @@ export const mockFactCard: FactCard = {
     { no: 'EMS-77213', status: 'EXTERNAL_OPEN' },
   ],
   meta: {
-    rule_set_version: 12,
+    rule_version_id: 12,
     graph_build_id: '01ARZ3NDEKTSV4RRFFQ69G5FAX',
     analysis_version: 3,
   },
@@ -83,7 +83,7 @@ export const mockCitations: Citation[] = [
 
 export const mockCandidateSet: CandidateSet = {
   candidate_set_id: 'CS-001',
-  expires_at: '2026-11-30T22:10:00+08:00',
+  expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
   options: [
     {
       index: 1,
@@ -297,10 +297,10 @@ export const mockIncidentRecord: IncidentRecordDto = {
 
 export const mockTickets: PageResult<TicketDto> = {
   items: [
-    { id: '01JE8Q7XTCK000088A', no: 'TCK-20261130-000088', type: 'MAIN', system: '内部工单', status: 'PROCESSING', reconcileStatus: 'NA', note: '22:03:12 自动创建，关联 INC-20261130-000143', incidentId: '01ARZ3NDEKTSV4RRFFQ69G5FAV', incidentNo: 'INC-20261130-000143', expectedRevision: 3, updatedAt: '2026-11-30 22:03:12' },
-    { id: '01JE8Q7XTCK000088B', no: 'EMS-77213', type: 'EXTERNAL', system: 'EMS 外部系统', status: 'EXTERNAL_OPEN', reconcileStatus: 'MATCHED', note: '由主单外发，状态已回读对账一致', incidentId: '01ARZ3NDEKTSV4RRFFQ69G5FAV', incidentNo: 'INC-20261130-000143', expectedRevision: 1, updatedAt: '2026-11-30 22:05:40' },
-    { id: '01JE8Q7XTCK000090A', no: 'TCK-20261130-000090', type: 'MAIN', system: '内部工单', status: 'DONE', reconcileStatus: 'NA', note: '关联 INC-20261130-000140，已完成', incidentId: '01ARZ3NDEKTSV4RRFFQ69G5FB0', incidentNo: 'INC-20261130-000140', expectedRevision: 5, updatedAt: '2026-11-30 21:20:11' },
-    { id: '01JE8Q7XTCK000091A', no: 'ITSM-33017', type: 'EXTERNAL', system: 'ITSM 外部系统', status: 'EXTERNAL_CLOSED', reconcileStatus: 'MISMATCH', note: '回读状态与内部不一致，待对账', incidentId: '01ARZ3NDEKTSV4RRFFQ69G5FB1', incidentNo: 'INC-20261130-000138', expectedRevision: 2, updatedAt: '2026-11-30 19:02:33' },
+    { workOrderId: 88, publicId: 'TCK-20261130-000088', bizNo: 'WO-000088', incidentId: 143, ticketTargetId: 1, targetCode: 'builtin', channel: 'BUILTIN', purpose: 'CREATE', status: 'PROCESSING', severity: 'HIGH', title: '订单库连接数打满，需扩容', revision: 3, createdAt: '2026-11-30 22:03:12' },
+    { workOrderId: 89, publicId: 'EMS-77213', bizNo: 'WO-000089', incidentId: 143, ticketTargetId: 2, targetCode: 'ems-prod', channel: 'HTTP', purpose: 'CREATE', status: 'RESOLVED', severity: 'MEDIUM', title: '外部 EMS 通道已开通', revision: 2, createdAt: '2026-11-30 22:05:40', externalNo: 'EMS-77213', externalStatus: 'open' },
+    { workOrderId: 90, publicId: 'TCK-20261130-000090', bizNo: 'WO-000090', incidentId: 140, ticketTargetId: 1, targetCode: 'builtin', channel: 'BUILTIN', purpose: 'CREATE', status: 'CLOSED', severity: 'LOW', title: '磁盘水位已回落，关闭工单', revision: 5, createdAt: '2026-11-30 21:20:11', closedAt: '2026-11-30 22:10:00' },
+    { workOrderId: 91, publicId: 'ITSM-33017', bizNo: 'WO-000091', incidentId: 138, ticketTargetId: 3, targetCode: 'itsm', channel: 'HTTP', purpose: 'CREATE', status: 'CANCELED', severity: 'MEDIUM', title: '重复发起，已取消', revision: 2, createdAt: '2026-11-30 19:02:33' },
   ],
   total: 4,
   page: 1,
@@ -309,13 +309,11 @@ export const mockTickets: PageResult<TicketDto> = {
 
 export const mockJobs: PageResult<JobDto> = {
   items: [
-    { id: '01JE8Q7XJOB000201A', type: 'probe.collect', status: 'RUNNING', createdAt: '2026-11-30 22:00:20', finishedAt: null, durationMs: null, error: '', expectedRevision: 1 },
-    { id: '01JE8Q7XJOB000198C', type: 'rca.analyze', status: 'SUCCESS', createdAt: '2026-11-30 22:03:05', finishedAt: '2026-11-30 22:03:10', durationMs: 5120, error: '', expectedRevision: 2 },
-    { id: '01JE8Q7XJOB000195B', type: 'ticket.dispatch', status: 'FAILED', createdAt: '2026-11-30 22:03:12', finishedAt: '2026-11-30 22:03:40', durationMs: 28100, error: '外部系统超时：ITSM 无响应', expectedRevision: 2 },
-    { id: '01JE8Q7XJOB000190A', type: 'reconcile.external', status: 'FAILED', createdAt: '2026-11-30 21:40:00', finishedAt: '2026-11-30 21:41:02', durationMs: 62300, error: '对账不一致：外部单已关闭但内部未关闭', expectedRevision: 1 },
-    { id: '01JE8Q7XJOB000188D', type: 'incident.auto_close', status: 'CANCELED', createdAt: '2026-11-30 20:30:00', finishedAt: '2026-11-30 20:30:05', durationMs: 5000, error: '', expectedRevision: 1 },
+    { jobId: 201, publicId: 'JOB00000000000000000000201', type: 'probe.collect', status: 'RUNNING', queue: 'default', attempts: 1, maxAttempts: 8, startedAt: '2026-11-30 22:00:20', finishedAt: null, createdAt: '2026-11-30 22:00:20', revision: 1 },
+    { jobId: 198, publicId: 'JOB00000000000000000000198', type: 'rca.analyze', status: 'SUCCESS', queue: 'default', attempts: 1, maxAttempts: 8, startedAt: '2026-11-30 22:03:05', finishedAt: '2026-11-30 22:03:10', createdAt: '2026-11-30 22:03:05', revision: 2 },
+    { jobId: 195, publicId: 'JOB00000000000000000000195', type: 'ticket.dispatch', status: 'FAILED', queue: 'egress', attempts: 3, maxAttempts: 8, errorSummary: '外部系统超时：ITSM 无响应', startedAt: '2026-11-30 22:03:12', finishedAt: '2026-11-30 22:03:40', createdAt: '2026-11-30 22:03:12', revision: 2 },
   ],
-  total: 5,
+  total: 3,
   page: 1,
   pageSize: 20,
 }

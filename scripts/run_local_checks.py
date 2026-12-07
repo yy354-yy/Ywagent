@@ -38,6 +38,7 @@ def main(argv: list[str]) -> int:
             False,
         ),
         ("lint-imports", [py, "-m", "importlinter.cli", "lint-imports"], False),
+        ("gen_error_codes", [py, "scripts/gen_error_codes.py", "--check"], False),
         ("check_contracts", [py, "scripts/check_contracts.py"], False),
     ]
     if with_mypy:

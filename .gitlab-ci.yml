@@ -1,4 +1,4 @@
-# GitLab CI 流水线（M0-CI-03）。内网使用本文件；GitHub 版为等价镜像
+﻿# GitLab CI 流水线（M0-CI-03）。内网使用本文件；GitHub 版为等价镜像
 # （.github/workflows/ci.yml），两者 job 划分一致，修改须同步。
 # 说明：OPS_DB_DSN 为金仓实库连接占位，由 CI 变量注入；未配置时持久层集成测试自动 skip。
 

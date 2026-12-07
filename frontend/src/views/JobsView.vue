@@ -12,6 +12,7 @@ import ErrorState from '@/components/ui/ErrorState.vue'
 import { ApiClientError } from '@/api/client'
 import type { JobDto } from '@/api/types'
 import { useJobStore } from '@/stores/job'
+import { JOB_STATUS_LABELS } from '@/utils/labels'
 
 const store = useJobStore()
 const page = ref(1)
@@ -26,17 +27,11 @@ const acting = ref(false)
 const actionError = ref('')
 const conflict = ref(false)
 
-const STATUS_TEXT: Record<string, string> = {
-  PENDING: '待执行',
-  RUNNING: '运行中',
-  SUCCESS: '成功',
-  FAILED: '失败',
-  CANCELED: '已取消',
-}
+const STATUS_TEXT: Record<string, string> = JOB_STATUS_LABELS
 
 function statusTone(s: string): 'ok' | 'warning' | 'critical' | 'neutral' {
-  if (s === 'SUCCESS') return 'ok'
-  if (['PENDING', 'RUNNING'].includes(s)) return 'warning'
+  if (s === 'SUCCEEDED' || s === 'SUCCESS') return 'ok'
+  if (['PENDING', 'RUNNING', 'RETRYING'].includes(s)) return 'warning'
   if (s === 'FAILED') return 'critical'
   return 'neutral'
 }
@@ -45,6 +40,9 @@ function load(): void {
   void store.load(page.value)
 }
 onMounted(load)
+
+/** 后端以 job_id 为主键（deserialize 后为 jobId） */
+const rowId = (row: unknown): string => String((row as JobDto).jobId ?? '')
 
 async function act(id: string, kind: 'retry' | 'cancel'): Promise<void> {
   actingId.value = id
@@ -73,8 +71,8 @@ async function reloadAfterConflict(): Promise<void> {
   if (!selected.value) return
   acting.value = true
   try {
-    await store.refreshOne(selected.value.id)
-    const fresh = store.jobs.find((j) => j.id === selected.value?.id)
+    await store.refreshOne(String(selected.value.jobId))
+    const fresh = store.jobs.find((j) => j.jobId === selected.value?.jobId)
     if (fresh) selected.value = fresh
     conflict.value = false
   } finally {
@@ -92,8 +90,8 @@ async function submitReconcile(): Promise<void> {
   conflict.value = false
   try {
     // expectedRevision 随对账表单隐藏提交（乐观锁 CAS）
-    await store.reconcile(selected.value.id, {
-      expectedRevision: selected.value.expectedRevision,
+    await store.reconcile(String(selected.value.jobId), {
+      expectedRevision: selected.value.revision,
       conclusion: conclusion.value,
       basis: basis.value,
     })
@@ -108,14 +106,26 @@ async function submitReconcile(): Promise<void> {
 }
 
 const columns: TableColumn[] = [
-  { key: 'id', title: '任务 ID', width: '220px', mono: true },
+  { key: 'publicId', title: '任务号', width: '220px', mono: true },
   { key: 'type', title: '类型', width: '180px', mono: true },
   { key: 'status', title: '状态', width: '110px' },
+  { key: 'queue', title: '队列', width: '110px', mono: true },
+  { key: 'attempts', title: '尝试', width: '80px' },
   { key: 'createdAt', title: '创建时间', width: '170px', mono: true },
-  { key: 'durationMs', title: '耗时', width: '100px' },
-  { key: 'error', title: '错误信息' },
+  { key: 'duration', title: '耗时', width: '100px' },
+  { key: 'errorSummary', title: '错误信息' },
   { key: 'actions', title: '操作', width: '220px' },
 ]
+
+/** 耗时由 started_at/finished_at 计算（后端不直接返回 duration_ms） */
+function durationOf(job: JobDto): string {
+  if (!job.startedAt) return '—'
+  const end = job.finishedAt ? Date.parse(job.finishedAt) : Date.now()
+  const start = Date.parse(job.startedAt)
+  if (Number.isNaN(start) || Number.isNaN(end)) return '—'
+  const ms = Math.max(0, end - start)
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`
+}
 </script>
 
 <template>
@@ -133,27 +143,30 @@ const columns: TableColumn[] = [
 
     <ErrorState v-if="store.error" :text="store.error" @retry="load" />
     <p v-else-if="actionError && !conflict" class="act-error" role="alert">{{ actionError }}</p>
-    <BaseTable v-else :columns="columns" :rows="store.jobs" row-key="id" :loading="store.loading">
+    <BaseTable v-else :columns="columns" :rows="store.jobs" row-key="publicId" :loading="store.loading">
       <template #cell-status="{ value }">
         <StatusTag :tone="statusTone(String(value))" :text="STATUS_TEXT[String(value)] ?? String(value)" />
       </template>
-      <template #cell-durationMs="{ value }">
-        <span class="mono">{{ value == null ? '—' : `${Number(value) / 1000}s` }}</span>
+      <template #cell-attempts="{ row }">
+        <span class="mono">{{ (row as JobDto).attempts ?? 0 }}/{{ (row as JobDto).maxAttempts ?? '—' }}</span>
+      </template>
+      <template #cell-duration="{ row }">
+        <span class="mono">{{ durationOf(row as JobDto) }}</span>
       </template>
       <template #cell-actions="{ row }">
         <div class="row-actions">
           <BaseButton
             v-if="(row as JobDto).status === 'FAILED'"
-            :loading="actingId === (row as JobDto).id"
-            @click="act((row as JobDto).id, 'retry')"
+            :loading="actingId === rowId(row)"
+            @click="act(rowId(row), 'retry')"
           >
             重试
           </BaseButton>
           <BaseButton
             v-if="(row as JobDto).status === 'RUNNING' || (row as JobDto).status === 'PENDING'"
             type="danger"
-            :loading="actingId === (row as JobDto).id"
-            @click="act((row as JobDto).id, 'cancel')"
+            :loading="actingId === rowId(row)"
+            @click="act(rowId(row), 'cancel')"
           >
             取消
           </BaseButton>
@@ -166,7 +179,7 @@ const columns: TableColumn[] = [
     </BaseTable>
 
     <!-- 对账对话框（抽屉承载）：expected_revision 隐藏提交 + conclusion + basis -->
-    <BaseDrawer v-model:open="dialogOpen" :title="`对账 · ${selected?.id ?? ''}`" :width="460">
+    <BaseDrawer v-model:open="dialogOpen" :title="`对账 · ${selected?.publicId ?? ''}`" :width="460">
       <template v-if="conflict">
         <ErrorState
           text="他人已更新，请刷新后重试"
@@ -185,7 +198,7 @@ const columns: TableColumn[] = [
           <span class="rc-label">依据</span>
           <textarea v-model="basis" rows="3" placeholder="外部回执 / 回读记录等依据" />
         </label>
-        <input type="hidden" name="expected_revision" :value="selected?.expectedRevision ?? 0" />
+        <input type="hidden" name="expected_revision" :value="selected?.revision ?? 0" />
         <p class="rc-hint">提交携带当前修订号 expected_revision，冲突时返回 COMMON-1409。</p>
         <p v-if="actionError" class="rc-error">{{ actionError }}</p>
       </div>

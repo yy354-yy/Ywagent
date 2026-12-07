@@ -18,7 +18,7 @@ import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, or_, select, update
 
 from backend.core.modules.audit.service import AuditLog, record, record_standalone
 from backend.core.modules.identity.models import Credential, SysOrg, SysSession, SysUser
@@ -36,6 +36,8 @@ EVT_LOGIN_FAILED = "authn_login_failed"
 EVT_ACCOUNT_LOCKED = "authn_account_locked"
 EVT_LOGOUT = "authn_logout"
 EVT_ORG_MOVED = "identity_org_moved"
+EVT_USER_CHANGED = "identity_user_changed"
+EVT_ORG_CHANGED = "identity_org_changed"
 
 SESSION_TTL_H = 12  # 会话有效期（短令牌 15min 由 jwt exp 控制；会话服务端可吊销）
 
@@ -100,7 +102,7 @@ class IdentityService:
             select(AuditLog.event_code)
             .where(
                 AuditLog.subject_id == username,
-                AuditLog.event_code.in_([EVT_LOGIN_FAILED, EVT_LOGIN_SUCCESS]),  # noqa: E501
+                AuditLog.event_code.in_([EVT_LOGIN_FAILED, EVT_LOGIN_SUCCESS]),
                 AuditLog.created_at >= since,
             )
             .order_by(AuditLog.created_at.desc(), AuditLog.log_id.desc())
@@ -121,6 +123,7 @@ class IdentityService:
         jti = uuid.uuid4().hex
         claims = {
             "user_id": int(user.sys_user_id),
+            "username": user.username,
             "perm_version": int(user.perm_version),
             "jti": jti,
             "iat": int(now.timestamp()),
@@ -326,23 +329,45 @@ class IdentityService:
     def put_credential(
         self, ref_key: str, secret: str, cred_type: str = "API_KEY",
         owner_module: str = "identity", expires_at: datetime | None = None,
+        name: str | None = None, created_by: str = "system",
     ) -> int:
-        """写入凭据密文（仅密文落库；测试/管理入口）。"""
+        """写入凭据密文（仅密文落库；测试/管理入口）。name 为展示名，缺省同 ref_key。"""
         session = current_session()
         assert session is not None
         entry = Credential(
             cred_type=cred_type,
-            name=ref_key,
+            name=(name or ref_key)[:128],
             cipher_text=encrypt_secret(secret),
             key_version=1,
             ref_key=ref_key,
             expires_at=expires_at,
             rotated_at=utcnow(),
             owner_module=owner_module,
+            created_by=created_by,
+            updated_by=created_by,
         )
         session.add(entry)
         session.flush()
         return int(entry.credential_id)
+
+    @transactional("REQUIRED")
+    def rotate_credential(
+        self, ref_key: str, secret: str, *, actor: str = "system",
+    ) -> None:
+        """轮换已有凭据密文（仅密文落库）；不存在时 COMMON-0404。"""
+        session = current_session()
+        assert session is not None
+        row = session.execute(
+            select(Credential).where(Credential.ref_key == ref_key)
+        ).scalar_one_or_none()
+        if row is None:
+            raise ApiError("COMMON-0404", details={"ref": ref_key})
+        row.cipher_text = encrypt_secret(secret)
+        row.key_version = 1
+        row.rotated_at = utcnow()
+        row.updated_at = utcnow()
+        row.updated_by = actor
+        session.flush()
 
     @transactional("REQUIRED")
     def inject_credential(self, ref: str) -> str:
@@ -357,6 +382,99 @@ class IdentityService:
         if row.expires_at is not None and row.expires_at < utcnow():
             raise ApiError("COMMON-0404", details={"ref": ref, "reason": "expired"})
         return decrypt_secret(bytes(row.cipher_text))
+
+    @transactional("REQUIRED")
+    def inject_credential_by_id(self, credential_id: int) -> str:
+        """按 credential_id 解密（数据源 credential_ref 为逻辑引用；仅内存使用）。"""
+        session = current_session()
+        assert session is not None
+        row = session.get(Credential, int(credential_id))
+        if row is None:
+            raise ApiError("COMMON-0404", details={"credential_id": credential_id})
+        if row.expires_at is not None and row.expires_at < utcnow():
+            raise ApiError("COMMON-0404", details={
+                "credential_id": credential_id, "reason": "expired"})
+        return decrypt_secret(bytes(row.cipher_text))
+
+    @transactional("REQUIRED")
+    def delete_credential_by_ref(self, ref_key: str, *, actor: str = "system") -> None:
+        """按 ref_key 删除凭据行；不存在时静默（清理幂等）。"""
+        session = current_session()
+        assert session is not None
+        row = session.execute(
+            select(Credential).where(Credential.ref_key == ref_key)
+        ).scalar_one_or_none()
+        if row is not None:
+            session.delete(row)
+            session.flush()
+
+    @transactional("REQUIRED")
+    def list_credentials(
+        self, *, keyword: str | None = None, owner_module: str | None = None,
+        page: int = 1, page_size: int = 50,
+    ) -> dict[str, Any]:
+        """凭据元信息列表（**不含密文**）：配置页下拉选择用。"""
+        session = current_session()
+        assert session is not None
+        cond = []
+        kw = (keyword or "").strip()
+        if kw:
+            like = f"%{kw}%"
+            cond.append(or_(Credential.name.ilike(like),
+                            Credential.ref_key.ilike(like)))
+        if owner_module:
+            cond.append(Credential.owner_module == str(owner_module))
+        total = int(session.execute(
+            select(func.count(Credential.credential_id)).where(*cond)
+        ).scalar_one())
+        rows = session.execute(
+            select(Credential).where(*cond)
+            .order_by(Credential.credential_id.desc())
+            .limit(int(page_size)).offset((int(page) - 1) * int(page_size))
+        ).scalars().all()
+        return {
+            "page": int(page), "page_size": int(page_size), "total": total,
+            "items": [{
+                "credential_id": int(row.credential_id),
+                "ref_key": row.ref_key,
+                "name": row.name,
+                "cred_type": row.cred_type,
+                "owner_module": row.owner_module,
+                "expires_at": row.expires_at,
+                "rotated_at": row.rotated_at,
+                "expired": bool(row.expires_at is not None and row.expires_at < utcnow()),
+            } for row in rows],
+        }
+
+    @transactional("REQUIRED")
+    def credential_meta(self, credential_id: int) -> dict[str, Any]:
+        """凭据元信息（**不含密文**）：数据源表单回显与存在性校验。"""
+        session = current_session()
+        assert session is not None
+        row = session.get(Credential, int(credential_id))
+        if row is None:
+            raise ApiError("COMMON-0404", details={"credential_id": credential_id})
+        return {
+            "credential_id": int(row.credential_id),
+            "ref_key": row.ref_key,
+            "name": row.name,
+            "cred_type": row.cred_type,
+            "owner_module": row.owner_module,
+            "expires_at": row.expires_at,
+            "rotated_at": row.rotated_at,
+            "expired": bool(row.expires_at is not None and row.expires_at < utcnow()),
+        }
+
+    @transactional("REQUIRED")
+    def delete_credential(self, credential_id: int, *, actor: str = "api") -> None:
+        """删除凭据（仅元数据 + 密文行；已引用该 ID 的数据源将无法解密，调用方须先解绑）。"""
+        session = current_session()
+        assert session is not None
+        row = session.get(Credential, int(credential_id))
+        if row is None:
+            raise ApiError("COMMON-0404", details={"credential_id": credential_id})
+        session.delete(row)
+        session.flush()
 
     # ---- 组织（06 §3.2；org_path 物化路径） ----------------------------------
 
@@ -377,7 +495,11 @@ class IdentityService:
             org_path = parent_path
         if org_level > 8:
             raise ApiError("COMMON-0422", details={"reason": "org_depth_exceeded"})
-        org = SysOrg(code=code, name=name, parent_id=parent_id, org_level=org_level, org_path="")  # type: ignore[arg-type]
+        org = SysOrg(
+            code=code, name=name, parent_id=parent_id,
+            org_level=org_level,
+            org_path=f"/tmp-{uuid.uuid4().hex}/",  # 金仓空串即 NULL，先占位再回填
+        )
         session.add(org)
         session.flush()
         org.org_path = f"{org_path}{org.org_id}/"
@@ -409,3 +531,301 @@ class IdentityService:
             result="SUCCESS",
             detail={"from_org": old_org, "to_org": int(org_id), "operator": operator},
         )
+
+    # ---- 管理端：用户 ----
+
+    @transactional("REQUIRED")
+    def list_users(
+        self, keyword: str | None = None, status: str | None = None,
+        org_id: int | None = None, page: int = 1, page_size: int = 20,
+    ) -> dict[str, Any]:
+        """用户分页（管理页）：带角色码与组织名，不返回口令哈希。"""
+        session = current_session()
+        assert session is not None
+        conds = []
+        if keyword:
+            like = f"%{keyword.strip()}%"
+            conds.append(SysUser.username.ilike(like) | SysUser.display_name.ilike(like))
+        if status:
+            conds.append(SysUser.status == status)
+        if org_id is not None:
+            conds.append(SysUser.org_id == int(org_id))
+        total = int(session.execute(
+            select(func.count()).select_from(SysUser).where(*conds)
+        ).scalar_one())
+        rows = session.execute(
+            select(SysUser).where(*conds)
+            .order_by(SysUser.sys_user_id).offset((page - 1) * page_size).limit(page_size)
+        ).scalars().all()
+
+        org_ids = sorted({int(u.org_id) for u in rows if u.org_id is not None})
+        org_names: dict[int, str] = {}
+        if org_ids:
+            org_names = {
+                int(o.org_id): o.name for o in session.execute(
+                    select(SysOrg).where(SysOrg.org_id.in_(org_ids))
+                ).scalars().all()
+            }
+        from backend.core.modules.authorization.service import AuthorizationService
+
+        roles_map = AuthorizationService.roles_for_users(
+            session, [int(u.sys_user_id) for u in rows])
+        items = [
+            {
+                "user_id": int(u.sys_user_id),
+                "username": u.username,
+                "display_name": u.display_name,
+                "org_id": u.org_id,
+                "org_name": org_names.get(int(u.org_id)) if u.org_id is not None else None,
+                "status": u.status,
+                "perm_version": int(u.perm_version),
+                "roles": roles_map.get(int(u.sys_user_id), []),
+                "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u in rows
+        ]
+        return {"items": items, "page": page, "page_size": page_size, "total": total}
+
+    @transactional("REQUIRED")
+    def user_detail(self, user_id: int) -> dict[str, Any]:
+        """单用户详情（管理页编辑回填）：角色码 + 组织名，无口令。"""
+        session = current_session()
+        assert session is not None
+        user = session.get(SysUser, int(user_id))
+        if user is None:
+            raise ApiError("COMMON-0404", details={"user_id": user_id})
+        org_name = None
+        if user.org_id is not None:
+            org = session.get(SysOrg, int(user.org_id))
+            org_name = org.name if org is not None else None
+        from backend.core.modules.authorization.service import AuthorizationService
+
+        roles = AuthorizationService.roles_for_users(session, [int(user_id)])
+        return {
+            "user_id": int(user.sys_user_id),
+            "username": user.username,
+            "display_name": user.display_name,
+            "org_id": user.org_id,
+            "org_name": org_name,
+            "status": user.status,
+            "perm_version": int(user.perm_version),
+            "roles": roles.get(int(user_id), []),
+            "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
+            "created_at": user.created_at.isoformat() if user.created_at else None,
+        }
+
+    @transactional("REQUIRED")
+    def create_user(        self, username: str, password: str, display_name: str,
+        org_id: int | None = None, role_ids: list[int] | None = None,
+        status: str = "ACTIVE", operator: str = "api",
+    ) -> int:
+        session = current_session()
+        assert session is not None
+        username = username.strip()
+        if len(username) < 3:
+            raise ApiError("COMMON-0422", details={
+                "field": "username", "reason": "too_short"})
+        if len(password) < 8:
+            raise ApiError("COMMON-0422", details={
+                "field": "password", "reason": "min_length_8"})
+        if status not in ("ACTIVE", "LOCKED", "DISABLED"):
+            raise ApiError("COMMON-0422", details={"field": "status", "reason": "invalid_status"})
+        dup = session.execute(
+            select(SysUser).where(SysUser.username == username)).scalar_one_or_none()
+        if dup is not None:
+            raise ApiError("COMMON-0409", details={
+                "reason": "username_exists", "username": username})
+        if org_id is not None and session.get(SysOrg, int(org_id)) is None:
+            raise ApiError("COMMON-0404", details={"org_id": org_id})
+        user = SysUser(
+            username=username, password_hash=hash_password(password),
+            display_name=display_name or username, org_id=org_id, status=status,
+            perm_version=1, created_by=operator, updated_by=operator,
+        )
+        session.add(user)
+        session.flush()
+        if role_ids:
+            from backend.core.modules.authorization.service import AuthorizationService
+
+            AuthorizationService().set_user_roles(
+                int(user.sys_user_id), role_ids, operator=operator)
+        record(
+            session, event_code=EVT_USER_CHANGED, subject_type="USER",
+            subject_id=str(user.sys_user_id), object_type="sys_user",
+            object_id=str(user.sys_user_id), result="SUCCESS",
+            detail={"action": "create", "username": username, "operator": operator},
+        )
+        return int(user.sys_user_id)
+
+    @transactional("REQUIRED")
+    def update_user(
+        self, user_id: int, display_name: str | None = None,
+        org_id: int | None = None, status: str | None = None,
+        password: str | None = None, operator: str = "api",
+        change_org: bool = False,
+    ) -> None:
+        session = current_session()
+        assert session is not None
+        user = session.get(SysUser, int(user_id))
+        if user is None:
+            raise ApiError("COMMON-0404", details={"user_id": user_id})
+        if status is not None and status not in ("ACTIVE", "LOCKED", "DISABLED"):
+            raise ApiError("COMMON-0422", details={"field": "status", "reason": "invalid_status"})
+        if password is not None:
+            if len(password) < 8:
+                raise ApiError("COMMON-0422", details={
+                    "field": "password", "reason": "min_length_8"})
+            user.password_hash = hash_password(password)
+        if display_name is not None:
+            user.display_name = display_name
+        if status is not None:
+            user.status = status
+        if change_org:
+            if org_id is not None and session.get(SysOrg, int(org_id)) is None:
+                raise ApiError("COMMON-0404", details={"org_id": org_id})
+            user.org_id = org_id
+            from backend.core.modules.authorization.service import AuthorizationService
+
+            AuthorizationService.bump_perm_version(session, [int(user_id)])
+        user.updated_at = utcnow()
+        user.updated_by = operator
+        session.flush()
+        record(
+            session, event_code=EVT_USER_CHANGED, subject_type="USER",
+            subject_id=str(user_id), object_type="sys_user",
+            object_id=str(user_id), result="SUCCESS",
+            detail={"action": "update", "fields": [k for k, v in {
+                "display_name": display_name, "org_id": org_id if change_org else None,
+                "status": status, "password": "***" if password else None,
+            }.items() if v is not None], "operator": operator},
+        )
+
+    @transactional("REQUIRED")
+    def delete_user(
+        self, user_id: int, *, operator: str, actor_id: int | None = None,
+    ) -> None:
+        """删除用户（硬删除 + 清理关联）。
+
+        守卫（COMMON-0409）：
+        - 不能删除当前登录账号；
+        - 不能删除最后一个启用中的管理员（ADMIN 角色）。
+        清理：sys_session / sys_user_role / resource_grant(USER)；
+        sys_api_key.owner_user_id 与 embed_token.issued_by_user_id 置空（保留令牌审计）。
+        """
+        session = current_session()
+        assert session is not None
+        target_id = int(user_id)
+        user = session.get(SysUser, target_id)
+        if user is None:
+            raise ApiError("COMMON-0404", details={"user_id": user_id})
+        if actor_id is not None and int(actor_id) == target_id:
+            raise ApiError("COMMON-0409", details={"reason": "cannot_delete_self"})
+
+        username = user.username
+
+        from backend.core.modules.authorization.service import AuthorizationService
+
+        authz = AuthorizationService()
+        if authz.count_other_active_admins(session, target_id) <= 0 and \
+                authz.user_has_role_code(session, target_id, "ADMIN"):
+            raise ApiError("COMMON-0409", details={"reason": "last_admin_protected"})
+
+        username = user.username
+        session.execute(delete(SysSession).where(SysSession.user_id == target_id))
+        authz.purge_user_bindings(session, target_id)
+        from backend.core.modules.identity.models import EmbedToken, SysApiKey
+
+        session.execute(update(SysApiKey).where(
+            SysApiKey.owner_user_id == target_id).values(owner_user_id=None))
+        session.execute(update(EmbedToken).where(
+            EmbedToken.issued_by_user_id == target_id).values(issued_by_user_id=None))
+        session.delete(user)
+        session.flush()
+        record(
+            session, event_code=EVT_USER_CHANGED, subject_type="USER",
+            subject_id=str(target_id), object_type="sys_user",
+            object_id=str(target_id), result="SUCCESS",
+            detail={"action": "delete", "username": username, "operator": operator},
+        )
+
+    # ---- 管理端：组织 ----
+
+    @transactional("REQUIRED")
+    def list_orgs(self) -> list[dict[str, Any]]:
+        session = current_session()
+        assert session is not None
+        orgs = session.execute(
+            select(SysOrg).order_by(SysOrg.org_path)
+        ).scalars().all()
+        user_counts = dict(session.execute(
+            select(SysUser.org_id, func.count()).group_by(SysUser.org_id)
+        ).all())
+        return [
+            {
+                "org_id": int(o.org_id),
+                "parent_id": o.parent_id,
+                "code": o.code,
+                "name": o.name,
+                "org_path": o.org_path,
+                "org_level": int(o.org_level),
+                "status": o.status,
+                "user_count": int(user_counts.get(o.org_id, 0)),
+            }
+            for o in orgs
+        ]
+
+    @transactional("REQUIRED")
+    def update_org(
+        self, org_id: int, name: str | None = None, status: str | None = None,
+        operator: str = "api",
+    ) -> None:
+        session = current_session()
+        assert session is not None
+        org = session.get(SysOrg, int(org_id))
+        if org is None:
+            raise ApiError("COMMON-0404", details={"org_id": org_id})
+        if status is not None and status not in ("ACTIVE", "DISABLED"):
+            raise ApiError("COMMON-0422", details={"field": "status", "reason": "invalid_status"})
+        if name is not None:
+            org.name = name
+        if status is not None:
+            org.status = status
+        org.updated_at = utcnow()
+        org.updated_by = operator
+        session.flush()
+        record(
+            session, event_code=EVT_ORG_CHANGED, subject_type="ORG",
+            subject_id=str(org_id), object_type="sys_org",
+            object_id=str(org_id), result="SUCCESS",
+            detail={"action": "update", "operator": operator},
+        )
+
+    @transactional("REQUIRED")
+    def delete_org(self, org_id: int, operator: str = "api") -> None:
+        session = current_session()
+        assert session is not None
+        org = session.get(SysOrg, int(org_id))
+        if org is None:
+            raise ApiError("COMMON-0404", details={"org_id": org_id})
+        children = int(session.execute(
+            select(func.count()).select_from(SysOrg).where(SysOrg.parent_id == int(org_id))
+        ).scalar_one())
+        if children:
+            raise ApiError("COMMON-0409", details={
+                "reason": "org_has_children", "children": children})
+        members = int(session.execute(
+            select(func.count()).select_from(SysUser).where(SysUser.org_id == int(org_id))
+        ).scalar_one())
+        if members:
+            raise ApiError("COMMON-0409", details={
+                "reason": "org_has_users", "user_count": members})
+        session.delete(org)
+        session.flush()
+        record(
+            session, event_code=EVT_ORG_CHANGED, subject_type="ORG",
+            subject_id=str(org_id), object_type="sys_org",
+            object_id=str(org_id), result="SUCCESS",
+            detail={"action": "delete", "operator": operator},
+        )
+

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-/* BaseDrawer：右抽屉 —— 遮罩、ESC 关闭、入场 translate 渐入 */
+/* 表单弹窗：居中浮层（原右抽屉统一改为居中），ESC 关闭、遮罩点击关闭 */
 const open = defineModel<boolean>('open', { default: false })
 
-withDefaults(defineProps<{ title?: string; width?: number }>(), { title: '', width: 420 })
+withDefaults(defineProps<{ title?: string; width?: number }>(), { title: '', width: 480 })
 
 function close(): void {
   open.value = false
@@ -22,6 +22,7 @@ function onKeydown(e: KeyboardEvent): void {
           :style="{ width: `${width}px` }"
           role="dialog"
           aria-modal="true"
+          :aria-label="title"
           tabindex="-1"
         >
           <header class="ui-drawer__head">
@@ -48,76 +49,113 @@ function onKeydown(e: KeyboardEvent): void {
 .ui-drawer-mask {
   position: fixed;
   inset: 0;
-  background: rgba(8, 10, 14, 0.55);
-  display: flex;
-  justify-content: flex-end;
-  z-index: 100;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  background: rgba(4, 7, 13, 0.62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 .ui-drawer {
-  height: 100%;
-  background: var(--panel);
-  border-left: 1px solid var(--line);
+  position: relative;
+  max-width: calc(100vw - 64px);
+  max-height: calc(100vh - 64px);
   display: flex;
   flex-direction: column;
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+  border: 1px solid var(--glass-line);
+  border-radius: 20px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0) 26%),
+    linear-gradient(150deg, rgba(30, 35, 39, 0.99), rgba(15, 19, 22, 0.99));
+  box-shadow:
+    var(--e3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+  background-clip: padding-box;
+  isolation: isolate;
 }
 .ui-drawer__head {
-  height: 44px;
+  min-height: 62px;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 14px;
+  gap: 18px;
+  padding: 15px 20px 13px;
   border-bottom: 1px solid var(--line);
 }
 .ui-drawer__title {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 680;
+  letter-spacing: -0.015em;
   color: var(--txt);
 }
 .ui-drawer__close {
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
+  flex: none;
   background: transparent;
-  border: none;
-  border-radius: 6px;
-  color: var(--txt-2);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--txt-3);
   cursor: pointer;
-  transition: background 150ms ease, color 150ms ease;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 .ui-drawer__close:hover {
-  background: var(--panel-2);
+  border-color: var(--line);
+  background: rgba(255, 255, 255, 0.06);
   color: var(--txt);
 }
 .ui-drawer__close:focus-visible {
-  outline: 2px solid var(--focus);
+  outline: 2px solid var(--acc);
   outline-offset: 1px;
 }
 .ui-drawer__body {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
-  padding: 14px;
+  padding: 20px;
 }
 .ui-drawer__footer {
   flex: none;
   display: flex;
+  align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: 9px;
+  padding: 13px 20px 15px;
   border-top: 1px solid var(--line);
 }
 .ui-drawer-enter-active,
 .ui-drawer-leave-active {
-  transition: opacity 150ms ease;
+  transition: opacity 170ms ease;
 }
 .ui-drawer-enter-active .ui-drawer,
 .ui-drawer-leave-active .ui-drawer {
-  transition: transform 150ms ease;
+  transition: transform 170ms var(--ease-premium), opacity 170ms ease;
+}
+.ui-drawer-enter-from,
+.ui-drawer-leave-to {
+  opacity: 0;
 }
 .ui-drawer-enter-from .ui-drawer,
 .ui-drawer-leave-to .ui-drawer {
-  transform: translateX(100%);
+  opacity: 0;
+  transform: translateY(14px) scale(0.982);
+}
+@media (max-width: 720px) {
+  .ui-drawer-mask {
+    padding: 0;
+    place-items: end stretch;
+  }
+  .ui-drawer {
+    width: 100% !important;
+    max-width: none;
+    max-height: 94vh;
+    border-radius: 20px 20px 0 0;
+  }
 }
 </style>

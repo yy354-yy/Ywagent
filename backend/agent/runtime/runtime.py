@@ -1,4 +1,4 @@
-"""AgentRuntime 实装（M2-AG-03/10；02 §1、04 §11 状态机）。
+﻿"""AgentRuntime 实装（M2-AG-03/10；02 §1、04 §11 状态机）。
 
 - 会话串行：Redis lock:sess:{public_id}（MemoryManager；提交后持有至终态，10s 续租）。
 - client_message_id 幂等：ConversationContract.append_user_message（message 表 unique）。
@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import anyio
 import asyncio
 import logging
 import threading
@@ -23,8 +24,23 @@ from typing import Any
 
 from sqlalchemy import select, update
 
+from backend.shared import contracts
+from backend.shared.common.errors import ApiError
+from backend.shared.common.ids import new_public_id
+from backend.shared.common.timeutil import utcnow
+from backend.shared.persistence.biz_no import next_biz_no
+
 from ..memory.manager import LOCK_RENEW_MS, MemoryManager
 from ..models import AgentNodeRun, AgentRun, SessionState, ToolInvocation
+from ..sse.bus import SseBus
+from ..tools.executor import ToolExecutor
+from .context_store import SessionContextStore
+from .decision import (
+    CONTEXT_REUSE_TTL_S,
+    capability_for_decision,
+    context_reusable,
+    decide,
+)
 from .graph import (
     Cancelled,
     Revoked,
@@ -32,15 +48,9 @@ from .graph import (
     resolve_nodes,
     run_graph,
 )
-from ..sse.bus import SseBus
-from ..tools.executor import ToolExecutor
-from backend.shared.common.errors import ApiError
-from backend.shared.common.ids import new_public_id
-from backend.shared.common.timeutil import utcnow
-from backend.shared import contracts
-from backend.shared.persistence.biz_no import next_biz_no
 
 TERMINAL_STATUSES = ("SUCCEEDED", "FAILED", "CANCELED", "INTERRUPTED")
+DECISION_TIMEOUT_S = 15          # 决策相位硬超时（超时降级 KNOWLEDGE_RETRIEVAL）
 logger = logging.getLogger(__name__)
 
 
@@ -79,7 +89,7 @@ class AgentRuntime:
 
     # ---- 基础设施 -----------------------------------------------------------
 
-    def _session(self):  # noqa: ANN201
+    def _session(self):
         if self._sm is not None:
             return self._sm()
         from backend.shared.persistence import base as pbase
@@ -194,9 +204,22 @@ class AgentRuntime:
                             "message_id": msg["message_id"], "conversation_id": session_public_id}
             from .graph import route_capability
 
-            resolved = route_capability(capability)
+            resolved = route_capability(capability)  # AUTO 保留原值，运行期决策层解析
             snapshot = (self._load_assistant_snapshot() if assistant_snapshot is None
                         else deepcopy(assistant_snapshot))
+            # 长期记忆（M4-17）：仅当生效策略开启时装载用户显式偏好；失败不阻断运行。
+            try:
+                policy = (conversation.effective_policy(session_public_id) or {}).get("policy") or {}
+                enabled = bool(policy.get("memory_enabled", True)) and bool(
+                    policy.get("long_term_memory_enabled"))
+                if enabled:
+                    prefs = conversation.list_preferences(ctx.user_id)
+                    if prefs:
+                        snapshot["user_preferences"] = {
+                            str(p["key"]): p.get("value") or {} for p in prefs}
+            except Exception:  # noqa: BLE001 —— 偏好读取失败按无偏好继续
+                logger.debug("load user preferences failed session=%s",
+                             session_public_id, exc_info=True)
             sess_pk = conversation_state.session_id
             with self._session() as session, session.begin():
                 biz_no = next_biz_no(session, "RN")
@@ -243,14 +266,16 @@ class AgentRuntime:
         self, run_public_id: str, session_public_id: str, message_text: str,
         resolved_capability: str, resolved_candidate: dict[str, Any] | None,
     ) -> RunContext:
+        run = self._get_run(run_public_id)
         run_token = self._run_tokens.get(run_public_id, "")
         ctx = RunContext(
-            run_pk=self._get_run(run_public_id).run_id, run_public_id=run_public_id,
+            run_pk=run.run_id, run_public_id=run_public_id,
             session_public_id=session_public_id,
             capability="RCA" if resolved_candidate else resolved_capability,
             resolved_capability=resolved_capability,
             message_text=message_text,
             resolved_candidate=resolved_candidate, run_token=run_token,
+            perm_version=int(run.perm_version or 0),
         )
         ctx.emit = lambda event, payload, restricted=True: self.emit(
             self._get_run(run_public_id), run_token, event, payload, restricted)
@@ -291,18 +316,31 @@ class AgentRuntime:
             while not renew_stop.wait(LOCK_RENEW_MS / 1000.0):
                 try:
                     self.memory.renew_session_lock(session_public_id, lock_token)
-                except Exception:  # noqa: BLE001 —— 续租失败不阻断（Redis 抖动容忍）
-                    pass
+                except Exception:
+                    logger.debug("renew session lock failed session=%s", session_public_id,
+                                 exc_info=True)
 
         threading.Thread(target=renew_loop, daemon=True).start()
         try:
+            # ---- AUTO 决策相位（决策层改造；必须在 try 内：任何决策层异常
+            # ---- 都转 FAILED 终态，绝不产生无线程的 RUNNING 僵尸 run） ------
+            # 显式能力（QA/RCA/...）走规则快速路径直映射；AUTO 经模型结构化决策解析，
+            # 失败一律降级 KNOWLEDGE_RETRIEVAL（含原因记录），不中断 run。
+            if ctx.capability == "AUTO":
+                await self._decide_phase(ctx, session_public_id)
+
             self.emit(run, run_token, "run.started",
                       {"capability": ctx.capability,
                        "release_record_id": ctx.state["assistant"].get("release_record_id")},
                       restricted=False)
+            def emit_lifecycle(event: str, payload: dict[str, Any], restricted: bool = False) -> None:
+                # 06 §12.12：节点运行审计链落库（运行抽屉/复盘依赖；失败不阻断主流程）
+                if event in ("node.started", "node.completed"):
+                    self._record_node_event(run_public_id, payload)
+                self.emit(self._get_run(run_public_id), run_token, event, payload, restricted)
+
             await run_graph(resolve_nodes(ctx.resolved_capability), ctx, self.executor,
-                            emit_lifecycle=lambda e, p, restricted=False: self.emit(
-                                self._get_run(run_public_id), run_token, e, p, restricted))
+                            emit_lifecycle=emit_lifecycle, memory=self.memory)
             await self._finish_success(run_public_id, session_public_id, ctx)
         except Revoked:
             return  # _revoke 已完成落库与终态事件
@@ -329,6 +367,144 @@ class AgentRuntime:
         finally:
             renew_stop.set()
             self._release(run_public_id)
+
+    # ---- AUTO 决策相位（决策层） ---------------------------------------------
+
+    async def _decide_phase(self, ctx: RunContext, session_public_id: str) -> None:
+        """模型结构化决策：意图/能力/证据需求/工具选择分离；永不抛出（含降级链）。
+
+        决策过程作为伪节点 `decision` 进入 node.started/completed 生命周期
+        （agent_node_run 审计 + 运行抽屉可见）；决策结果写 ctx.state["decision"]。
+        """
+        def emit_lifecycle(event: str, payload: dict[str, Any], restricted: bool = False) -> None:
+            if event in ("node.started", "node.completed"):
+                self._record_node_event(ctx.run_public_id, payload)
+            self.emit(self._get_run(ctx.run_public_id),
+                      self._run_tokens.get(ctx.run_public_id, ""), event, payload, restricted)
+
+        emit_lifecycle("node.started", {"node_id": "decision", "status": "RUNNING"}, restricted=False)
+        store = SessionContextStore(self.memory)
+        session_context = store.load(session_public_id)
+        history_digest: list[str] = []
+        try:
+            rows = self.memory.short_term_window(session_public_id)
+            for row in rows[-6:]:
+                if row.get("role") == "user":
+                    history_digest.append(str(row.get("content") or "")[:120])
+        except Exception:  # noqa: BLE001 —— 历史摘要失败不阻断决策
+            logger.debug("decision history digest failed", exc_info=True)
+        assistant = ctx.state.get("assistant") or {}
+
+        async def gateway_stream(messages: list[dict[str, str]], *, route_key: str | None = None):  # noqa: ANN202
+            gateway = contracts.resolve_model_gateway()
+            chat_route = (assistant.get("capability_routes") or {}).get("CHAT")
+            # 决策输出是小 JSON：显式限制输出上限 + 字符硬截断，防止上游异常输出
+            # （无限流/超大响应）把决策线程拖入紧循环（GIL 饥饿拖死主循环）。
+            budget = 4000
+            async for delta in gateway.chat_stream(messages, route_key=chat_route,
+                                                   max_tokens=256):
+                budget -= len(delta)
+                if budget <= 0:
+                    return
+                yield delta
+
+        # 硬超时护栏：决策调用挂起（上游不发内容/DNS·建连同步阻塞）时不能拖死整轮
+        # run。注意：必须在**独立线程+独立事件循环**里跑 decide()——httpx 异步客户端、
+        # EgressGuard DNS 解析、ModelGateway.resolve（同步 DB/IO）都可能阻塞当前
+        # 循环线程，阻塞中的同步调用无法被 anyio 取消打断；独立线程 + move_on_after
+        # 可保证 15s 后主循环必然恢复，超时线程后台自然消亡。
+        def _decide_sync() -> dict[str, Any]:
+            import asyncio
+
+            async def _inner() -> dict[str, Any]:
+                return await decide(
+                    ctx.message_text,
+                    gateway_stream=gateway_stream,
+                    route_key=(assistant.get("capability_routes") or {}).get("CHAT"),
+                    assistant=assistant,
+                    session_context=session_context,
+                    history_digest=history_digest,
+                )
+
+            return asyncio.run(_inner())
+
+        decision: dict[str, Any] | None = None
+        with anyio.move_on_after(DECISION_TIMEOUT_S):
+            # cancellable=True：超时立刻放弃等待（决策线程后台自然消亡），run 继续走降级链
+            decision = await anyio.to_thread.run_sync(_decide_sync, cancellable=True)
+        if decision is None:  # 超时放弃（决策线程后台继续/消亡，不阻塞本 run）
+            decision = {
+                "action": "KNOWLEDGE_RETRIEVAL", "decision_type": "FALLBACK",
+                "fallback_reason": "decision_timeout", "confidence": 0.0,
+                "duration_ms": DECISION_TIMEOUT_S * 1000,
+            }
+        action = str(decision.get("action") or "KNOWLEDGE_RETRIEVAL")
+        # 动作 → 能力落点映射（CONTEXT_REUSE 先做时效+权限校验，过期回落检索）
+        if action == "CONTEXT_REUSE":
+            if context_reusable(session_context, now_epoch_s=utcnow().timestamp(),
+                                perm_version=int(ctx.perm_version or 0),
+                                ttl_s=CONTEXT_REUSE_TTL_S):
+                evidence = session_context.get("last_evidence") or {}
+                ctx.state["citations"] = list(evidence.get("citations") or [])
+                ctx.state["retrieval_skipped"] = "context_reuse"
+                ctx.resolved_capability = "DIRECT"
+                decision["reuse"] = True
+            else:
+                action = "KNOWLEDGE_RETRIEVAL"
+                decision["fallback_reason"] = decision.get("fallback_reason") or "context_stale"
+        resolved = capability_for_decision(decision)
+        ctx.resolved_capability = resolved
+        ctx.state["decision"] = decision
+        try:
+            logger.info(
+                "agent decision run=%s action=%s tool=%s plan_steps=%d fallback=%s",
+                ctx.run_public_id, action, decision.get("tool"),
+                len(decision.get("plan") or []), decision.get("fallback_reason"))
+        except Exception:  # noqa: BLE001 —— 诊断日志绝不阻断运行
+            pass
+        routes = assistant.get("capability_routes") or {}
+        ctx.state["route_key"] = routes.get(resolved) or routes.get(resolved.removeprefix("PLAN_")) or routes.get("QA")
+        decision["resolved_capability"] = resolved
+        emit_lifecycle("node.completed", {
+            "node_id": "decision", "status": "SUCCEEDED",
+            "duration_ms": decision.get("duration_ms"),
+            "decision_type": decision.get("decision_type"),
+            "action": action, "tool": decision.get("tool"),
+            "fallback_reason": decision.get("fallback_reason"),
+        }, restricted=False)
+
+    def _record_node_event(self, run_public_id: str, payload: dict[str, Any]) -> None:
+        """节点生命周期落 `agent_node_run`（同节点 RUNNING 行就地更新，不重复插入）。"""
+        node_id = payload.get("node_id")
+        status = payload.get("status")
+        if not node_id or not status:
+            return
+        try:
+            with self._session() as session, session.begin():
+                run_pk = session.execute(
+                    select(AgentRun.run_id).where(AgentRun.public_id == run_public_id)
+                ).scalar_one_or_none()
+                if run_pk is None:
+                    return
+                row = session.execute(
+                    select(AgentNodeRun).where(
+                        AgentNodeRun.run_id == run_pk,
+                        AgentNodeRun.node_id == str(node_id),
+                        AgentNodeRun.status == "RUNNING",
+                    ).order_by(AgentNodeRun.node_run_id.desc())
+                ).scalars().first()
+                if row is None:
+                    row = AgentNodeRun(
+                        run_id=run_pk, node_id=str(node_id), attempt=1, status=str(status),
+                    )
+                    session.add(row)
+                row.status = str(status)
+                if status != "RUNNING":
+                    row.ended_at = utcnow()
+                    row.duration_ms = payload.get("duration_ms")
+        except Exception:  # 审计落库失败不得影响运行主流程
+            logger.debug("record node run failed run=%s node=%s", run_public_id, node_id,
+                         exc_info=True)
 
     # ---- 终态（04 §11 顺序：落库 → emit） ------------------------------------
 
@@ -357,15 +533,38 @@ class AgentRuntime:
             })
             return
         explanation_mode = ctx.state.get("explanation_mode") or "LLM"
+        violations = list(ctx.state.get("validation_violations") or [])
+        decision = ctx.state.get("decision") or {}
         content = {"text": ctx.state.get("text") or "",
                    "citations": ctx.state.get("citations") or [],
                    "explanation_mode": explanation_mode}
+        if decision:
+            # 决策日志（验收要求：每轮决策类型/路径/工具/跳过原因/降级原因入运行记录）
+            content["decision"] = {
+                key: decision.get(key) for key in
+                ("action", "tool", "decision_type", "confidence", "reason",
+                 "fallback_reason", "resolved_capability", "duration_ms", "reuse")
+                if decision.get(key) is not None
+            }
+        if violations:
+            # 只记规则与命中项（可判定、无原始模型文本重放）
+            content["validation_violations"] = violations
         message_public_id = self._append_assistant_message(session_public_id, run_public_id, content)
+        # 上下文管理：记录本轮决策与证据摘要（失败仅日志）；放在终态标记**之前**，
+        # 避免拉大「终态可见 → 会话锁释放」的窗口（e2e 复用锁语义依赖）。
+        try:
+            SessionContextStore(self.memory).record_run(
+                session_public_id, decision=decision,
+                citations=list(ctx.state.get("citations") or []),
+                perm_version=int(run.perm_version or 0),
+                epoch_s=utcnow().timestamp(), explanation_mode=explanation_mode)
+        except Exception:  # noqa: BLE001
+            logger.debug("record decision context failed run=%s", run_public_id, exc_info=True)
         self._mark_terminal(run.run_id, "SUCCEEDED")
         self.emit(run, run_token, "run.completed", {
             "final_message_id": message_public_id,
             "usage": {"estimated": True},
-            "explanation": {"mode": explanation_mode, "violation_recorded": False},
+            "explanation": {"mode": explanation_mode, "violation_recorded": bool(violations)},
         }, restricted=False)
 
     async def _finish_terminal(
@@ -419,14 +618,15 @@ class AgentRuntime:
             conversation = contracts.contract_impl("conversation")
             if run.message_id:
                 conversation.finalize_message(str(run.message_id), content, "CANCELED")
-        except Exception:  # noqa: BLE001 —— 占位消息缺省时静默
-            pass
+        except Exception:
+            logger.debug("finalize placeholder message failed run=%s", run.public_id, exc_info=True)
 
     def _release_lock_only(self, session_public_id: str, lock_token: str) -> None:
         try:
             self.memory.release_session_lock(session_public_id, lock_token)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:
+            logger.debug("release session lock failed session=%s", session_public_id,
+                         exc_info=True)
 
     def _release(self, run_public_id: str) -> None:
         lock_token = self._lock_tokens.pop(run_public_id, None)
@@ -451,8 +651,8 @@ class AgentRuntime:
                     self._release_lock_only(pub, lock_token)
         try:
             self._client().delete(f"run:cancel:{run_public_id}")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:
+            logger.debug("clear cancel marker failed run=%s", run_public_id, exc_info=True)
 
     # ---- 取消（协作；POST /runs/{id}/cancel） --------------------------------
 
@@ -479,14 +679,17 @@ class AgentRuntime:
                 ToolInvocation.summary_text, ToolInvocation.error_code,
             ).where(ToolInvocation.run_id == run.run_id).order_by(ToolInvocation.invocation_id)).mappings().all()
         citations = []
+        fact_card = None
         for event in self.bus.replay(run_public_id, 0):
-            if event.event == "citations.ready":
+            if event.event == "evidence.ready":
+                fact_card = event.payload.get("fact_card")
+            elif event.event == "citations.ready":
                 citations.extend({key: citation[key] for key in ("doc_id", "doc_name", "version", "document_version_id")
                                   if key in citation} for citation in event.payload.get("citations", []))
         if RevocationGuard.check(run.perm_version, run_token):
             raise ApiError("AUTH-1403")
         return {"run_id": run_public_id, "status": run.status, "nodes": [dict(row) for row in nodes],
-                "tools": [dict(row) for row in tools], "citations": citations}
+                "tools": [dict(row) for row in tools], "citations": citations, "fact_card": fact_card}
 
     def cancel_run(self, run_public_id: str, user_id: int, reason: str = "USER") -> dict[str, Any]:
         """幂等取消：置 cancel_requested（Redis 标记），调度器检查点退出 → CANCELED。"""

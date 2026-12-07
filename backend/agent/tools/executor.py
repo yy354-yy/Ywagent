@@ -17,12 +17,13 @@ from typing import Any
 
 import anyio
 
-from ..models import ToolInvocation
-from .registry import ToolRegistry, ToolSpec
+from backend.shared import contracts
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
-from backend.shared import contracts
+
+from ..models import ToolInvocation
+from .registry import ToolRegistry, ToolSpec
 
 
 def _write_invocation(
@@ -62,7 +63,7 @@ class ToolExecutor:
         self._registry = registry
         self._sm = sessionmaker
 
-    def _session(self):  # noqa: ANN201
+    def _session(self):
         if self._sm is not None:
             return self._sm
         from backend.shared.persistence import base as pbase
@@ -106,7 +107,7 @@ class ToolExecutor:
         try:
             with anyio.fail_after(spec.timeout_s):
                 result = await anyio.to_thread.run_sync(
-                    lambda: handler(args, run_token)  # noqa: ARG005
+                    lambda: handler(args, run_token)
                 )
         except TimeoutError as exc:
             self._audit(run_id, spec, args_digest, "TIMEOUT", int((time.monotonic() - started) * 1000), None, "TOOL-1504")
@@ -153,7 +154,11 @@ class ToolExecutor:
 # ---- 首期 4 只读工具登记（02 §3.3 子集；实现侧 composition 绑定，单测注入 fake） ----
 
 def declare_default_tools(registry: ToolRegistry) -> None:
-    """登记 4 只读工具（M2-AG-04）：incident.search/get、knowledge.search、metric.query。"""
+    """登记首期只读工具（M2-AG-04/05；02 §3.3）。
+
+    已落地：incident.search/get、evidence.get、ticket.search、knowledge.search、
+    metric.query、rule.list/get、graph.query、datasource.sql_template。
+    """
     registry.declare(ToolSpec(
         name="incident.search", version="1",
         description="按资产/时间窗/状态查事件",
@@ -175,6 +180,26 @@ def declare_default_tools(registry: ToolRegistry) -> None:
         summary_template="事件 {incident_id} 详情已取得",
     ))
     registry.declare(ToolSpec(
+        name="evidence.get", version="1",
+        description="指定分析版本的证据摘要与事实卡",
+        input_schema={"type": "object", "required": ["incident_id"]},
+        output_schema={"type": "object"},
+        required_permissions=("tool:evidence:read",),
+        contract_method="IncidentContract.get_evidence",
+        mcp_server="incident_mcp", timeout_s=10.0,
+        summary_template="证据已取得（分析版本 {result[analysis_version]}）",
+    ))
+    registry.declare(ToolSpec(
+        name="ticket.search", version="1",
+        description="工单查询（只读）",
+        input_schema={"type": "object", "required": ["q"]},
+        output_schema={"type": "object"},
+        required_permissions=("tool:ticket:read",),
+        contract_method="IncidentContract.search_tickets",
+        mcp_server="incident_mcp", timeout_s=10.0,
+        summary_template="工单查询命中 {result[total]} 条",
+    ))
+    registry.declare(ToolSpec(
         name="knowledge.search", version="1",
         description="混合检索（按知识集授权）",
         input_schema={"type": "object", "required": ["query"]},
@@ -194,16 +219,169 @@ def declare_default_tools(registry: ToolRegistry) -> None:
         mcp_server="metric_mcp", timeout_s=10.0,
         summary_template="指标查询返回 {result[total]} 点",
     ))
+    registry.declare(ToolSpec(
+        name="rule.list", version="1",
+        description="已发布规则清单（只读）",
+        input_schema={"type": "object", "required": []},
+        output_schema={"type": "object"},
+        required_permissions=("tool:rule:read",),
+        contract_method="RuleContract.list_published",
+        mcp_server=None, timeout_s=10.0,
+        summary_template="已发布规则 {result[total]} 条",
+    ))
+    registry.declare(ToolSpec(
+        name="rule.get", version="1",
+        description="按规则编码取已发布规则（只读）",
+        input_schema={"type": "object", "required": ["rule_code"]},
+        output_schema={"type": "object"},
+        required_permissions=("tool:rule:read",),
+        contract_method="RuleContract.get_published",
+        mcp_server=None, timeout_s=10.0,
+        summary_template="规则 {rule_code} v{result[version]}",
+    ))
+    registry.declare(ToolSpec(
+        name="graph.query", version="1",
+        description="图谱预置有参模板查询（活动版本 + 授权裁剪）",
+        input_schema={"type": "object", "required": ["template_id", "params"]},
+        output_schema={"type": "object"},
+        required_permissions=("tool:graph:query",),
+        contract_method="TopologyContract.query_template",
+        mcp_server="topology_mcp", timeout_s=10.0,
+        summary_template="图谱模板 {template_id} 返回 {result[node_count]} 个节点",
+    ))
+    registry.declare(ToolSpec(
+        name="datasource.sql_template", version="1",
+        description="执行管理员预置的只读参数化 SQL 模板",
+        input_schema={"type": "object", "required": ["template_code", "params"]},
+        output_schema={"type": "object"},
+        required_permissions=("tool:datasource:query",),
+        contract_method="DataSourceContract.run_template",
+        mcp_server="sql_mcp", timeout_s=65.0,
+        summary_template="SQL 模板 {template_code} 返回 {result[row_count]} 行",
+    ))
+    registry.declare(ToolSpec(
+        name="datasource.list_tables", version="1",
+        description="列出数据源中可查询的表；未指定 datasource_id 时返回可用数据源清单",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "datasource_id": {"type": "integer"},
+                "schema": {"type": "string"},
+            },
+            "required": [],
+        },
+        output_schema={"type": "object"},
+        required_permissions=("tool:datasource:query",),
+        contract_method="DataSourceContract.list_tables",
+        mcp_server="sql_mcp", timeout_s=30.0,
+        summary_template="表清单返回 {result[table_count]} 张表",
+    ))
+    registry.declare(ToolSpec(
+        name="datasource.list_columns", version="1",
+        description="查看指定表的字段名与类型（写 SQL 前先调用）",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "datasource_id": {"type": "integer"},
+                "schema": {"type": "string"},
+                "table": {"type": "string"},
+            },
+            "required": ["table"],
+        },
+        output_schema={"type": "object"},
+        required_permissions=("tool:datasource:query",),
+        contract_method="DataSourceContract.list_columns",
+        mcp_server="sql_mcp", timeout_s=30.0,
+        summary_template="表 {table} 字段已取得",
+    ))
+    registry.declare(ToolSpec(
+        name="datasource.query", version="1",
+        description="执行单条只读 SELECT（禁止写操作；未知表结构先调用 list_tables/list_columns）",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "datasource_id": {"type": "integer"},
+                "sql": {"type": "string"},
+            },
+            "required": ["sql"],
+        },
+        output_schema={"type": "object"},
+        required_permissions=("tool:datasource:query",),
+        contract_method="DataSourceContract.run_query",
+        mcp_server="sql_mcp", timeout_s=65.0,
+        summary_template="只读查询返回 {result[row_count]} 行",
+    ))
+
+
+def default_tool_names() -> list[str]:
+    """内置工具名清单（与 shared/contracts.DEFAULT_TOOL_NAMES 一致性断言）。"""
+    registry = ToolRegistry()
+    declare_default_tools(registry)
+    names = [spec.name for spec in registry.specs()]
+    from backend.shared.contracts.contracts import DEFAULT_TOOL_NAMES
+
+    if set(names) != set(DEFAULT_TOOL_NAMES):
+        raise RuntimeError(
+            f"内置工具清单与 shared/contracts.DEFAULT_TOOL_NAMES 不一致: "
+            f"executor={sorted(names)} shared={sorted(DEFAULT_TOOL_NAMES)}")
+    return names
+
+
+def _knowledge_scope_fallback() -> list[int]:
+    """知识检索范围兜底：模型不知道知识集 ID，缺省用活动助手配置的知识集。"""
+    try:
+        cfg = contracts.resolve_assistant_config() or {}
+        return [int(k) for k in (cfg.get("knowledge_set_ids") or [])
+                if str(k).strip().lstrip("-").isdigit()]
+    except Exception:  # noqa: BLE001 —— 兜底失败按空范围（检索侧明确 0 命中）
+        return []
 
 
 def bind_default_tools(registry: ToolRegistry) -> None:
     """绑定契约 handler：首期全部进程内调用 shared/contracts 域实现。"""
     registry.bind("incident.search", lambda args, run_token: contracts.contract_impl("incident").search_incidents(args.get("q") or {}, run_token))
     registry.bind("incident.get", lambda args, run_token: contracts.contract_impl("incident").get_incident(str(args["incident_id"]), run_token))
-    registry.bind("knowledge.search", lambda args, run_token: contracts.contract_impl("knowledge").retrieve(str(args["query"]), list(args.get("knowledge_set_ids") or []), run_token))
+    registry.bind("evidence.get", lambda args, run_token: contracts.contract_impl("incident").get_evidence(
+        str(args["incident_id"]), args.get("analysis_version"), run_token))
+    registry.bind("ticket.search", lambda args, run_token: contracts.contract_impl("incident").search_tickets(args.get("q") or {}, run_token))
+    registry.bind("knowledge.search", lambda args, run_token: contracts.contract_impl("knowledge").retrieve(
+        str(args["query"]),
+        list(args.get("knowledge_set_ids") or []) or _knowledge_scope_fallback(),
+        run_token))
     registry.bind("metric.query", lambda args, run_token: contracts.contract_impl("metric").query_metric(args.get("req") or {}, run_token))
+    registry.bind("rule.list", lambda args, run_token: _rule_list(args, run_token))
+    registry.bind("rule.get", lambda args, run_token: contracts.contract_impl("rule").get_published(str(args["rule_code"]), run_token))
+    registry.bind("graph.query", lambda args, run_token: contracts.contract_impl("topology").query_template(
+        str(args["template_id"]), args.get("params") or {}, run_token))
+    registry.bind("datasource.sql_template", lambda args, run_token: contracts.contract_impl("datasource").run_template(
+        str(args["template_code"]), args.get("params") or {}, run_token))
+    registry.bind("datasource.list_tables", lambda args, run_token: contracts.contract_impl("datasource").list_tables(
+        _optional_id(args.get("datasource_id")),
+        str(args["schema"]) if args.get("schema") else None, run_token))
+    registry.bind("datasource.list_columns", lambda args, run_token: contracts.contract_impl("datasource").list_columns(
+        _optional_id(args.get("datasource_id")), str(args.get("schema") or "") or None,
+        str(args.get("table") or ""), run_token))
+    registry.bind("datasource.query", lambda args, run_token: contracts.contract_impl("datasource").run_query(
+        _optional_id(args.get("datasource_id")), str(args.get("sql") or ""), run_token))
+
+
+def _optional_id(value: Any) -> int | None:
+    """模型可能把库名/表名误填进 datasource_id：非纯数字一律视为未指定（走唯一源解析）。"""
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    return int(text) if text.isdigit() else None
+
+
+def _rule_list(args: dict[str, Any], run_token: str) -> dict[str, Any]:
+    """list_published 返回 list；统一为 dict 结果（ToolExecutor 结果校验要求）。"""
+    rules = contracts.contract_impl("rule").list_published(run_token)
+    return {"rules": rules, "total": len(rules)}
 
 
 __all__ = [
-    "ToolExecutor", "declare_default_tools", "bind_default_tools", "new_public_id",
+    "ToolExecutor",
+    "bind_default_tools",
+    "declare_default_tools",
+    "new_public_id",
 ]

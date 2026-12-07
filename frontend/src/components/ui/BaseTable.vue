@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 /* BaseTable：深色表格 —— 行 hover、空态插槽、列定义式 */
 export interface TableColumn {
   key: string
@@ -69,10 +69,14 @@ function cell(row: unknown, key: string): unknown {
 
 <style scoped>
 .ui-table-wrap {
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid var(--glass-line);
+  border-radius: 14px;
   overflow: auto;
-  background: var(--panel);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0) 34%),
+    rgba(10, 14, 18, 0.42);
+  box-shadow: var(--edge), var(--e1);
+  background-clip: padding-box;
 }
 .ui-table {
   width: 100%;
@@ -81,18 +85,23 @@ function cell(row: unknown, key: string): unknown {
 }
 .ui-table th {
   text-align: left;
-  font-weight: 600;
-  font-size: 12px;
-  color: var(--txt-2);
-  background: var(--panel-2);
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
+  font-weight: 560;
+  font-size: 10.5px;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+  color: var(--txt-3);
+  background: rgba(255, 255, 255, 0.035);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line-strong);
   white-space: nowrap;
   position: sticky;
   top: 0;
+  z-index: 1;
 }
 .ui-table td {
-  padding: 8px 12px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--line);
   color: var(--txt);
 }
@@ -101,15 +110,25 @@ function cell(row: unknown, key: string): unknown {
 }
 .ui-table__row {
   cursor: default;
-  transition: background 150ms ease;
+  transition: background 180ms var(--ease);
 }
 .ui-table__row:hover {
-  background: var(--panel-2);
+  background: rgba(255, 255, 255, 0.07);
 }
 .ui-table__empty {
   text-align: center;
   color: var(--txt-3);
   font-size: 12px;
   padding: 32px 12px;
+}
+/* 表格内按钮统一紧凑尺寸：避免操作列被撑宽、按钮换行导致行高参差 */
+.ui-table :deep(.ui-btn) {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.ui-table td:has(.ui-btn) {
+  white-space: nowrap;
 }
 </style>

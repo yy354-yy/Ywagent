@@ -79,10 +79,13 @@ def _wake_outbox(rows: list) -> None:
 
 @celery_app.task(base=ContextTask, name="outbox.dispatch")
 def outbox_dispatch(outbox_id: int) -> str:
-    from backend.shared.persistence import current_session
+    from backend.shared.persistence import current_session, transactional
 
-    engine = OutboxEngine(current_session())
-    return engine.dispatch(outbox_id)
+    @transactional()
+    def _run() -> str:
+        return OutboxEngine(current_session()).dispatch(outbox_id)
+
+    return _run()
 
 
 @celery_app.task(base=ContextTask, name="outbox.dispatch_scan")

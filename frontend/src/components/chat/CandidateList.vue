@@ -1,6 +1,7 @@
 <script setup lang="ts">
-/* 行式候选列表：radio + 序号 + 倒计时 */
+/* 行式候选列表：radio + 序号 + 倒计时；确认后立即锁定 */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import AppIcon from '@/components/icons/AppIcon.vue'
 import type { CandidateSet } from '@/api/types'
 
 const props = defineProps<{ set: CandidateSet; chosenIndex: number | null; remainMs: number }>()
@@ -25,105 +26,177 @@ function pick(index: number) {
 </script>
 
 <template>
-  <div class="cand fade-in">
-    <h3>候选事件（请确认归属）</h3>
-    <button
-      v-for="opt in props.set.options"
-      :key="opt.index"
-      class="row focusable"
-      :class="{ pick: props.chosenIndex === opt.index }"
-      :disabled="remain === 0 || props.chosenIndex !== null"
-      @click="pick(opt.index)"
-    >
-      <span class="radio" />
-      <span class="idx">{{ opt.index }}</span>
-      <span class="body-cell">
-        <span class="t">{{ opt.label }}</span>
-        <span class="sub"> · {{ opt.summary }}</span>
+  <section class="cand fade-in" aria-label="候选事件确认">
+    <header class="cand-head">
+      <span class="cand-kicker">CONFIRM</span>
+      <h3>候选事件（请确认归属）</h3>
+      <span class="cd" :class="{ expired: remain === 0 }">
+        {{ remain > 0 ? remainText : '已超时' }}
       </span>
-      <span class="time">{{ props.set.expires_at.slice(11, 19) }}</span>
-    </button>
-    <div class="cd">选择倒计时 <b>{{ remainText }}</b>，超时后按默认归并策略并入事件 1</div>
-  </div>
+    </header>
+    <div class="cand-list">
+      <button
+        v-for="opt in props.set.options"
+        :key="opt.index"
+        type="button"
+        class="row focusable"
+        :class="{ pick: props.chosenIndex === opt.index }"
+        :disabled="remain === 0 || props.chosenIndex !== null"
+        @click="pick(opt.index)"
+      >
+        <span class="radio"><span class="radio-dot" /></span>
+        <span class="idx mono">{{ String(opt.index).padStart(2, '0') }}</span>
+        <span class="body-cell">
+          <span class="t">{{ opt.label }}</span>
+          <span class="sub">{{ opt.summary }}</span>
+        </span>
+        <span v-if="props.chosenIndex === opt.index" class="tick"><AppIcon name="check" :size="13" /></span>
+        <span v-else class="go">选择</span>
+      </button>
+    </div>
+    <p class="cand-foot">
+      <template v-if="remain > 0">超时后按默认归并策略并入事件 1</template>
+      <template v-else>已超时，系统将按默认归并策略处理</template>
+    </p>
+  </section>
 </template>
 
 <style scoped>
 .cand {
-  max-width: 78%;
+  max-width: 100%;
+  padding-left: 16px;
+  border-left: 2px solid var(--warn);
 }
-h3 {
-  font-size: 14px;
-  font-weight: 600;
-  margin-bottom: 8px;
+.cand-head {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  margin-bottom: 9px;
+}
+.cand-kicker {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.16em;
+  color: var(--warn);
+}
+.cand-head h3 {
+  font-size: 13.5px;
+  font-weight: 660;
+  color: var(--txt);
+}
+.cd {
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(226, 163, 54, 0.3);
+  background: rgba(226, 163, 54, 0.08);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #efb95f;
+}
+.cd.expired {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--txt-3);
+}
+.cand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 .row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   width: 100%;
-  padding: 8px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  margin-bottom: 6px;
-  cursor: pointer;
-  background: transparent;
+  padding: 9px 12px;
+  border: 1px solid var(--glass-line-soft);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.022);
   text-align: left;
-  font-size: 13px;
+  transition: border-color 0.2s ease, background 0.2s ease;
 }
-.row:hover {
-  background: var(--panel-2);
-  border-color: var(--line-hi);
+.row:hover:not(:disabled) {
+  border-color: rgba(226, 163, 54, 0.36);
+  background: rgba(226, 163, 54, 0.06);
 }
 .row.pick {
-  border-color: var(--acc);
-  background: var(--acc-12);
+  border-color: rgba(76, 141, 255, 0.4);
+  background: rgba(76, 141, 255, 0.1);
+}
+.row:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+.row.pick:disabled {
+  opacity: 1;
 }
 .radio {
-  width: 14px;
-  height: 14px;
+  flex: none;
+  width: 15px;
+  height: 15px;
   border-radius: 50%;
-  border: 1.5px solid var(--line-hi);
+  border: 1.5px solid var(--line-strong);
   display: grid;
   place-items: center;
-  flex: none;
 }
 .row.pick .radio {
   border-color: var(--acc);
 }
-.row.pick .radio::after {
-  content: '';
-  width: 6px;
-  height: 6px;
+.radio-dot {
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
+  background: transparent;
+}
+.row.pick .radio-dot {
   background: var(--acc);
 }
 .idx {
-  font-family: var(--font-mono);
-  font-size: 12px;
+  flex: none;
+  font-size: 10px;
   color: var(--txt-3);
 }
+.body-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
 .t {
+  font-size: 12.5px;
   color: var(--txt);
 }
 .sub {
-  font-size: 12px;
-  color: var(--txt-2);
-}
-.time {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--txt-2);
+  font-size: 11px;
+  color: var(--txt-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cd {
-  font-size: 12px;
+.go {
+  flex: none;
+  margin-left: auto;
+  font-size: 10.5px;
   color: var(--txt-3);
-  margin-top: 4px;
 }
-.cd b {
-  color: var(--warn);
-  font-family: var(--font-mono);
-  font-weight: 400;
+.row:hover:not(:disabled) .go {
+  color: #efb95f;
+}
+.tick {
+  flex: none;
+  margin-left: auto;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: rgba(76, 141, 255, 0.16);
+  color: #a9c8ff;
+}
+.cand-foot {
+  margin-top: 8px;
+  font-size: 10.5px;
+  color: var(--txt-3);
 }
 </style>

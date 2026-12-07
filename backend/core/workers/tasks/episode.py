@@ -19,13 +19,14 @@ import logging
 
 from sqlalchemy import select, text
 
+from backend.core.workers.base import ContextTask
 from backend.core.workers.celery_app import celery_app
 from backend.shared.common.timeutil import utcnow
 
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(name="episode.merge")
+@celery_app.task(base=ContextTask, name="episode.merge")
 def episode_merge() -> int:
     """领取并归并一批 PENDING 待办；返回处理条数。"""
     from backend.core.modules.alert.service import AlertService
@@ -58,7 +59,7 @@ def _confirm_episode_states(session, episode_ids: list[int]) -> int:
     return changed
 
 
-@celery_app.task(name="episode.recovery_confirm_scan")
+@celery_app.task(base=ContextTask, name="episode.recovery_confirm_scan")
 def episode_recovery_confirm_scan() -> int:
     """RECOVERY_PENDING 且 recovery_deadline_at < now → RECOVERED（04 §3 确认窗）。"""
     from backend.core.modules.alert.models import AlertEpisode
@@ -93,7 +94,7 @@ def episode_recovery_confirm_scan() -> int:
     return _run()
 
 
-@celery_app.task(name="episode.no_recovery_scan")
+@celery_app.task(base=ContextTask, name="episode.no_recovery_scan")
 def episode_no_recovery_scan() -> int:
     """OPEN 且 no_recovery_deadline_at < now → RECOVERED(reason=TIMEOUT)。
 

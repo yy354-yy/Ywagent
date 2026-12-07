@@ -1,4 +1,4 @@
-"""ULID / biz_no 格式测试（README §4.2）。"""
+﻿"""ULID / biz_no 格式测试（README §4.2）。"""
 
 import pytest
 

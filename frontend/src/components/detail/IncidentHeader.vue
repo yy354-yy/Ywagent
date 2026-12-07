@@ -2,6 +2,7 @@
 /* 详情页头部 Hero：标题 + 严重度 + 状态 + 影响 + 操作 */
 import AppIcon from '@/components/icons/AppIcon.vue'
 import type { IncidentDetail } from '@/api/types'
+import { INCIDENT_STATUS_LABELS, SEVERITY_LABELS, labelOf } from '@/utils/labels'
 
 const props = defineProps<{ detail: IncidentDetail }>()
 </script>
@@ -13,7 +14,7 @@ const props = defineProps<{ detail: IncidentDetail }>()
     </div>
     <div class="d-title">
       <h1>{{ props.detail.title }}</h1>
-      <span class="pill sev"><span class="dot sev" />{{ props.detail.severity }}</span>
+      <span class="pill sev"><span class="dot sev" />{{ labelOf(SEVERITY_LABELS, props.detail.severity) }}</span>
       <div class="d-actions">
         <button class="btn"><AppIcon name="refresh" :size="13" />复核</button>
         <button class="btn"><AppIcon name="chat" :size="13" />转入对话</button>
@@ -21,7 +22,7 @@ const props = defineProps<{ detail: IncidentDetail }>()
       </div>
     </div>
     <div class="d-meta">
-      <span class="it"><b>状态</b><span class="dot warn" />{{ props.detail.status }}（确认窗剩 <span class="mono txt-warn">{{ props.detail.statusRemain }}</span>）</span>
+      <span class="it"><b>状态</b><span class="dot warn" />{{ labelOf(INCIDENT_STATUS_LABELS, props.detail.status) }}（确认窗剩 <span class="mono txt-warn">{{ props.detail.statusRemain }}</span>）</span>
       <span class="it"><b>影响范围</b>{{ props.detail.impact }}</span>
       <span class="it"><b>资产</b><span class="mono">{{ props.detail.asset }}</span></span>
       <span class="it"><b>触发</b><span class="mono">{{ props.detail.triggeredAt }}</span></span>

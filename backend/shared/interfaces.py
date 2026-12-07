@@ -116,3 +116,4 @@ class EvidenceEngineProtocol(Protocol):
 # ---------------------------------------------------------------------------
 # register_engines() 已移至 backend/bootstrap/composition.py（core 侧装配）：
 # shared 只定义 Protocol 与注册表，禁止 import core 实现层。
+

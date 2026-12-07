@@ -9,9 +9,17 @@
     写入 model_provider / model_config(CHAT) / model_route(priority=100,
     route_key=NULL 平台默认) 各一行；api_key 以 AES-256-GCM 密文落
     model_provider.api_key_cipher，库中无明文。重复执行按 name/UX 幂等更新。
+
+  知识库索引需要 Embedding 路由（否则文档停在 KN-1001）。补一组变量：
+      OPS_EMBED_BASE_URL（缺省回落 OPS_LLM_BASE_URL）
+      OPS_EMBED_API_KEY（缺省回落 OPS_LLM_API_KEY）
+      OPS_EMBED_MODEL=bge-m3
+    脚本会再写入 capability=EMBEDDING 的配置与默认路由。
+
   方式二（环境变量兜底）：不落库，网关 resolve 无 DB 路由时自动回退
       OPS_LLM_BASE_URL / OPS_LLM_API_KEY / OPS_LLM_MODEL
     （backend/settings.py OPS_ 前缀；适合容器部署一条 env 生效）。
+    Embedding 的环境变量兜底目前未接入网关，请用本脚本落库。
 """
 
 from __future__ import annotations
@@ -36,9 +44,56 @@ from backend.shared.persistence.base import create_engine_and_sessionmaker  # no
 PRIORITY_DEFAULT = 100
 
 
+def _seed_capability(
+    session, now, *, provider_name: str, base_url: str, api_key: str | None,
+    model_name: str, capability: str,
+) -> None:
+    """幂等写入 provider/config/route（按 provider name + capability 定位）。"""
+    provider = session.execute(
+        select(ModelProvider).where(ModelProvider.name == provider_name)
+    ).scalar_one_or_none()
+    if provider is None:
+        provider = ModelProvider(name=provider_name, base_url=base_url.rstrip("/"),
+                                 enabled=True, created_at=now, created_by="seed",
+                                 updated_at=now, updated_by="seed")
+        session.add(provider)
+        session.flush()
+    provider.base_url = base_url.rstrip("/")
+    provider.api_key_cipher = encrypt_secret(api_key) if api_key else None
+
+    config = session.execute(
+        select(ModelConfig).where(
+            ModelConfig.provider_id == provider.provider_id,
+            ModelConfig.capability == capability,
+        )
+    ).scalar_one_or_none()
+    if config is None:
+        config = ModelConfig(provider_id=provider.provider_id, model_name=model_name,
+                             capability=capability, enabled=True, created_at=now,
+                             created_by="seed", updated_at=now, updated_by="seed")
+        session.add(config)
+        session.flush()
+    config.model_name = model_name
+
+    route = session.execute(
+        select(ModelRoute).where(
+            ModelRoute.capability == capability,
+            ModelRoute.route_key.is_(None),
+            ModelRoute.config_id == config.config_id,
+        )
+    ).scalar_one_or_none()
+    if route is None:
+        session.add(ModelRoute(capability=capability, route_key=None,
+                               config_id=config.config_id, priority=PRIORITY_DEFAULT,
+                               enabled=True, created_at=now, created_by="seed",
+                               updated_at=now, updated_by="seed"))
+    session.flush()
+
+
 def main() -> int:
-    base_url = get_settings().llm_base_url
-    model_name = get_settings().llm_model
+    settings = get_settings()
+    base_url = settings.llm_base_url
+    model_name = settings.llm_model
     if not base_url or not model_name:
         print("缺少 OPS_LLM_BASE_URL / OPS_LLM_MODEL 环境变量，无法 seed。"
               "示例：OPS_LLM_BASE_URL=http://llm:8000/v1 OPS_LLM_MODEL=qwen2.5-72b "
@@ -46,52 +101,29 @@ def main() -> int:
         return 2
 
     _, sessionmaker = create_engine_and_sessionmaker()
-    api_key = get_settings().llm_api_key
     now = utcnow()
     with sessionmaker() as session, session.begin():
-        provider = session.execute(
-            select(ModelProvider).where(ModelProvider.name == "env-seeded")
-        ).scalar_one_or_none()
-        if provider is None:
-            provider = ModelProvider(name="env-seeded", base_url=base_url.rstrip("/"),
-                                     enabled=True, created_at=now, created_by="seed",
-                                     updated_at=now, updated_by="seed")
-            session.add(provider)
-            session.flush()
-        provider.base_url = base_url.rstrip("/")
-        provider.api_key_cipher = encrypt_secret(api_key) if api_key else None
-
-        config = session.execute(
-            select(ModelConfig).where(
-                ModelConfig.provider_id == provider.provider_id,
-                ModelConfig.capability == "CHAT",
+        _seed_capability(
+            session, now, provider_name="env-seeded", base_url=base_url,
+            api_key=settings.llm_api_key, model_name=model_name, capability="CHAT",
+        )
+        if settings.embed_model:
+            embed_base = settings.embed_base_url or base_url
+            provider_name = ("env-seeded" if embed_base.rstrip("/") == base_url.rstrip("/")
+                             else "env-seeded-embed")
+            _seed_capability(
+                session, now, provider_name=provider_name, base_url=embed_base,
+                api_key=settings.embed_api_key or settings.llm_api_key,
+                model_name=settings.embed_model, capability="EMBEDDING",
             )
-        ).scalar_one_or_none()
-        if config is None:
-            config = ModelConfig(provider_id=provider.provider_id, model_name=model_name,
-                                 capability="CHAT", enabled=True, created_at=now,
-                                 created_by="seed", updated_at=now, updated_by="seed")
-            session.add(config)
-            session.flush()
-        config.model_name = model_name
-
-        route = session.execute(
-            select(ModelRoute).where(
-                ModelRoute.capability == "CHAT",
-                ModelRoute.route_key.is_(None),
-                ModelRoute.config_id == config.config_id,
-            )
-        ).scalar_one_or_none()
-        if route is None:
-            session.add(ModelRoute(capability="CHAT", route_key=None,
-                                   config_id=config.config_id, priority=PRIORITY_DEFAULT,
-                                   enabled=True, created_at=now, created_by="seed",
-                                   updated_at=now, updated_by="seed"))
-        route = route  # 已存在则保持 priority
-        session.flush()
 
     print(f"seed 完成：provider=env-seeded base_url={base_url} model={model_name} "
           f"capability=CHAT priority={PRIORITY_DEFAULT} route_key=NULL(平台默认)")
+    if settings.embed_model:
+        print(f"seed 完成：capability=EMBEDDING model={settings.embed_model} "
+              f"base_url={settings.embed_base_url or base_url}")
+    else:
+        print("提示：未设置 OPS_EMBED_MODEL，知识库索引会停在 KN-1001（等待 Embedding 路由）")
     return 0
 
 

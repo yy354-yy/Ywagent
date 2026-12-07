@@ -58,7 +58,7 @@ class EvidenceSourcePort(Protocol):
         direction: str,
         max_depth: int,
     ) -> list[dict] | None:
-        """查询拓扑路径（GRAPH 依赖）；M1 图谱引擎未落地 → 返回 None。
+        """查询拓扑路径（GRAPH 依赖）；无活动构建或图谱不可达 → 返回 None。
 
         返回 [{from_asset, to_asset, relationship, depth}]（可空列表=无路径）。
         """

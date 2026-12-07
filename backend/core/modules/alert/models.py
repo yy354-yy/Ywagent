@@ -121,6 +121,8 @@ class AlertEpisode(AlertBase):
     fingerprint: Mapped[str] = mapped_column(String(64))
     open_key: Mapped[str | None] = mapped_column(String(64), unique=True)
     asset_id: Mapped[int | None] = mapped_column(BigInteger)
+    # 原始资产键明文（ingest asset_ref.external_key；资产未登记时供图谱取证回溯）
+    asset_external_key: Mapped[str | None] = mapped_column(String(256))
     alert_type: Mapped[str] = mapped_column(String(64))
     environment: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(24), default="OPEN")

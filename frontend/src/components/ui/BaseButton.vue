@@ -32,25 +32,30 @@ const isDisabled = computed(() => props.disabled || props.loading)
 
 <style scoped>
 .ui-btn {
-  height: 30px;
+  height: 32px;
+  min-width: 56px;
   padding: 0 14px;
-  border-radius: 6px;
+  border-radius: 8px;
   border: 1px solid var(--line);
-  background: transparent;
+  background: var(--glass-bg);
   color: var(--txt-2);
   font-size: 12.5px;
+  line-height: 1;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
+  white-space: nowrap;
+  flex: none;
   transition:
-    background 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease;
+    background 180ms var(--ease),
+    border-color 180ms var(--ease),
+    color 180ms var(--ease),
+    box-shadow 180ms var(--ease);
 }
 .ui-btn:hover:not(:disabled) {
-  background: var(--panel-2);
+  background: var(--raised);
   border-color: var(--line-hi);
   color: var(--txt);
 }
@@ -66,16 +71,22 @@ const isDisabled = computed(() => props.disabled || props.loading)
   opacity: 0.5;
 }
 .ui-btn--primary {
-  background: var(--acc);
-  border-color: var(--acc);
-  color: #0e1117;
+  background: var(--acc-grad);
+  border: none;
+  color: #0e1626;
   font-weight: 600;
+  box-shadow:
+    0 4px 16px rgba(106, 166, 255, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.30);
 }
 .ui-btn--primary:hover:not(:disabled) {
   filter: brightness(1.08);
-  background: var(--acc);
-  border-color: var(--acc);
-  color: #0e1117;
+  background: var(--acc-grad);
+  border: none;
+  color: #0e1626;
+  box-shadow:
+    0 6px 22px rgba(106, 166, 255, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.30);
 }
 .ui-btn--danger {
   border-color: var(--sev);

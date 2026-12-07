@@ -1,6 +1,6 @@
 [project]
 name = "ywprobe"
-version = "0.1.0"
+version = "0.2.2"
 description = "YW Agent Python probe: collect, local threshold, report, offline buffer"
 requires-python = ">=3.11"
 # 依赖白名单（03 §10.2）：只允许 psutil、httpx、PyYAML；离线 whl 随制品交付

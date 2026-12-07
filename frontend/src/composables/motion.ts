@@ -1,0 +1,223 @@
+/* ============================================================
+   动效唯一入口（移植自 ref-scaffold-master/src/composables/motion.ts）
+   每条动效对应一种能量语态：蓄（输入）/ 放（开始工作）/ 导（进行中）/ 结（落定）/ 停摆（停止）
+   ============================================================ */
+import { gsap } from 'gsap'
+
+export const EASE = Object.freeze({
+  reveal: 'expo.out',
+  glide: 'power4.out',
+  exit: 'power2.in',
+  swap: 'power2.inOut',
+  settle: 'back.out(1.6)',
+})
+
+export const DUR = Object.freeze({
+  press: 0.14,
+  release: 0.46,
+  hoverIn: 0.34,
+  hoverOut: 0.42,
+  slide: 0.52,
+  pageOut: 0.18,
+  pageIn: 0.62,
+  overlayIn: 0.42,
+  overlayOut: 0.2,
+})
+
+const reducedQuery = typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null
+
+export function prefersReducedMotion() {
+  return Boolean(reducedQuery?.matches)
+}
+
+function skipMotion() {
+  return prefersReducedMotion() || (typeof document !== 'undefined' && document.hidden)
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) return
+    gsap.globalTimeline.getChildren(false, true, true).forEach((t) => t.progress(1, false))
+  })
+}
+
+export function afterTwoFrames(fn: () => void) {
+  requestAnimationFrame(() => requestAnimationFrame(fn))
+}
+
+/* ── 按压反馈：事件委托，新控件命中即获得同一手感 ── */
+const PRESSABLE = [
+  '.btn', '.base-btn', '.icon-btn', '.nav-item', '.zone-switch button',
+  '.segmented button', '.pg-btn', '.cmd-trigger', '.user-chip', '.menu-pop .menu-item',
+  '.new-chat', '.msg-send',
+].join(', ')
+
+let pressInstalled = false
+export function installPressFeedback() {
+  if (pressInstalled || typeof window === 'undefined') return
+  pressInstalled = true
+  const pressed = new Set<Element>()
+  const release = () => {
+    pressed.forEach((el) => gsap.to(el, { scale: 1, duration: DUR.release, ease: EASE.settle, overwrite: 'auto' }))
+    pressed.clear()
+  }
+  document.addEventListener('pointerdown', (event) => {
+    if (skipMotion() || event.button !== 0) return
+    const el = (event.target as Element | null)?.closest(PRESSABLE)
+    if (!el || (el as HTMLButtonElement).disabled) return
+    pressed.add(el)
+    gsap.to(el, { scale: 0.955, duration: DUR.press, ease: 'power2.out', overwrite: 'auto' })
+  }, { passive: true })
+  window.addEventListener('pointerup', release, { passive: true })
+  window.addEventListener('pointercancel', release, { passive: true })
+}
+
+/* ── 悬停抬起：只给可点卡片 ── */
+let hoverInstalled = false
+export function installHoverLift() {
+  if (hoverInstalled || typeof window === 'undefined') return
+  if (!window.matchMedia('(hover: hover)').matches) return
+  hoverInstalled = true
+  document.addEventListener('pointerover', (event) => {
+    if (skipMotion()) return
+    const el = (event.target as Element | null)?.closest('.lift')
+    if (!el || el.contains(event.relatedTarget as Node | null)) return
+    gsap.to(el, { y: -3, duration: DUR.hoverIn, ease: EASE.glide, overwrite: 'auto' })
+  })
+  document.addEventListener('pointerout', (event) => {
+    const el = (event.target as Element | null)?.closest('.lift')
+    if (!el || el.contains(event.relatedTarget as Node | null)) return
+    gsap.to(el, { y: 0, duration: DUR.hoverOut, ease: EASE.settle, overwrite: 'auto' })
+  })
+}
+
+/* ── 容器级指针光 ── */
+export function trackGlow(event: PointerEvent) {
+  const el = event.currentTarget as HTMLElement
+  const rect = el.getBoundingClientRect()
+  el.style.setProperty('--px', `${event.clientX - rect.left}px`)
+  el.style.setProperty('--py', `${event.clientY - rect.top}px`)
+}
+
+/* ── 页面切换 ── */
+export function pageLeave(el: Element, done: () => void) {
+  if (skipMotion()) { setTimeout(done, 0); return }
+  gsap.to(el, { opacity: 0, scale: 0.988, duration: DUR.pageOut, ease: EASE.exit, onComplete: done })
+}
+
+export function pageEnter(el: Element, done: () => void) {
+  const page = el as HTMLElement
+  if (skipMotion()) {
+    page.classList.add('is-entrance-ready')
+    return done()
+  }
+  const items = page.querySelectorAll('.reveal')
+  gsap.set(page, { opacity: 1, scale: 0.994 })
+  gsap.set(items, { opacity: 0, y: 12 })
+  page.classList.add('is-entrance-ready')
+  const tl = gsap.timeline({ onComplete: () => { gsap.set(page, { clearProps: 'transform' }); done() } })
+  tl.to(page, { scale: 1, duration: DUR.pageIn, ease: EASE.glide }, 0)
+  tl.to(items, { opacity: 1, y: 0, duration: DUR.pageIn, ease: EASE.reveal, stagger: { each: 0.05, from: 'start' }, clearProps: 'transform' }, 0.04)
+}
+
+/* ── 外壳入场 ── */
+export function playShellEntrance(frame: HTMLElement) {
+  if (skipMotion()) { frame.classList.add('is-entrance-ready'); return }
+  const brand = frame.querySelectorAll('.rail-brand')
+  const groups = frame.querySelectorAll('.nav-group, .zone-switch, .new-chat')
+  const top = frame.querySelectorAll('.topbar > *')
+  const tl = gsap.timeline({ paused: true })
+  tl.set([...brand, ...groups, ...top], { opacity: 0, y: 8 })
+  tl.add(() => frame.classList.add('is-entrance-ready'))
+  tl.to(brand, { opacity: 1, y: 0, duration: 0.6, ease: EASE.reveal }, 0)
+  tl.to(groups, { opacity: 1, y: 0, duration: 0.55, ease: EASE.reveal, stagger: { each: 0.05, from: 'start' } }, 0.06)
+  tl.to(top, { opacity: 1, y: 0, duration: 0.5, ease: EASE.reveal, stagger: 0.04 }, 0.12)
+  tl.add(() => { gsap.set([...brand, ...groups, ...top], { clearProps: 'transform' }) })
+  afterTwoFrames(() => tl.play(0))
+}
+
+/* ── 滑动玻璃块：导航选中、分段滑块共用 ── */
+export function slideThumb(thumb: HTMLElement | null, target: HTMLElement | null, axis: 'x' | 'y', instant = false) {
+  const parent = thumb?.offsetParent as HTMLElement | null
+  if (!thumb || !target || !parent) return
+  const pr = parent.getBoundingClientRect()
+  const tr = target.getBoundingClientRect()
+  const sx = parent.offsetWidth ? pr.width / parent.offsetWidth : 1
+  const sy = parent.offsetHeight ? pr.height / parent.offsetHeight : 1
+  const kx = sx > 0.01 ? sx : 1
+  const ky = sy > 0.01 ? sy : 1
+  const props = axis === 'y'
+    ? { y: (tr.top - pr.top) / ky - parent.clientTop + parent.scrollTop, height: tr.height / ky }
+    : { x: (tr.left - pr.left) / kx - parent.clientLeft + parent.scrollLeft, width: tr.width / kx }
+  if (instant || skipMotion()) { gsap.set(thumb, props); return }
+  gsap.to(thumb, { ...props, duration: DUR.slide, ease: EASE.glide, overwrite: true })
+}
+
+/* ── 浮层 ── */
+export function overlayEnter(el: Element, done: () => void, kind: 'modal' | 'drawer' | 'pop' = 'modal') {
+  const panel = el.querySelector('.modal, .drawer, .palette') ?? el
+  if (skipMotion()) return done()
+  const tl = gsap.timeline({ onComplete: done })
+  if (kind === 'pop') {
+    tl.fromTo(el, { opacity: 0, y: -6, scale: 0.98 }, { opacity: 1, y: 0, scale: 1, duration: 0.3, ease: EASE.reveal, clearProps: 'transform' })
+    return
+  }
+  tl.fromTo(el, { opacity: 0 }, { opacity: 1, duration: 0.2, ease: 'power1.out' }, 0)
+  if (kind === 'drawer') {
+    tl.fromTo(panel, { x: 36, opacity: 0 }, { x: 0, opacity: 1, duration: DUR.overlayIn + 0.1, ease: EASE.glide, clearProps: 'transform' }, 0)
+  } else {
+    tl.fromTo(panel, { y: 14, scale: 0.975, opacity: 0 }, { y: 0, scale: 1, opacity: 1, duration: DUR.overlayIn, ease: EASE.reveal, clearProps: 'transform,transformOrigin' }, 0.02)
+  }
+}
+
+export function overlayLeave(el: Element, done: () => void, kind: 'modal' | 'drawer' | 'pop' = 'modal') {
+  if (skipMotion()) return done()
+  const panel = el.querySelector('.modal, .drawer, .palette') ?? el
+  const tl = gsap.timeline({ onComplete: done })
+  if (kind === 'pop') { tl.to(el, { opacity: 0, y: -4, duration: 0.14, ease: EASE.exit }); return }
+  if (kind === 'drawer') tl.to(panel, { x: 24, duration: DUR.overlayOut, ease: EASE.exit }, 0)
+  else tl.to(panel, { scale: 0.94, opacity: 0, duration: DUR.overlayOut, ease: EASE.exit }, 0)
+  tl.to(el, { opacity: 0, duration: DUR.overlayOut, ease: EASE.exit }, 0)
+}
+
+/* ── 列表行按阅读序出现 ── */
+export function revealRows(rows: ArrayLike<Element>) {
+  if (skipMotion() || !rows.length) return
+  const list = Array.from(rows).slice(0, 14)
+  gsap.fromTo(list, { opacity: 0, y: 6 }, { opacity: 1, y: 0, duration: 0.5, ease: EASE.reveal, stagger: { each: 0.025, from: 'start' }, clearProps: 'opacity,transform' })
+}
+
+export function settlePop(el: Element | null) {
+  if (!el || skipMotion()) return
+  gsap.fromTo(el, { scale: 0.6 }, { scale: 1, duration: 0.42, ease: EASE.settle, clearProps: 'transform' })
+}
+
+export function typeOut(text: string, write: (value: string) => void, done?: () => void, speed = 42) {
+  if (skipMotion()) { write(text); done?.(); return () => {} }
+  let i = 0
+  write('')
+  const timer = window.setInterval(() => {
+    i += 1
+    write(text.slice(0, i))
+    if (i >= text.length) {
+      window.clearInterval(timer)
+      window.setTimeout(() => done?.(), 180)
+    }
+  }, speed)
+  return () => window.clearInterval(timer)
+}
+
+export function revealCascade(container: Element | null, selector = ':scope > *', gap = 0.075) {
+  if (!container || skipMotion()) return
+  const items = Array.from(container.querySelectorAll(selector)).slice(0, 18)
+  if (!items.length) return
+  gsap.fromTo(items, { opacity: 0, y: 10 }, {
+    opacity: 1, y: 0, duration: 0.56, ease: EASE.reveal, stagger: { each: gap, from: 'start' }, clearProps: 'opacity,transform', overwrite: 'auto',
+  })
+}
+
+export function motionSkipped() {
+  return skipMotion()
+}
+
+export { gsap }

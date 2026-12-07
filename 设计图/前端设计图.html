@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; font-family:"Microsoft YaHei","PingFang SC",sans-serif; }
+  body { background:#f0f2f5; display:flex; gap:24px; padding:24px; }
+  .frame { background:#fff; border-radius:12px; box-shadow:0 4px 20px rgba(0,0,0,.08); overflow:hidden; width:660px; height:980px; display:flex; flex-direction:column; }
+  .frame-title { background:#1f2d3d; color:#fff; font-size:13px; padding:8px 16px; letter-spacing:1px; }
+  .frame-title span { color:#8cc5ff; }
+  .app { display:flex; flex:1; }
+  .side { width:150px; background:#263445; color:#bfcbd9; font-size:13px; }
+  .side .logo { padding:16px; font-size:15px; color:#fff; font-weight:bold; border-bottom:1px solid #1f2d3d;}
+  .side .item { padding:11px 18px; cursor:pointer; }
+  .side .item.active { background:#3a8ee6; color:#fff; border-right:3px solid #ffd04b; }
+  .side .grp { padding:12px 18px 4px; font-size:11px; color:#6b7c8f; }
+  .main { flex:1; display:flex; flex-direction:column; background:#f7f8fa; }
+  .topbar { height:48px; background:#fff; border-bottom:1px solid #e6e8eb; display:flex; align-items:center; padding:0 16px; gap:10px; font-size:13px;}
+  .mode { background:#ecf5ff; color:#3a8ee6; border:1px solid #d9ecff; padding:3px 10px; border-radius:4px; font-size:12px;}
+  .chat { flex:1; padding:16px; overflow:hidden; display:flex; flex-direction:column; gap:14px;}
+  .msg { max-width:85%; font-size:13px; line-height:1.6; }
+  .msg.user { align-self:flex-end; background:#3a8ee6; color:#fff; padding:10px 14px; border-radius:10px 2px 10px 10px;}
+  .msg.bot { align-self:flex-start; }
+  .bubble { background:#fff; border:1px solid #e6e8eb; border-radius:2px 10px 10px 10px; padding:10px 14px; }
+  .factcard { background:#fff; border:1px solid #e6e8eb; border-left:4px solid #e6a23c; border-radius:2px 10px 10px 10px; padding:12px 14px; font-size:12.5px;}
+  .factcard .fc-head { font-weight:bold; color:#e6a23c; margin-bottom:8px; font-size:12px; letter-spacing:1px;}
+  .fc-row { display:flex; margin-bottom:5px; }
+  .fc-label { color:#909399; width:78px; flex-shrink:0;}
+  .fc-val { color:#303133; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:3px; font-size:11px; margin-right:5px;}
+  .tag.warn { background:#fdf6ec; color:#e6a23c; border:1px solid #faecd8;}
+  .tag.crit { background:#fef0f0; color:#f56c6c; border:1px solid #fde2e2;}
+  .tag.ok { background:#f0f9eb; color:#67c23a; border:1px solid #e1f3d8;}
+  .tag.info { background:#f4f4f5; color:#909399; }
+  .stream { background:#fff; border:1px dashed #dcdfe6; border-radius:2px 10px 10px 10px; padding:10px 14px; font-size:13px; color:#606266;}
+  .cursor { display:inline-block; width:7px; height:14px; background:#3a8ee6; vertical-align:middle; animation:blink 1s infinite;}
+  @keyframes blink {50%{opacity:0}}
+  .candidates { background:#f0f9eb; border:1px solid #e1f3d8; border-radius:8px; padding:10px 14px; font-size:12.5px;}
+  .cand { display:flex; align-items:center; gap:8px; padding:5px 0;}
+  .cand .no { width:20px; height:20px; background:#67c23a; color:#fff; border-radius:50%; text-align:center; line-height:20px; font-size:11px; flex-shrink:0;}
+  .cand .exp { color:#909399; font-size:11px; margin-left:auto;}
+  .cand-hint { color:#e6a23c; font-size:11px; margin-top:6px;}
+  .inputbar { background:#fff; border-top:1px solid #e6e8eb; padding:12px 16px; }
+  .inputbox { border:1px solid #dcdfe6; border-radius:8px; padding:10px 12px; font-size:13px; color:#c0c4cc; min-height:44px; display:flex; justify-content:space-between; align-items:center;}
+  .send { background:#3a8ee6; color:#fff; padding:6px 18px; border-radius:6px; font-size:13px;}
+  .sse-strip { background:#fffbe6; border-top:1px solid #ffe58f; color:#ad8b00; font-size:11px; padding:4px 16px; display:flex; justify-content:space-between;}
+  .detail { flex:1; background:#f7f8fa; overflow:hidden;}
+  .d-head { background:#fff; padding:14px 20px; border-bottom:1px solid #e6e8eb;}
+  .d-title { font-size:16px; font-weight:bold; color:#303133; display:flex; align-items:center; gap:10px;}
+  .status-pill { padding:2px 12px; border-radius:10px; font-size:12px; font-weight:normal;}
+  .pill-recovering { background:#fdf6ec; color:#e6a23c; border:1px solid #faecd8;}
+  .d-meta { font-size:12px; color:#909399; margin-top:8px; display:flex; gap:18px;}
+  .d-body { display:flex; gap:14px; padding:14px 20px;}
+  .d-left { flex:1.25; display:flex; flex-direction:column; gap:12px;}
+  .d-right { flex:1; display:flex; flex-direction:column; gap:12px;}
+  .card { background:#fff; border:1px solid #e6e8eb; border-radius:8px; padding:12px 14px;}
+  .card h4 { font-size:12.5px; color:#303133; margin-bottom:10px; border-left:3px solid #3a8ee6; padding-left:8px;}
+  .timeline { font-size:12px; }
+  .tl { display:flex; gap:10px; padding:4px 0; position:relative;}
+  .tl::before { content:""; position:absolute; left:57px; top:0; bottom:0; width:1px; background:#e6e8eb;}
+  .tl .t { width:48px; color:#909399; flex-shrink:0; background:#f7f8fa; position:relative; text-align:center; padding:1px 0;}
+  .tl .dot { width:8px; height:8px; border-radius:50%; margin:4px 0 0 0; flex-shrink:0; position:relative; z-index:1;}
+  .dot.red {background:#f56c6c} .dot.org{background:#e6a23c} .dot.blu{background:#3a8ee6} .dot.grn{background:#67c23a}
+  .tl .c { color:#303133;}
+  .tl .c small {color:#909399;}
+  .rc-row { font-size:12px; margin-bottom:8px;}
+  .rc-asset { font-weight:bold; color:#303133;}
+  .bar { height:6px; background:#f0f2f5; border-radius:3px; margin:4px 0; overflow:hidden;}
+  .bar i { display:block; height:100%; border-radius:3px;}
+  .rc-cause { background:#fef0f0; padding:8px 10px; border-radius:6px; font-size:12px; color:#f56c6c; margin-top:8px;}
+  .graph-box { background:#fbfdff; border:1px dashed #c6e2ff; border-radius:6px; height:118px; position:relative; overflow:hidden;}
+  .gnode { position:absolute; text-align:center; font-size:10.5px; color:#606266;}
+  .gnode .c { width:34px; height:34px; border-radius:50%; margin:0 auto 3px; display:flex; align-items:center; justify-content:center; color:#fff; font-size:10px;}
+  .gedge { position:absolute; height:1.5px; background:#b9d7f7; transform-origin:0 0;}
+  .missing { font-size:11.5px; color:#909399; margin-top:8px;}
+  .missing b { color:#e6a23c;}
+  .btn-row { display:flex; gap:6px; margin-top:10px; flex-wrap:wrap;}
+  .btn { padding:5px 12px; border-radius:5px; font-size:11.5px; white-space:nowrap;}
+  .btn.p { background:#3a8ee6; color:#fff;}
+  .btn.s { background:#fff; border:1px solid #dcdfe6; color:#606266;}
+  .btn.w { background:#e6a23c; color:#fff;}
+  .ticket { font-size:12px;}
+  .tk-row { display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px dashed #f0f2f5; color:#606266;}
+  .tk-row .st { color:#e6a23c;}
+  .review-tip { font-size:11px; color:#909399; margin-top:8px; background:#f4f4f5; padding:6px 8px; border-radius:4px;}
+</style>
+</head>
+<body>
+
+<div class="frame">
+  <div class="frame-title">页面 1 / 智能对话 <span>—— SSE 流式 · 事实卡先渲染 · 候选快照选择</span></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">智能运维助手</div>
+      <div class="item active">新建对话</div>
+      <div class="item">运维事件</div>
+      <div class="item">工单</div>
+      <div class="grp">系统配置</div>
+      <div class="item">用户权限</div>
+      <div class="grp">通用配置</div>
+      <div class="item">数据源</div>
+      <div class="item">探针</div>
+      <div class="item">图谱管理</div>
+      <div class="grp">业务配置</div>
+      <div class="item">规则构建</div>
+      <div class="item">知识库</div>
+      <div class="item">智能体发布</div>
+    </div>
+    <div class="main">
+      <div class="topbar">
+        <b>订单生产运维助手</b> <span class="mode">模式：根因分析 ▾</span>
+        <span style="margin-left:auto;color:#909399;font-size:12px;"> REL-20261130-000012 · v3 已发布</span>
+      </div>
+      <div class="chat">
+        <div class="msg user">看一下昨晚订单服务数据库连接告警的根因</div>
+        <div class="msg bot">
+          <div class="factcard">
+            <div class="fc-head">▣ 事实卡 · 后端直接渲染（evidence.ready）</div>
+            <div class="fc-row"><span class="fc-label">故障事件</span><span class="fc-val">INC-20261130-000143</span><span class="tag crit">HIGH</span><span class="tag warn">恢复确认中</span></div>
+            <div class="fc-row"><span class="fc-label">故障时间</span><span class="fc-val">11-30 22:00:14 ~ 22:07:03（UTC+8）</span></div>
+            <div class="fc-row"><span class="fc-label">故障资产</span><span class="fc-val">order-db-01（金仓主库）</span></div>
+            <div class="fc-row"><span class="fc-label">关键指标</span><span class="fc-val">db.connection_usage 峰值 <b style="color:#f56c6c">96.4%</b>（阈值 90，持续 5m42s）</span></div>
+            <div class="fc-row"><span class="fc-label">影响资产</span><span class="fc-val">订单服务 <span class="tag crit">已观测</span> 支付服务 <span class="tag crit">已观测</span> 库存服务 <span class="tag info">潜在</span></span></div>
+            <div class="fc-row"><span class="fc-label">规则版本</span><span class="fc-val">DB_CONNECTION_PRESSURE v2 · run RN-01J4F…8FQ2</span></div>
+          </div>
+        </div>
+        <div class="msg bot">
+          <div class="bubble" style="border-left:3px solid #67c23a;">
+            <b style="font-size:12px;color:#67c23a;">AI 解释（text.delta 流式，已校验）</b><br>
+            疑似根因：22:00 起订单库连接占用持续超阈，同时段订单、支付服务出现获取连接超时告警，拓扑依赖（DEPENDS_ON 反向 2 跳）支持该判断。建议核对连接池配置与慢事务……<span class="cursor"></span>
+          </div>
+        </div>
+        <div class="msg bot">
+          <div class="candidates">
+            <div style="font-weight:bold;color:#67c23a;font-size:12px;margin-bottom:4px;">◇ 请选择要继续分析的事件（candidate_set CS-001）</div>
+            <div class="cand"><span class="no">1</span> INC-20261130-000143 · 订单库连接压力 <span class="exp">严重度 HIGH</span></div>
+            <div class="cand"><span class="no">2</span> INC-20261130-000139 · 支付服务超时 <span class="exp">严重度 MEDIUM</span></div>
+            <div class="cand-hint">候选 8 分钟后过期，过期后需重新查询；选择按快照定位，不改变编号映射</div>
+          </div>
+        </div>
+      </div>
+      <div class="inputbar">
+        <div class="inputbox">输入消息，支持「选 1」按序号选择候选… <span class="send">发 送</span></div>
+      </div>
+      <div class="sse-strip"><span>SSE 已连接 · run RN-01J4F…8FQ2 · sequence 42</span><span>tool.completed: metric.query 320ms · knowledge.search 812ms</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="frame">
+  <div class="frame-title">页面 2 / 运维事件详情 <span>—— 状态机驱动 · 时间线 · 根因候选 · 工单闭环</span></div>
+  <div class="detail">
+    <div class="d-head">
+      <div class="d-title">INC-20261130-000143 订单数据库连接压力 <span class="status-pill pill-recovering">RECOVERING · 恢复确认中（剩 2m41s）</span></div>
+      <div class="d-meta">
+        <span>业务：订单</span><span>环境：生产</span><span>资产：order-db-01</span>
+        <span>图谱版本：BLD 01J4F…9K3P（发布于 11-05）</span><span>修订号 rev 8</span>
+      </div>
+    </div>
+    <div class="d-body">
+      <div class="d-left">
+        <div class="card">
+          <h4>事件时间线</h4>
+          <div class="timeline">
+            <div class="tl"><span class="t">22:00:14</span><span class="dot red"></span><span class="c">db_connections_high 告警触发（探针本地阈值）<br><small>deliver_id 合法 · 首次触发</small></span></div>
+            <div class="tl"><span class="t">22:01:02</span><span class="dot org"></span><span class="c">订单服务连接获取超时 <small>db_acquire_timeout ×1</small></span></div>
+            <div class="tl"><span class="t">22:02:47</span><span class="dot org"></span><span class="c">支付服务连接获取超时 <small>同拓扑簇 · 归并候选</small></span></div>
+            <div class="tl"><span class="t">22:03:10</span><span class="dot blu"></span><span class="c">规则命中 DB_CONNECTION_PRESSURE v2 → analysis_run #3</span></div>
+            <div class="tl"><span class="t">22:03:12</span><span class="dot blu"></span><span class="c">自动建单 TCK-20261130-000088（production_database_incident）</span></div>
+            <div class="tl"><span class="t">22:07:03</span><span class="dot grn"></span><span class="c">连接占用回落至 71% <small>恢复确认窗 300s 计时中…</small></span></div>
+          </div>
+        </div>
+        <div class="card">
+          <h4>传播链（当时拓扑 · DEPENDS_ON 反向 2 跳）</h4>
+          <div class="graph-box">
+            <div class="gnode" style="left:14px;top:42px;"><div class="c" style="background:#e6a23c;">DB</div>order-db-01</div>
+            <div class="gnode" style="left:150px;top:12px;"><div class="c" style="background:#f56c6c;">SVC</div>订单服务</div>
+            <div class="gnode" style="left:150px;top:72px;"><div class="c" style="background:#f56c6c;">SVC</div>支付服务</div>
+            <div class="gnode" style="left:280px;top:42px;"><div class="c" style="background:#909399;">SVC</div>库存服务</div>
+            <div class="gedge" style="left:52px;top:54px;width:78px;transform:rotate(-14deg);"></div>
+            <div class="gedge" style="left:52px;top:60px;width:78px;transform:rotate(13deg);"></div>
+            <div class="gedge" style="left:198px;top:54px;width:78px;transform:rotate(-1deg);"></div>
+            <div style="position:absolute;bottom:6px;right:10px;font-size:10px;color:#c0c4cc;">潜在影响 · 限深 2 · 按当时 build_id 取证</div>
+          </div>
+        </div>
+      </div>
+      <div class="d-right">
+        <div class="card">
+          <h4>根因候选（analysis_run v3 · 三值结论）</h4>
+          <div class="rc-row">
+            <span class="rc-asset">order-db-01</span> <span class="tag crit">疑似直接原因</span><span class="tag info">证据等级 medium</span>
+            <div class="bar"><i style="width:96%;background:#f56c6c;"></i></div>
+            <span style="font-size:11px;color:#909399;">connection_usage 96.4% · 覆盖率 0.94 · 必需证据 3/3</span>
+          </div>
+          <div class="rc-cause">⚠ 候选结论：疑似连接压力（suspected）——模型不输出准确率断言，等待人工复核登记实际根因</div>
+          <div class="missing"><b>缺失证据：</b>应用侧连接池等待时间（应用埋点未接入 → UNKNOWN）</div>
+        </div>
+        <div class="card">
+          <h4>工单</h4>
+          <div class="ticket">
+            <div class="tk-row"><span>TCK-20261130-000088 · 主单</span><span class="st">处理中</span></div>
+            <div class="tk-row"><span>外部工单 EMS-77213</span><span class="st" style="color:#67c23a;">EXTERNAL_OPEN · 已对账</span></div>
+            <div class="tk-row"><span>追加证据</span><span>APPEND:analysis_v3 ×1（去重生效）</span></div>
+          </div>
+          <div class="btn-row"><span class="btn p">提交人工复核</span><span class="btn w">登记实际根因</span><span class="btn s">证据回放</span></div>
+          <div class="review-tip">复核需填写：实际根因 / 依据 / 处置结果，提交时携带预期修订号 rev 8，冲突将提示重新加载</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

@@ -47,6 +47,25 @@ class MetricService:
         return md
 
     @staticmethod
+    def list_definitions(session: Any, *, enabled: bool | None = None) -> list[dict]:
+        """指标口径目录（下拉选择用；只读，不含 query_template 等内部字段）。"""
+        stmt = select(MetricDefinition).order_by(MetricDefinition.metric_id)
+        if enabled is not None:
+            stmt = stmt.where(MetricDefinition.enabled.is_(bool(enabled)))
+        rows = session.execute(stmt).scalars().all()
+        return [{
+            "metric_id": int(r.metric_id),
+            "name": r.name,
+            "display_name": r.display_name,
+            "unit": r.unit,
+            "sample_period_s": int(r.sample_period_s),
+            "source_type": r.source_type,
+            "aggregation": r.aggregation,
+            "missing_policy": r.missing_policy,
+            "enabled": bool(r.enabled),
+        } for r in rows]
+
+    @staticmethod
     def resolve_definition(session: Any, name: str) -> MetricDefinition:
         md = session.execute(
             select(MetricDefinition).where(MetricDefinition.name == name)

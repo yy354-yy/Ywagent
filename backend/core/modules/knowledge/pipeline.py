@@ -19,6 +19,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy import select, text
 
@@ -42,6 +43,115 @@ PARENT_MAX_TOKENS = 512
 CHILD_MAX_TOKENS = 128
 PARAGRAPH_RE = re.compile(r"\n\s*\n")
 MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+
+# ---- 分段配置（M3-04 增强：通用分段 / 父子分段） -------------------------------
+# 契约：document_version.parse_meta_json["chunk_config"]，上传时写入；
+# 未指定时沿用 M1 口径（父子分段，父段=章节全文，子段≤128）。
+CHUNK_MODE_GENERAL = "GENERAL"
+CHUNK_MODE_PARENT_CHILD = "PARENT_CHILD"
+CHUNK_MODES: tuple[str, ...] = (CHUNK_MODE_GENERAL, CHUNK_MODE_PARENT_CHILD)
+
+SEPARATOR_PRESETS: tuple[dict[str, str], ...] = (
+    {"value": "PARAGRAPH", "label": "按段落（空行）", "separator": "\n\n"},
+    {"value": "LINE", "label": "按换行", "separator": "\n"},
+    {"value": "SENTENCE", "label": "按句号", "separator": "。"},
+    {"value": "CUSTOM", "label": "自定义", "separator": ""},
+)
+
+DEFAULT_CHUNK_CONFIG: dict[str, Any] = {
+    "mode": CHUNK_MODE_PARENT_CHILD,
+    "separator_preset": "PARAGRAPH",
+    "separator": "\n\n",
+    "chunk_size": CHILD_MAX_TOKENS,
+    "overlap": 0,
+    "parent_size": PARENT_MAX_TOKENS,
+}
+
+_CHUNK_SIZE_MIN = 32
+_CHUNK_SIZE_MAX = 4096
+
+
+def chunk_options() -> dict[str, Any]:
+    """前端向导用的分段选项（模式说明 + 分隔符预设 + 默认值 + 约束）。"""
+    return {
+        "modes": [
+            {"value": CHUNK_MODE_GENERAL, "label": "通用分段",
+             "description": "按分隔符把全文切成等长片段，结构简单，适合短文档与问答语料"},
+            {"value": CHUNK_MODE_PARENT_CHILD, "label": "父子分段",
+             "description": "先按章节保留父段全文，再切子段用于检索，命中后回填父段上下文"},
+        ],
+        "separator_presets": [dict(item) for item in SEPARATOR_PRESETS],
+        "defaults": dict(DEFAULT_CHUNK_CONFIG),
+        "limits": {
+            "chunk_size_min": _CHUNK_SIZE_MIN, "chunk_size_max": _CHUNK_SIZE_MAX,
+            "overlap_max_ratio": 0.5, "separator_max_length": 8,
+        },
+    }
+
+
+def normalize_chunk_config(raw: Any) -> dict[str, Any]:
+    """校验并补默认值的分段配置；非法值抛 COMMON-0422（字段级提示）。"""
+    from backend.shared.common.errors import ApiError
+
+    cfg = dict(DEFAULT_CHUNK_CONFIG)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ApiError("COMMON-0422", details={
+                "field": "chunk_config", "reason": "must be object"})
+        cfg.update({k: v for k, v in raw.items() if v is not None})
+
+    mode = str(cfg.get("mode") or CHUNK_MODE_PARENT_CHILD).upper()
+    if mode not in CHUNK_MODES:
+        raise ApiError("COMMON-0422", details={
+            "field": "chunk_config.mode", "allowed": list(CHUNK_MODES)})
+
+    preset = str(cfg.get("separator_preset") or "PARAGRAPH").upper()
+    separators = {item["value"]: item["separator"] for item in SEPARATOR_PRESETS}
+    if preset not in separators:
+        raise ApiError("COMMON-0422", details={
+            "field": "chunk_config.separator_preset", "allowed": list(separators)})
+
+    separator = str(cfg.get("separator") or separators[preset])
+    if preset != "CUSTOM":
+        separator = separators[preset]
+    if not separator:
+        raise ApiError("COMMON-0422", details={
+            "field": "chunk_config.separator", "reason": "empty"})
+    if len(separator) > 8:
+        raise ApiError("COMMON-0422", details={
+            "field": "chunk_config.separator", "reason": "too_long", "max": 8})
+
+    def _int(name: str, default: int) -> int:
+        try:
+            return int(cfg.get(name, default))
+        except (TypeError, ValueError) as exc:
+            raise ApiError("COMMON-0422", details={
+                "field": f"chunk_config.{name}", "reason": "not_int"}) from exc
+
+    chunk_size = _int("chunk_size", DEFAULT_CHUNK_CONFIG["chunk_size"])
+    if not (_CHUNK_SIZE_MIN <= chunk_size <= _CHUNK_SIZE_MAX):
+        raise ApiError("COMMON-0422", details={
+            "field": "chunk_config.chunk_size",
+            "range": [_CHUNK_SIZE_MIN, _CHUNK_SIZE_MAX]})
+    parent_size = _int("parent_size", max(chunk_size, PARENT_MAX_TOKENS))
+    if not (_CHUNK_SIZE_MIN <= parent_size <= _CHUNK_SIZE_MAX * 8):
+        raise ApiError("COMMON-0422", details={
+            "field": "chunk_config.parent_size",
+            "range": [_CHUNK_SIZE_MIN, _CHUNK_SIZE_MAX * 8]})
+    overlap = _int("overlap", 0)
+    if overlap < 0 or overlap > chunk_size // 2:
+        raise ApiError("COMMON-0422", details={
+            "field": "chunk_config.overlap", "max": chunk_size // 2})
+
+    return {
+        "mode": mode,
+        "separator_preset": preset,
+        "separator": separator,
+        "chunk_size": chunk_size,
+        "overlap": overlap,
+        "parent_size": parent_size,
+    }
+
 
 
 # ---- 解析（方案 §7.1：md/txt 直读；pdf/docx/xlsx 按类型解析） -------------------
@@ -196,70 +306,114 @@ def _tokens(text_body: str) -> int:
     return max(1, len(text_body))
 
 
-def _split_by_paragraph(content: str, max_tokens: int) -> list[str]:
-    """按段落聚合切到 max_tokens 上限（不切断段落；单段超限再定长切）。"""
+def chunk_terms(content: str) -> list[tuple[str, str]]:
+    """chunk_term 词项：精确项（错误码/IP/版本号）+ jieba 分词 token。
+
+    供管道切分与「人工修改分段后重新索引」共用，保证两条路径口径一致。
+    """
+    from backend.core.infrastructure.search import extract_exact_terms, tokenize
+
+    seen: dict[str, str] = {}
+    for term, kind in extract_exact_terms(content):
+        seen[term] = kind
+    for tok in tokenize(content):
+        seen.setdefault(tok, "OTHER")
+    return list(seen.items())
+
+
+def estimate_token_count(content: str) -> int:
+    """与管道一致的字数口径（CJK 字符 ≈ 1 token 的确定性估算）。"""
+    return _tokens(content)
+
+
+def _split_text(content: str, max_tokens: int, separator: str = "\n\n",
+                overlap: int = 0) -> list[str]:
+    """按分隔符聚合切到 max_tokens 上限；单段超限再定长切（支持重叠）。"""
+    if not content.strip():
+        return []
+    parts = ([p.strip() for p in content.split(separator) if p.strip()]
+             if separator else [content.strip()])
+    overlap = max(0, min(int(overlap or 0), max_tokens // 2))
+    step = max(1, max_tokens - overlap)
     pieces: list[str] = []
     buf = ""
-    for para in (p.strip() for p in PARAGRAPH_RE.split(content) if p.strip()):
-        if _tokens(para) > max_tokens:  # 单段超限：定长切
+    for part in parts:
+        if len(part) > max_tokens:  # 单段超限：定长切（保留 overlap）
             if buf:
                 pieces.append(buf)
                 buf = ""
-            for i in range(0, _tokens(para), max_tokens):
-                pieces.append(para[i:i + max_tokens])
+            for i in range(0, len(part), step):
+                piece = part[i:i + max_tokens]
+                if piece:
+                    pieces.append(piece)
             continue
-        if _tokens(buf) + _tokens(para) > max_tokens and buf:
+        candidate = f"{buf}{separator}{part}" if buf else part
+        if len(candidate) <= max_tokens:
+            buf = candidate
+            continue
+        if buf:
             pieces.append(buf)
-            buf = para
-        else:
-            buf = f"{buf}\n{para}" if buf else para
+        buf = (f"{buf[-overlap:]}{separator}{part}" if overlap and buf else part)
+        while len(buf) > max_tokens:
+            pieces.append(buf[:max_tokens])
+            buf = buf[max_tokens - overlap:] if overlap else buf[max_tokens:]
     if buf:
         pieces.append(buf)
     return pieces
 
 
-def chunk_sections(sections: list[Section]) -> list[ChunkDraft]:
-    """按段落 + 最大 token 切父/子段（M1 简版口径，确定性）。
+def chunk_sections(sections: list[Section],
+                   config: dict[str, Any] | None = None) -> list[ChunkDraft]:
+    """按分段配置切块（默认兼容 M1 父子分段口径，确定性）。
 
-    章节整体 ≤ CHILD_MAX_TOKENS → 只落父段单块（parent_chunk_id 留空）；
-    超限章节 → 父段存章节全文，子段按段落边界切成 ≤ CHILD_MAX_TOKENS 挂父段。
+    - GENERAL：不分父子，按分隔符 + chunk_size 平铺切块；
+    - PARENT_CHILD：父段=章节全文（保留上下文），子段按分隔符切到 chunk_size，
+      章节本身不超过 chunk_size 时只落父段（parent_chunk_id 留空）。
 
     chunk_term 词项：精确项（错误码/IP/版本号，登记正则）+ jieba 分词 token
     （term_kind=OTHER，关键词通道 M1 简版倒排）。
     """
-    from backend.core.infrastructure.search import (
-        extract_exact_terms,
-        lexemes_text,
-        tokenize,
-    )
+    from backend.core.infrastructure.search import lexemes_text
+
+    cfg = normalize_chunk_config(config)
 
     def _terms(content: str) -> list[tuple[str, str]]:
-        seen: dict[str, str] = {}
-        for term, kind in extract_exact_terms(content):
-            seen[term] = kind
-        for tok in tokenize(content):
-            seen.setdefault(tok, "OTHER")
-        return list(seen.items())
+        return chunk_terms(content)
+
+    def _draft(text_body: str, sec: Section,
+               parent: ChunkDraft | None = None) -> ChunkDraft:
+        return ChunkDraft(
+            content=text_body, token_count=_tokens(text_body),
+            section_path=sec.section_path, page_no=sec.page_no,
+            parent=parent, terms=_terms(text_body),
+            lexemes=lexemes_text(text_body),
+        )
+
+    mode = cfg["mode"]
+    separator = cfg["separator"]
+    chunk_size = int(cfg["chunk_size"])
+    overlap = int(cfg["overlap"])
 
     drafts: list[ChunkDraft] = []
     for sec in sections:
-        parent = ChunkDraft(
-            content=sec.text, token_count=_tokens(sec.text),
-            section_path=sec.section_path, page_no=sec.page_no,
-            terms=_terms(sec.text),
-            lexemes=lexemes_text(sec.text),
-        )
-        drafts.append(parent)
-        if _tokens(sec.text) <= CHILD_MAX_TOKENS:
+        if not (sec.text or "").strip():
             continue
-        for piece in _split_by_paragraph(sec.text, CHILD_MAX_TOKENS):
-            drafts.append(ChunkDraft(
-                content=piece, token_count=_tokens(piece),
-                section_path=sec.section_path, page_no=sec.page_no,
-                parent=parent,
-                terms=_terms(piece),
-                lexemes=lexemes_text(piece),
-            ))
+        if mode == CHUNK_MODE_GENERAL:
+            for piece in _split_text(sec.text, chunk_size, separator, overlap):
+                drafts.append(_draft(piece, sec))
+            continue
+
+        parent = _draft(sec.text, sec)
+        drafts.append(parent)
+        if _tokens(sec.text) <= chunk_size:
+            continue
+        children = _split_text(sec.text, chunk_size, separator, overlap)
+        if len(children) <= 1:
+            continue
+        for piece in children:
+            if piece.strip() == sec.text.strip():
+                continue
+            drafts.append(_draft(piece, sec, parent=parent))
     return drafts
 
 
@@ -337,7 +491,7 @@ def process_document(
 
     # ---- chunk ----
     try:
-        drafts = chunk_sections(sections)
+        drafts = chunk_sections(sections, _load_chunk_config(doc_version_id))
         _write_chunks(doc_version_id, drafts)
     except ApiError as exc:
         _mark_failed(doc_version_id, "CHUNK", exc.code, str(exc.details or exc.message))
@@ -439,10 +593,31 @@ def _load_for_parse(doc_version_id: int) -> tuple[int, str, str]:
     return _run()
 
 
-def _load_object(minio_key: str) -> bytes:
-    from backend.core.infrastructure.minio import ArtifactStore
+def _load_chunk_config(doc_version_id: int) -> dict[str, Any]:
+    """读版本级分段配置（parse_meta_json.chunk_config），缺省走 M1 口径。"""
+    from backend.shared.persistence.base import transactional
 
-    return ArtifactStore().get_bytes(minio_key)
+    @transactional()
+    def _run() -> dict[str, Any]:
+        from backend.shared.persistence.base import current_session
+
+        row = current_session().execute(
+            text("SELECT parse_meta_json FROM document_version "
+                 "WHERE doc_version_id = :i"),
+            {"i": doc_version_id},
+        ).first()
+        if row is None:
+            raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
+        meta = row[0] if isinstance(row[0], dict) else {}
+        return normalize_chunk_config(meta.get("chunk_config"))
+
+    return _run()
+
+
+def _load_object(minio_key: str) -> bytes:
+    from backend.core.infrastructure.minio import read_original
+
+    return read_original(minio_key)
 
 
 def _write_chunks(doc_version_id: int, drafts: list[ChunkDraft]) -> None:

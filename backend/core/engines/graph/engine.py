@@ -47,13 +47,23 @@ class GraphEngine:
 
     def query_path(self, start_asset_id: int, rel_type: str, direction: str,
                    max_depth: int, *, build_id: int) -> dict:
-        """有参路径查询（build_id 必带；限深 ≤3、节点 ≤100、截断标注）。"""
+        """有参路径查询（build_id 必带；限深 ≤4、节点 ≤200、截断标注）。"""
         return self._adapter_or_default().query_path(
             start_asset_id, rel_type, direction, max_depth, build_id=build_id)
+
+    def query_path_between(self, from_asset_id: int, to_asset_id: int,
+                           rel_type: str, max_depth: int, *, build_id: int) -> dict:
+        """两资产间最短路径（path_between；build_id 必带、双向、限深 ≤4）。"""
+        return self._adapter_or_default().query_path_between(
+            from_asset_id, to_asset_id, rel_type, max_depth, build_id=build_id)
 
     def cleanup_build(self, build_id: int) -> dict:
         """批次清理（校验失败/中止/过期回收，build_id 不匹配即删）。"""
         return self._adapter_or_default().cleanup_build(build_id)
+
+    def read_build(self, build_id: int, limit: int = 500) -> dict:
+        """读取批次节点/边（拓扑浏览 Tab；只读、上限 500、截断标注）。"""
+        return self._adapter_or_default().read_build(build_id, limit=limit)
 
 
 __all__ = [

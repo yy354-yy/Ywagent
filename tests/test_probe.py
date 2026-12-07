@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import jwt
 import pytest
@@ -271,7 +271,7 @@ def test_probe_backfill_recovers_from_lost_ack(db, client, pending_probe, tmp_pa
     agent.client._http.close()
     agent.client._http = client
     try:
-        identity = agent.client.register(pending_probe["register_token"], "asset-test", "probe-host")
+        identity = agent.client.register(pending_probe["register_token"], "asset-test", _name())
         assert agent.client.token() == identity["identity_secret"]
         agent._emit([{"kind": "METRIC", "captured_at": utcnow().isoformat(), "payload": {"metric": 42}}])
         assert agent.buffer.pending_count() == 1
@@ -447,3 +447,186 @@ def test_admin_create_and_list(db, client):
     assert r2.status_code == 200
     ids = [row["probe_id"] for row in r2.json()["data"]]
     assert d["probe_id"] in ids
+
+
+# ------------------------------------------- M4-24 详情 / 上报明细 / 删除 ----
+
+
+def test_heartbeat_snapshot_whitelisted(db, client, probe):
+    """心跳带 load_summary → 详情可看最近快照；未知字段不落库。"""
+    pid, sec = probe["probe_id"], probe["identity_secret"]
+    body = {
+        **_hb(probe),
+        "load_summary": {
+            "host": "node-01", "cpu_percent": 12.5, "mem_percent": 40,
+            "disk_percent": 61.2, "disk_path": "/", "disk_inode_percent": 5.5,
+            "load_1m": 0.42, "net_sent_bytes": 1024, "net_recv_bytes": 2048,
+            "process_alive": {"agent": True, "nginx": False},
+            "identity_secret": "must-not-be-stored",
+        },
+    }
+    r = client.post("/probes/heartbeat", json=body, headers=_hdr(sec))
+    assert r.status_code == 200
+
+    detail = client.get(f"/probes/{pid}", headers=_admin_hdr()).json()["data"]
+    snap = detail["latest_snapshot"]
+    assert snap["host"] == "node-01"
+    assert snap["cpu_percent"] == 12.5
+    assert snap["process_alive"] == {"agent": True, "nginx": False}
+    assert "identity_secret" not in snap
+    assert detail["snapshot_at"]
+    assert detail["credential"]["identity_issued"] is True
+    assert detail["credential"]["has_pending_token"] is False
+
+
+def test_report_list_paging_and_kind_filter(db, client, probe):
+    pid, sec = probe["probe_id"], probe["identity_secret"]
+    r = client.post("/probes/reports",
+                    json={"probe_id": pid, "items": [_alert_item(9001), _alert_item(9002)]},
+                    headers=_hdr(sec))
+    assert r.status_code == 200
+
+    r2 = client.get(f"/probes/{pid}/reports?page=1&page_size=1", headers=_admin_hdr())
+    assert r2.status_code == 200
+    body = r2.json()
+    assert body["total"] == 2 and len(body["data"]) == 1
+    row = body["data"][0]
+    assert row["kind"] == "ALERT" and row["seq"] == 9002
+    assert row["payload"]["alert_type"] == "cpu_high"
+
+    r3 = client.get(f"/probes/{pid}/reports?kind=METRIC", headers=_admin_hdr())
+    assert r3.status_code == 200 and r3.json()["total"] == 0
+
+
+def test_delete_probe_requires_revoked(db, client, probe):
+    pid = probe["probe_id"]
+    r = client.delete(f"/probes/{pid}", headers=_admin_hdr())
+    assert r.status_code == 409
+    assert r.json()["code"] == "PROBE-1007"
+
+    assert client.post(f"/probes/{pid}/revoke", headers=_admin_hdr()).status_code == 200
+    r2 = client.delete(f"/probes/{pid}", headers=_admin_hdr())
+    assert r2.status_code == 200
+    data = r2.json()["data"]
+    assert data["status"] == "REVOKED"
+    assert data["deleted"]["credentials"] >= 1
+
+    assert db.execute(text("SELECT count(*) FROM probe WHERE probe_id=:p"),
+                      {"p": pid}).scalar() == 0
+    assert db.execute(text("SELECT count(*) FROM probe_credential WHERE probe_id=:p"),
+                      {"p": pid}).scalar() == 0
+    assert db.execute(
+        text("SELECT count(*) FROM audit_log WHERE subject_id=:s AND event_code='probe_deleted'"),
+        {"s": probe["public_id"]},
+    ).scalar() == 1
+    ids = [row["probe_id"] for row in
+           client.get("/probes", headers=_admin_hdr()).json()["data"]]
+    assert pid not in ids
+
+    # 未注册（待注册）也能直接删除，避免为清理误登记而先吊销
+    pending = client.post("/probes", headers=_admin_hdr(), json={"name": _name()})
+    pending_id = pending.json()["data"]["probe_id"]
+    r3 = client.delete(f"/probes/{pending_id}", headers=_admin_hdr())
+    assert r3.status_code == 200
+    assert r3.json()["data"]["deleted"]["credentials"] >= 1
+
+
+# ------------------------------------------- M4-25 准实时 / 有效期 / 多探针 ----
+
+def test_effective_status_offline_without_beat(db, client, probe):
+    """beat 停摆时库内仍是 ACTIVE，但列表按心跳年龄返回 effective_status=OFFLINE。"""
+    pid = probe["probe_id"]
+    db.execute(
+        text("UPDATE probe SET last_heartbeat_at = now() - interval '1 hour' WHERE probe_id=:p"),
+        {"p": pid},
+    )
+    db.commit()
+    rows = client.get("/probes", headers=_admin_hdr()).json()["data"]
+    row = next(r for r in rows if r["probe_id"] == pid)
+    assert row["status"] == "ACTIVE"
+    assert row["effective_status"] == "OFFLINE"
+    assert row["heartbeat_age_s"] >= 3000
+    assert row["offline_deadline_s"] >= 30
+
+    detail = client.get(f"/probes/{pid}", headers=_admin_hdr()).json()["data"]
+    assert detail["effective_status"] == "OFFLINE"
+
+
+def test_update_config_dispatched_by_heartbeat(db, client, probe):
+    """PATCH 周期 → 详情/心跳响应带新配置（探针据此热更新）。"""
+    pid = probe["probe_id"]
+    r = client.patch(f"/probes/{pid}", headers=_admin_hdr(),
+                     json={"report_period_s": 10, "heartbeat_period_s": 15})
+    assert r.status_code == 200
+    data = r.json()["data"]
+    assert data["report_period_s"] == 10 and data["heartbeat_period_s"] == 15
+
+    detail = client.get(f"/probes/{pid}", headers=_admin_hdr()).json()["data"]
+    assert detail["report_period_s"] == 10
+    assert detail["offline_deadline_s"] == 45  # 3 × max(10, 15)
+
+    hb = client.post("/probes/heartbeat", json=_hb(probe),
+                     headers=_hdr(probe["identity_secret"]))
+    assert hb.status_code == 200
+    assert hb.json()["data"]["config"] == {
+        "collect_interval_s": 10, "heartbeat_interval_s": 15}
+
+    # 越界直接 422，不会把探针逼成忙轮询
+    bad = client.patch(f"/probes/{pid}", headers=_admin_hdr(),
+                       json={"report_period_s": 1})
+    assert bad.status_code == 422
+
+    assert db.execute(
+        text("SELECT count(*) FROM audit_log WHERE subject_id=:s "
+             "AND event_code='probe_config_updated'"),
+        {"s": probe["public_id"]},
+    ).scalar() == 1
+
+
+def _ttl_seconds(value) -> float:
+    """响应里的 expires_at（ISO 字符串或 datetime）→ 距现在的秒数。"""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return (value - utcnow()).total_seconds()
+
+
+def test_register_token_ttl_configurable(db, client):
+    """登记与重签都支持有效期；过期时间随参数变化。"""
+    created = client.post("/probes", headers=_admin_hdr(),
+                          json={"name": _name(), "token_ttl_s": 3600}).json()["data"]
+    assert 3500 <= _ttl_seconds(created["expires_at"]) <= 3700
+
+    # 消费前重签成 7 天：旧凭证作废，新凭证按新有效期
+    pid = created["probe_id"]
+    resigned = client.post(f"/probes/{pid}/register-token", headers=_admin_hdr(),
+                           json={"token_ttl_s": 604800}).json()["data"]
+    assert 604700 <= _ttl_seconds(resigned["expires_at"]) <= 604900
+    assert resigned["register_token"] != created["register_token"]
+
+    # 不传 body 仍兼容默认 24 小时
+    created2 = client.post("/probes", headers=_admin_hdr(),
+                           json={"name": _name()}).json()["data"]
+    assert 86300 <= _ttl_seconds(created2["expires_at"]) <= 86500
+
+
+def test_same_host_allows_multiple_probes(db, client):
+    """同一台服务器允许多个探针：注册不再顶替同 IP + 同主机名的旧记录。"""
+    host = _name()
+    first = client.post("/probes", headers=_admin_hdr(),
+                        json={"name": _name(), "host_ip": "10.9.9.9"}).json()["data"]
+    second = client.post("/probes", headers=_admin_hdr(),
+                         json={"name": _name(), "host_ip": "10.9.9.9"}).json()["data"]
+
+    info = {"host_identifier": host, "host_ip": "10.9.9.9",
+            "arch": "x86_64", "agent_version": "1.0.0"}
+    r1 = client.post("/probes/register",
+                     json={"register_token": first["register_token"], "host_info": info})
+    r2 = client.post("/probes/register",
+                     json={"register_token": second["register_token"], "host_info": info})
+    assert r1.status_code == 200 and r2.status_code == 200
+
+    rows = client.get("/probes", headers=_admin_hdr()).json()["data"]
+    by_id = {r["probe_id"]: r for r in rows}
+    assert by_id[first["probe_id"]]["status"] == "ACTIVE"
+    assert by_id[second["probe_id"]]["status"] == "ACTIVE"
+    assert by_id[first["probe_id"]]["effective_status"] == "ACTIVE"

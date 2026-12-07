@@ -17,10 +17,10 @@ import pytest
 from sqlalchemy import text
 
 # 真实基础设施默认值（get_settings 进程级缓存前注入；minio/milvus 客户端 env 直读）
-os.environ.setdefault("OPS_MINIO_ENDPOINT", "http://127.0.0.1:19000")
+os.environ.setdefault("OPS_MINIO_ENDPOINT", "http://192.168.27.129:19000")
 os.environ.setdefault("OPS_MINIO_ACCESS_KEY", "ywops")
-os.environ.setdefault("OPS_MINIO_SECRET_KEY", "local-test-minio")
-os.environ.setdefault("OPS_MILVUS_URI", "http://127.0.0.1:19530")
+os.environ.setdefault("OPS_MINIO_SECRET_KEY", "ywops-minio-2026")
+os.environ.setdefault("OPS_MILVUS_URI", "http://192.168.27.129:19530")
 
 pytestmark = pytest.mark.usefixtures("kingbase_engine")
 
@@ -68,16 +68,16 @@ def _cleanup_kn(kingbase_engine, _cleanup_state):
         except Exception:  # noqa: BLE001 — Milvus 不可达时跳过集合清理
             pass
     stmts = [
-        "DELETE FROM outbox WHERE purpose = 'VECTOR_PURGE' AND (payload_json::text LIKE '%TESTKN%' OR operation_key IN (SELECT 'VECTOR_PURGE:' || doc_version_id::text FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn'))",
-        "DELETE FROM chunk_term WHERE chunk_id IN (SELECT chunk_id FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn'))",
-        "DELETE FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn')",
-        "DELETE FROM knowledge_set_member WHERE ks_id IN (SELECT ks_id FROM knowledge_set WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn') OR document_version_id IN (SELECT doc_version_id FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn')",
-        "DELETE FROM document_version WHERE public_id LIKE 'TESTKN%' OR document_id IN (SELECT doc_id FROM knowledge_document WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn') OR created_by = 'pytest-m2kn'",
-        "DELETE FROM knowledge_set WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn'",
-        "DELETE FROM knowledge_document WHERE public_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn'",
+        "DELETE FROM audit_log WHERE subject_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op') OR (event_code = 'knowledge_deprecate' AND object_id IN (SELECT doc_version_id::text FROM document_version WHERE public_id LIKE 'TESTKN%'))",
+        "DELETE FROM outbox WHERE purpose = 'VECTOR_PURGE' AND (payload_json::text LIKE '%TESTKN%' OR operation_key IN (SELECT 'VECTOR_PURGE:' || doc_version_id::text FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op')))",
+        "DELETE FROM chunk_term WHERE chunk_id IN (SELECT chunk_id FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op')))",
+        "DELETE FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op'))",
+        "DELETE FROM knowledge_set_member WHERE ks_id IN (SELECT ks_id FROM knowledge_set WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op')) OR document_version_id IN (SELECT doc_version_id FROM document_version WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op'))",
+        "DELETE FROM document_version WHERE public_id LIKE 'TESTKN%' OR document_id IN (SELECT doc_id FROM knowledge_document WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op')) OR created_by IN ('pytest-m2kn', 'TESTKN-op')",
+        "DELETE FROM knowledge_set WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op')",
+        "DELETE FROM knowledge_document WHERE public_id LIKE 'TESTKN%' OR created_by IN ('pytest-m2kn', 'TESTKN-op')",
         "DELETE FROM job_attempt WHERE job_id IN (SELECT job_id FROM job WHERE business_key LIKE 'knowledge:%' OR idempotency_key LIKE 'document.process:%')",
         "DELETE FROM job WHERE business_key LIKE 'knowledge:%' OR idempotency_key LIKE 'document.process:%'",
-        "DELETE FROM audit_log WHERE subject_id LIKE 'TESTKN%' OR created_by = 'pytest-m2kn' OR (event_code = 'knowledge_deprecate' AND object_id IN (SELECT doc_version_id::text FROM document_version WHERE public_id LIKE 'TESTKN%'))",
         "DELETE FROM biz_no_seq WHERE prefix = 'KN'",
     ]
     with kingbase_engine.begin() as conn:
@@ -552,3 +552,27 @@ def test_rest_smoke(client, sessionmaker_, collection) -> None:
         assert resp.json()["code"] == "KN-1003"
     finally:
         s.close()
+
+
+# ---- 相关性闸门：无词面命中且向量分低 → 不返回引用（纯函数，不依赖库） ---------
+def test_low_relevance_gate() -> None:
+    from backend.core.engines.retrieval.engine import ChannelHit
+    from backend.core.modules.knowledge.search import low_relevance
+
+    weak = [ChannelHit(chunk_id=1, version_id=1, rank=1, score=0.39)]
+    strong = [ChannelHit(chunk_id=2, version_id=1, rank=1, score=0.52)]
+
+    # 无精确/关键词命中 + 向量 0.39 < 0.40 → 过滤
+    skip, best = low_relevance([], [], weak, 0.4)
+    assert skip is True
+    assert best == 0.39
+    # 阈值放低到 0.30 → 保留
+    assert low_relevance([], [], weak, 0.3)[0] is False
+    # 有精确命中的错误码 → 不看向量分，保留
+    assert low_relevance([ChannelHit(chunk_id=3, version_id=1, rank=1, score=3.0)],
+                         [], weak, 0.4)[0] is False
+    # 有关键词命中 → 保留
+    assert low_relevance([], [ChannelHit(chunk_id=4, version_id=1, rank=1, score=1.0)],
+                         weak, 0.4)[0] is False
+    # 向量足够强 → 保留
+    assert low_relevance([], [], strong, 0.4)[0] is False

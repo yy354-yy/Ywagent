@@ -169,6 +169,56 @@ def test_submit_idempotent_and_after_commit(db, monkeypatch):
     assert jid3 != jid1
 
 
+def test_submit_requeue_resets_retrying_job(db, monkeypatch):
+    """用户点「重试」时 job 仍停在 RETRYING：requeue 必须清退避/租约并重新投递。"""
+    from datetime import timedelta
+
+    engine = TaskEngine(db)
+    key = _k()
+    sent: list[tuple] = []
+    monkeypatch.setattr(
+        "backend.core.engines.task.engine._wake_celery",
+        lambda task_type, job_id, queue: sent.append((task_type, job_id, queue)),
+    )
+    jid = engine.submit("unit.test", "bk-requeue", {"a": 1}, key, queue="q.task")
+    db.commit()
+    engine.fire_post_commit(db)
+    _set(db, jid, status=RETRYING,
+         next_retry_at=utcnow() + timedelta(hours=1),
+         lease_owner="dead-worker",
+         lease_until=utcnow() + timedelta(hours=1))
+
+    same = TaskEngine(db).submit("unit.test", "bk-requeue", {"a": 1}, key,
+                                 queue="q.task", requeue=True)
+    db.commit()
+    assert same == jid, "同键重提应复用原 job"
+    row = _get(db, jid)
+    assert row["status"] == PENDING
+    assert row["next_retry_at"] is None
+    assert row["lease_owner"] is None and row["lease_until"] is None
+
+    TaskEngine.fire_post_commit(db)
+    assert sent and sent[-1][1] == jid, "requeue 后必须重新投递"
+
+
+def test_submit_requeue_does_not_touch_running_job(db, monkeypatch):
+    """RUNNING 说明 worker 正在执行，requeue 不得抢走（避免双跑）。"""
+    engine = TaskEngine(db)
+    key = _k()
+    monkeypatch.setattr(
+        "backend.core.engines.task.engine._wake_celery",
+        lambda task_type, job_id, queue: None,
+    )
+    jid = engine.submit("unit.test", "bk-run", {"a": 1}, key, queue="q.task")
+    db.commit()
+    _set(db, jid, status=RUNNING, execution_token=1, lease_owner="w1")
+    same = TaskEngine(db).submit("unit.test", "bk-run", {"a": 1}, key,
+                                 queue="q.task", requeue=True)
+    db.commit()
+    assert same == jid
+    assert _get(db, jid)["status"] == RUNNING
+
+
 # ---------------------------------------------------------------------------
 # heartbeat / guarded_write
 # ---------------------------------------------------------------------------

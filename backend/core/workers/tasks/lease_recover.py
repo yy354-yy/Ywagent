@@ -1,4 +1,4 @@
-"""job.lease_recover（beat，06 §13.10）：扫 RUNNING 且 lease_until < now()。
+﻿"""job.lease_recover（beat，06 §13.10）：扫 RUNNING 且 lease_until < now()。
 
 三分支（06 §13.1 租约回收）：
 - 无副作用且有预算 → PENDING（清租约，交 pending_rescan 重投）；

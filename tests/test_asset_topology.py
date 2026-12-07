@@ -81,7 +81,7 @@ def neo4j_adapter():
     adapter = GraphAdapter()
     # 任务卡口径：批次标记预清理（历史遗留标记）
     with GraphDatabase.driver(
-        adapter._uri, auth=(adapter._user, adapter._password)  # noqa: SLF001
+        adapter._uri, auth=(adapter._user, adapter._password)
     ) as driver:
         driver.execute_query("MATCH (n {build_id: 'TESTAS'}) DETACH DELETE n")
     yield adapter
@@ -114,7 +114,7 @@ def _neo4j_batch_cleanup(neo4j_adapter):
 @pytest.fixture(autouse=True)
 def _admin_resolver():
     """注入权威权限解析器：topology:read/publish + asset:manage。"""
-    def _resolver(claims):  # noqa: ANN001, ANN202
+    def _resolver(claims):
         return perm_cache.PermSnapshot(
             user_id=int(claims.get("user_id", 0)),
             perm_version=int(claims.get("perm_version", 0)),
@@ -131,9 +131,8 @@ def _admin_resolver():
 def _admin_client() -> TestClient:
     from fastapi import FastAPI
 
-    from backend.settings import get_settings
-
     from backend.core.api.v1.topology import router as topology_router
+    from backend.settings import get_settings
 
     cfg = get_settings()
     now = int(time.time())
@@ -147,7 +146,7 @@ def _admin_client() -> TestClient:
     app.include_router(topology_router, prefix="/api/v1")
 
     @app.exception_handler(ApiError)
-    async def _handler(request, exc):  # noqa: ANN001, ANN202
+    async def _handler(request, exc):
         from fastapi.responses import JSONResponse
 
         return JSONResponse(status_code=exc.status_code, content=exc.envelope())
@@ -335,9 +334,14 @@ def test_query_path_depth_limit_and_truncation(neo4j_adapter) -> None:
     assert ids["C"] in reached and ids["B"] in reached and ids["A"] not in reached
 
     r5 = neo4j_adapter.query_path(ids["D"], "DEPENDS_ON", "in", 5, build_id=build_id)
-    assert r5["max_depth"] == QUERY_MAX_DEPTH  # 限深 ≤3
+    assert r5["max_depth"] == QUERY_MAX_DEPTH  # 限深 ≤4
     assert r5["truncated"] is True
     assert r5["coverage_note"]
+
+    between = neo4j_adapter.query_path_between(
+        ids["D"], ids["A"], "DEPENDS_ON", 4, build_id=build_id)
+    assert between["max_depth"] == 4 and between["paths"]
+    assert {n["asset_id"] for n in between["paths"][0]["nodes"]} == set(ids.values())
 
     with pytest.raises(ApiError) as ei:
         neo4j_adapter.query_path(ids["D"], "HACKS", "in", 2, build_id=build_id)
@@ -428,7 +432,7 @@ def test_topology_api_endpoints(neo4j_adapter, sessionmaker_) -> None:
 
 
 def test_topology_api_permission_denied() -> None:
-    def _resolver(claims):  # noqa: ANN001, ANN202
+    def _resolver(claims):
         return perm_cache.PermSnapshot(
             user_id=int(claims.get("user_id", 0)),
             perm_version=int(claims.get("perm_version", 0)),

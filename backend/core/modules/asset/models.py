@@ -44,6 +44,11 @@ class Asset(AssetBase):
     managed_by: Mapped[str | None] = mapped_column(String(128))
     located_in: Mapped[str | None] = mapped_column(String(128))
     build_id: Mapped[int | None] = mapped_column(BigInteger)   # 当前图谱批次引用
+    # M4-27 自动发现：来源渠道 / 最近发现时间 / 采集属性 / 人工锁定字段
+    origin: Mapped[str | None] = mapped_column(String(32))      # PROBE/DATASOURCE/ALERT/CMDB/MANUAL
+    last_seen_at: Mapped[datetime | None] = mapped_column()
+    attrs_json: Mapped[dict | None] = mapped_column(JSON)
+    locked_fields_json: Mapped[list | None] = mapped_column(JSON)
     revision: Mapped[int] = mapped_column(BigInteger, default=1)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     created_by: Mapped[str] = mapped_column(default="system")

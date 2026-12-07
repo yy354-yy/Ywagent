@@ -10,7 +10,7 @@ import { getToken, makeRequestId } from '@/api/client'
 import type { SseEvent, SseEventType } from '@/api/types'
 import { buildMockSseEvents, MOCK_RUN_ID } from '@/api/mock'
 
-const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'true').toLowerCase() !== 'false'
+const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true'
 /** mock 断线演示：第 N 个事件后人为中断（0/未设 = 不断线） */
 const MOCK_DROP_AT = Number.parseInt(import.meta.env.VITE_SSE_MOCK_DROP ?? '0', 10) || 0
 
@@ -28,6 +28,8 @@ export interface SseOptions {
   lastEventId?: number
   /** 最大重连次数 */
   maxRetries?: number
+  /** 连接状态回调：connecting/open/retrying/closed，用于界面提示 */
+  onStatus?: (state: SseConnectionState) => void
 }
 
 export type ResumeHint =
@@ -35,9 +37,13 @@ export type ResumeHint =
   | 'ALREADY_COMPLETED' // 直接重播缓冲后关闭
   | 'STILL_RUNNING' // 携带 Last-Event-ID 重连续播
 
+export type SseConnectionState = 'connecting' | 'open' | 'retrying' | 'closed'
+
 export interface SseHandle {
   close: () => void
   done: Promise<void>
+  /** 已收到的最大 sequence（用于手动“继续接收”时作 Last-Event-ID） */
+  cursor: () => number | undefined
 }
 
 /** 按行增量解析 SSE 文本 → 事件（id 行即 sequence，单调递增） */
@@ -104,7 +110,7 @@ export function subscribeSse(
   onEvent: (ev: SseEvent) => void,
   onError?: (err: unknown) => void,
 ): SseHandle {
-  const { url, body, signal, onResumeNeeded, lastEventId, maxRetries = 3 } = options
+  const { url, body, signal, onResumeNeeded, lastEventId, maxRetries = 3, onStatus } = options
   const controller = new AbortController()
   if (signal) {
     if (signal.aborted) controller.abort()
@@ -127,10 +133,12 @@ export function subscribeSse(
   }
 
   const done = (async () => {
+    onStatus?.('connecting')
     if (USE_MOCK) {
       // mock：按 sequence 间隔推演；VITE_SSE_MOCK_DROP 模拟断线后带 Last-Event-ID 重入
       const all = buildMockSseEvents()
       let resumeFrom = lastEventId
+      onStatus?.('open')
       for (;;) {
         let dropped = false
         let emitted = 0
@@ -144,13 +152,24 @@ export function subscribeSse(
           await sleep(120)
           dispatch(ev)
           emitted++
-          if (TERMINAL_EVENTS.has(ev.event)) return
+          if (TERMINAL_EVENTS.has(ev.event)) {
+            onStatus?.('closed')
+            return
+          }
         }
-        if (!dropped || closed || controller.signal.aborted) return
+        if (!dropped || closed || controller.signal.aborted) {
+          onStatus?.('closed')
+          return
+        }
         // 模拟断线：退避后携带 Last-Event-ID 续传
-        if (++retried > maxRetries) return
+        if (++retried > maxRetries) {
+          onStatus?.('closed')
+          return
+        }
+        onStatus?.('retrying')
         await sleep(backoff(retried))
         resumeFrom = cursorOf()
+        onStatus?.('open')
       }
     }
 
@@ -171,6 +190,7 @@ export function subscribeSse(
           signal: controller.signal,
         })
         if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`)
+        onStatus?.('open')
 
         const reader = res.body.getReader()
         const decoder = new TextDecoder()
@@ -189,18 +209,35 @@ export function subscribeSse(
           if (terminated) break
         }
 
-        if (closed || controller.signal.aborted) return
-        if (terminated) return // 正常终态：不再重连
+        if (closed || controller.signal.aborted) {
+          onStatus?.('closed')
+          return
+        }
+        if (terminated) {
+          onStatus?.('closed')
+          return // 正常终态：不再重连
+        }
         // 服务端断流且未收到终态 → STILL_RUNNING，携带 Last-Event-ID 续传
         onResumeNeeded?.('STILL_RUNNING')
-        if (++retried > maxRetries) return
+        if (++retried > maxRetries) {
+          onStatus?.('closed')
+          return
+        }
         cursor = cursorOf() ?? cursor
+        onStatus?.('retrying')
         await sleep(backoff(retried))
       } catch (err) {
-        if (controller.signal.aborted || closed) return
+        if (controller.signal.aborted || closed) {
+          onStatus?.('closed')
+          return
+        }
         onError?.(err)
-        if (++retried > maxRetries) return
+        if (++retried > maxRetries) {
+          onStatus?.('closed')
+          return
+        }
         cursor = cursorOf() ?? cursor
+        onStatus?.('retrying')
         await sleep(backoff(retried))
       }
     }
@@ -212,6 +249,7 @@ export function subscribeSse(
       controller.abort()
     },
     done,
+    cursor: cursorOf,
   }
 }
 

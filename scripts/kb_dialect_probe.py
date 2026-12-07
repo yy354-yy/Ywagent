@@ -3,7 +3,7 @@ import psycopg2  # noqa: F401  （方言依赖预检）
 import backend.shared.persistence.dialects.kingbase.dialect  # noqa: F401  触发 registry 注册
 from sqlalchemy import create_engine, text
 
-DSN = "kingbase+psycopg2://ywops:local-test-kingbase@127.0.0.1:54321/yw_agent"
+DSN = "kingbase+psycopg2://ywops:ywops-kingbase-2026@192.168.27.129:54321/yw_agent"
 eng = create_engine(DSN, future=True)
 with eng.begin() as conn:
     conn.execute(text("DROP TABLE IF EXISTS _kb_dialect_probe"))

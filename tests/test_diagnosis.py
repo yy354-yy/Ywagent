@@ -410,9 +410,9 @@ def test_replay_requires_saved_evidence(db, incident, rule_version) -> None:
 # ---------------------------------------------------------------- 大对象 MinIO
 
 def test_big_object_to_minio(db, incident, monkeypatch) -> None:
-    monkeypatch.setenv("OPS_MINIO_ENDPOINT", "127.0.0.1:19000")
+    monkeypatch.setenv("OPS_MINIO_ENDPOINT", "192.168.27.129:19000")
     monkeypatch.setenv("OPS_MINIO_ACCESS_KEY", "ywops")
-    monkeypatch.setenv("OPS_MINIO_SECRET_KEY", "local-test-minio")
+    monkeypatch.setenv("OPS_MINIO_SECRET_KEY", "ywops-minio-2026")
     monkeypatch.setenv("OPS_MINIO_BUCKET", "ops-artifacts")
     try:
         from backend.core.infrastructure.minio.client import ArtifactStore

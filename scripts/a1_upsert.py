@@ -1,6 +1,6 @@
 import psycopg2
-c = psycopg2.connect(host="127.0.0.1", port=54321, user="ywops",
-                     password="local-test-kingbase", dbname="yw_agent")
+c = psycopg2.connect(host="192.168.27.129", port=54321, user="ywops",
+                     password="ywops-kingbase-2026", dbname="yw_agent")
 c.autocommit = True
 cur = c.cursor()
 cur.execute("CREATE TABLE _a1_up(k TEXT PRIMARY KEY, v INT)")

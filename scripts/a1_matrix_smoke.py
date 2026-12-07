@@ -1,8 +1,8 @@
 """金仓 A.1 矩阵冒烟：IDENTITY / JSONB / UPSERT / 部分唯一索引 / 表达式索引"""
 import psycopg2
 
-c = psycopg2.connect(host="127.0.0.1", port=54321, user="ywops",
-                     password="local-test-kingbase", dbname="yw_agent", connect_timeout=10)
+c = psycopg2.connect(host="192.168.27.129", port=54321, user="ywops",
+                     password="ywops-kingbase-2026", dbname="yw_agent", connect_timeout=10)
 c.autocommit = True
 cur = c.cursor()
 ok, fail = [], []

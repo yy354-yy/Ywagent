@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from backend.core.engines.task.engine import TaskEngine
 from backend.core.modules.diagnosis.fingerprint import (
@@ -179,6 +179,16 @@ class DiagnosisService:
         }
 
     @staticmethod
+    def count_rule_runs(session: Any, rule_version_id: int) -> int:
+        """规则版本被诊断分析引用的次数（规则删除守卫用）。"""
+        from backend.core.modules.diagnosis.models import AnalysisRun
+
+        return int(session.execute(
+            select(func.count()).select_from(AnalysisRun).where(
+                AnalysisRun.rule_version_id == int(rule_version_id))
+        ).scalar_one() or 0)
+
+    @staticmethod
     def _find_active_run(session: Any, fp: str) -> Any:
         return session.execute(
             select(AnalysisRun).where(AnalysisRun.active_key == fp)
@@ -265,7 +275,7 @@ class DiagnosisService:
         if run is None:
             raise ApiError("DG-1001", details={"run_id": run_id})
         inc = session.execute(
-            text("SELECT public_id, biz_no, status, first_alert_at "
+            text("SELECT public_id, biz_no, status, title, first_alert_at "
                  "FROM public.incident WHERE incident_id = :iid"),
             {"iid": run.incident_id},
         ).mappings().first()
@@ -299,6 +309,7 @@ class DiagnosisService:
                 "incident": {
                     "id": inc["public_id"] if inc else None,
                     "biz_no": inc["biz_no"] if inc else None,
+                    "title": inc["title"] if inc else None,
                     "status": inc["status"] if inc else None,
                     "occurred_at": inc["first_alert_at"].isoformat()
                     if inc and inc["first_alert_at"] else None,
@@ -319,7 +330,15 @@ class DiagnosisService:
                 "impact": run.impact_json
                 or {"observed": [], "potential": [], "confirmed_no": [], "unknown": []},
                 "metrics": metrics,
-                "tickets": [dict(r) for r in tickets],
+                # 07 §3：tickets 用业务编号 no；保留 biz_no/public_id 供既有读取方。
+                "tickets": [
+                    {
+                        "no": r["biz_no"], "status": r["status"], "biz_no": r["biz_no"],
+                        "public_id": r["public_id"], "purpose": r["purpose"],
+                        "target_code": r["target_code"],
+                    }
+                    for r in tickets
+                ],
                 "intents": result.get("intents", []),
                 "meta": {
                     "rule_version_id": run.rule_version_id,
@@ -348,6 +367,7 @@ class DiagnosisService:
         window = _parse_window(new_window) if new_window else _parse_window(run.metric_window_json or {})
         port = self._snapshot_port(snapshot)
         result = self._evaluate_with_port({"body": rv["body"]}, port, window)
+        topo = self._topology_with_port(rv["body"], port, window)
 
         # 与原结论差异（per-path 对照 conditions_json）
         original_details = {d["path"]: d.get("verdict") for d in (run.conditions_json or [])}
@@ -372,6 +392,8 @@ class DiagnosisService:
                 {"source": m["source"], "reason": m["reason"]}
                 for m in result["missing_evidence"]
             ],
+            # 拓扑证据同样只读已存快照（无该声明 → path/missing 均为 None）
+            "topology": {"path": topo.get("path"), "missing": topo.get("missing")},
             "note": "指标历史被清理/快照缺失 → UNKNOWN + 缺失标注（02 §6.4 用例 5）",
         }
 
@@ -393,6 +415,12 @@ class DiagnosisService:
         from backend.core.engines.rule.evaluator import Evaluator
 
         return Evaluator().evaluate(body, port, window)
+
+    @staticmethod
+    def _topology_with_port(body: dict, port: Any, window: dict) -> dict:
+        from backend.core.engines.rule.evaluator import Evaluator
+
+        return Evaluator().topology_evidence(body, port, window)
 
     @staticmethod
     def _verdict_from_replay(result: dict) -> str:

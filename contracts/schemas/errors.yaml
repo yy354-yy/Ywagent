@@ -33,6 +33,7 @@ codes:
   PROBE-1006: {http: 401, name: probe_identity_invalid, message: 探针身份凭证无效或已吊销}
   PROBE-1004: {http: 409, name: seq_content_mismatch, message: 同序号内容不一致}
   PROBE-1005: {http: 400, name: batch_invalid, message: 补传批次校验失败}
+  PROBE-1007: {http: 409, name: probe_delete_not_allowed, message: 仅未注册或已吊销的探针可删除；在线、离线或升级中的探针请先吊销}
 
   INC-1003: {http: 422, name: split_merge_invalid, message: 拆分或合并约束不满足}
   INC-1004: {http: 409, name: incident_state_not_allowed, message: 当前事件状态不允许该操作，事件已合并（只读）或迁移守卫不满足}

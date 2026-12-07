@@ -2,8 +2,8 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 
-// /api 代理目标：后端本机 http://localhost:8117；在 127.0.0.1 时设
-// VITE_API_TARGET=http://127.0.0.1:8117（见 env.example）
+// /api 代理目标：后端本机 http://localhost:8117；在 192.168.27.129 时设
+// VITE_API_TARGET=http://192.168.27.129:8117（见 env.example）
 const apiTarget = process.env.VITE_API_TARGET ?? 'http://localhost:8117'
 
 export default defineConfig({
@@ -18,6 +18,11 @@ export default defineConfig({
     proxy: {
       // VITE_USE_MOCK=false 时联调真实后端（见 env.example）
       '/api': {
+        target: apiTarget,
+        changeOrigin: true,
+      },
+      // 登录页健康指示灯读取真实 /healthz（与 /api 同源代理）
+      '/healthz': {
         target: apiTarget,
         changeOrigin: true,
       },

@@ -21,7 +21,6 @@ import logging
 from typing import Any
 
 import yaml as pyyaml
-from sqlalchemy import select
 
 from backend.core.engines.graph.engine import (
     NODE_LABELS,
@@ -62,6 +61,9 @@ BUILD_TRANSITIONS: dict[str, set[str]] = {
 
 EVT_BUILD_READY = "graph_build_ready"
 EVT_BUILD_FAILED = "graph_build_failed"
+EVT_BUILD_PUBLISHED = "graph_build_published"
+EVT_BUILD_ABORTED = "graph_build_aborted"
+EVT_BUILD_PURGED = "graph_build_purged"
 
 
 def _current() -> Any:
@@ -99,8 +101,18 @@ class TopologyService:
     def import_assets_yaml(self, yaml_text: str, *, publish: bool = False,
                            operator: str = "system") -> dict:
         """YAML 导入 → 构建 → 校验 → READY（publish=True 时同事务发布）。"""
+        return self.import_spec(
+            self._parse_yaml(yaml_text), publish=publish, operator=operator)
+
+    @transactional()
+    def import_spec(self, doc: dict, *, publish: bool = False,
+                    operator: str = "system") -> dict:
+        """已解析的 assets/relations 规格 → 构建 → 校验 →（可选）发布。
+
+        关系接入（relation_sources）与 YAML 导入共用本方法，保证批次隔离、
+        校验与回滚语义只有一份实现。
+        """
         session = _current()
-        doc = self._parse_yaml(yaml_text)
         assets_spec = doc.get("assets") or []
         relations_spec = doc.get("relations") or []
         if not isinstance(assets_spec, list) or not assets_spec:
@@ -144,7 +156,7 @@ class TopologyService:
                     managed_by=item.get("managed_by"),
                     located_in=item.get("located_in"),
                     aliases=item.get("aliases"), build_id=build_id,
-                    operator=operator,
+                    origin="CMDB", operator=operator,
                 )
             key_to_asset[key] = view
 
@@ -204,20 +216,321 @@ class TopologyService:
 
         # 步骤 7：显式发布（READY → release.activate 同事务）
         if publish:
-            release_service = ReleaseService()
-            created = release_service.create_release(
-                "GRAPH", str(build_id),
-                {"build_id": build_id, "node_count": build.node_count,
-                 "edge_count": build.edge_count, "biz_no": build.biz_no},
-                operator=operator, biz_no=build.biz_no,
-            )
-            activated = release_service.activate(
-                "GRAPH", str(build_id), int(created["release_id"]), operator=operator)
-            result["release_id"] = int(created["release_id"])
-            result["release_public_id"] = created["public_id"]
-            result["release_version"] = int(created["version"])
-            result["published_at"] = activated.get("activated_at")
+            published = self.publish_build(
+                build_id, expected_revision=int(build.revision), operator=operator)
+            result.update({
+                "release_id": published.get("release_id"),
+                "release_public_id": published.get("release_public_id"),
+                "release_version": published.get("release_version"),
+                "published_at": published.get("activated_at"),
+                "revision": published.get("revision", build.revision),
+            })
         return result
+
+    # ------------------------------------------------------------ 五 Tab 预览（M3-03）
+    @transactional()
+    def preview_yaml(self, yaml_text: str, *, operator: str = "system") -> dict:
+        """数据预览/资产匹配/关系预览（只读，不建 build、不写 Neo4j）。
+
+        返回 assets（含匹配结果 REUSE/NEW）、relations（含端点校验）、summary 与 issues。
+        """
+        doc = self._parse_yaml(yaml_text)
+        assets_spec = doc.get("assets") or []
+        relations_spec = doc.get("relations") or []
+        issues: list[dict] = []
+        if not isinstance(assets_spec, list) or not assets_spec:
+            issues.append({"code": "COMMON-0422", "path": "assets",
+                           "message": "assets 不能为空"})
+            assets_spec = []
+        if not isinstance(relations_spec, list):
+            issues.append({"code": "COMMON-0422", "path": "relations",
+                           "message": "relations 必须是数组"})
+            relations_spec = []
+
+        asset_service = AssetService()
+        keys: set[tuple[str, str]] = set()
+        assets_view: list[dict] = []
+        for idx, item in enumerate(assets_spec):
+            try:
+                self._validate_asset_spec(item, keys)
+            except ApiError as exc:
+                issues.append({"code": exc.code, "path": f"assets[{idx}]",
+                               "message": str(exc.details)})
+                if not isinstance(item, dict):
+                    continue
+                key = (str(item.get("external_key") or ""),
+                       str(item.get("environment") or "default"))
+            else:
+                key = (str(item["external_key"]),
+                       str(item.get("environment") or "default"))
+            existing = asset_service.find_asset(
+                str(item.get("source_type") or ""), key[0], environment=key[1])
+            assets_view.append({
+                "external_key": key[0], "environment": key[1],
+                "asset_type": item.get("asset_type"), "name": item.get("name"),
+                "source_type": item.get("source_type"),
+                "business": item.get("business"),
+                "matched": existing is not None,
+                "asset_id": int(existing["asset_id"]) if existing else None,
+                "action": "REUSE" if existing else "NEW",
+            })
+
+        relations_view: list[dict] = []
+        for idx, rel in enumerate(relations_spec):
+            valid = True
+            try:
+                self._validate_relation_spec(rel, keys)
+            except ApiError as exc:
+                valid = False
+                issues.append({"code": exc.code, "path": f"relations[{idx}]",
+                               "message": str(exc.details)})
+            if not isinstance(rel, dict):
+                continue
+            relations_view.append({
+                "from": rel.get("from"), "to": rel.get("to"),
+                "type": rel.get("type"),
+                "environment": str(rel.get("environment") or "default"),
+                "fault_propagate": bool(rel.get("fault_propagate", False)),
+                "valid": valid,
+            })
+
+        matched = sum(1 for a in assets_view if a["matched"])
+        return {
+            "assets": assets_view,
+            "relations": relations_view,
+            "summary": {
+                "asset_count": len(assets_view),
+                "relation_count": len(relations_view),
+                "matched_count": matched,
+                "new_count": len(assets_view) - matched,
+                "issue_count": len(issues),
+            },
+            "issues": issues,
+            "ready_to_build": not issues,
+        }
+
+    # ------------------------------------------------------------ 构建记录（M3-03）
+    def list_builds(self, session: Any, *, status: str | None = None,
+                    page: int = 1, page_size: int = 20) -> dict:
+        """构建记录 Tab：按状态过滤，新构建在前；附带 ACTIVE/SUPERSEDED 投影。"""
+        from sqlalchemy import func, select
+
+        stmt = select(GraphBuild)
+        count_stmt = select(func.count()).select_from(GraphBuild)
+        if status:
+            stmt = stmt.where(GraphBuild.status == str(status))
+            count_stmt = count_stmt.where(GraphBuild.status == str(status))
+        total = int(session.execute(count_stmt).scalar_one())
+        rows = session.execute(
+            stmt.order_by(GraphBuild.build_id.desc())
+            .offset((page - 1) * page_size).limit(page_size)
+        ).scalars().all()
+        active_ref = self._active_ref(session)
+        return {
+            "items": [{**self._view(b), "projection": self._projection(b, active_ref)}
+                      for b in rows],
+            "page": page, "page_size": page_size, "total": total,
+        }
+
+    @transactional()
+    def get_build(self, build_id: int) -> dict:
+        """构建详情（发布前检查用：计数/校验报告/revision/投影）。"""
+        session = _current()
+        build = self._build_or_404(session, int(build_id))
+        return {**self._view(build),
+                "projection": self._projection(build, self._active_ref(session))}
+
+    # ------------------------------------------------------------ 发布 / 中止
+    @transactional()
+    def publish_build(self, build_id: int, *, expected_revision: int,
+                      operator: str = "system") -> dict:
+        """READY 批次显式发布：CAS + release 快照激活 + 指针切换（同事务）。
+
+        失败即整体回滚，旧活动版本继续可用（TOP-1001 语义）。
+        """
+        session = _current()
+        build = self._build_or_404(session, int(build_id))
+        if build.status != ST_READY:
+            raise ApiError("TOP-1004", details={
+                "reason": f"publish_requires_READY:status={build.status}",
+                "build_id": int(build_id)})
+        if int(expected_revision) != int(build.revision):
+            raise ApiError("COMMON-1409", details={
+                "resource": "graph_build", "id": str(build_id),
+                "expected_revision": expected_revision,
+                "actual_revision": int(build.revision)})
+
+        active_ref = self._active_ref(session)
+        if active_ref == str(build_id):
+            return {**self._view(build), "activation_id": None,
+                    "projection": "ACTIVE",
+                    "activated_at": (build.published_at or utcnow()).isoformat()}
+
+        release_service = ReleaseService()
+        created = release_service.create_release(
+            "GRAPH", str(build_id),
+            {"build_id": int(build_id), "node_count": int(build.node_count),
+             "edge_count": int(build.edge_count), "biz_no": build.biz_no},
+            operator=operator, biz_no=build.biz_no,
+        )
+        activated = release_service.activate(
+            "GRAPH", str(build_id), int(created["release_id"]), operator=operator)
+
+        now = utcnow()
+        build.published_at = now
+        build.superseded_at = None
+        build.revision += 1
+        build.updated_at = now
+        build.updated_by = operator
+        if active_ref is not None:
+            previous = session.get(GraphBuild, int(active_ref))
+            if previous is not None:
+                previous.superseded_at = now
+                previous.updated_at = now
+                previous.updated_by = operator
+        record(
+            session,
+            event_code=EVT_BUILD_PUBLISHED,
+            subject_type="GRAPH_BUILD",
+            subject_id=build.public_id,
+            object_type="graph_build",
+            object_id=str(build_id),
+            detail={"release_id": int(created["release_id"]),
+                    "release_version": int(created["version"]),
+                    "previous_build_id": int(active_ref) if active_ref else None},
+            created_by=operator,
+        )
+        return {**self._view(build),
+                "release_id": int(created["release_id"]),
+                "release_public_id": created["public_id"],
+                "release_version": int(created["version"]),
+                "activation_id": int(created["release_id"]),
+                "activated_at": activated.get("activated_at"),
+                "projection": "ACTIVE"}
+
+    @transactional()
+    def abort_build(self, build_id: int, *, expected_revision: int,
+                    operator: str = "system") -> dict:
+        """人工中止（BUILDING/READY → ABORTED）：清理批次 + 审计（04 §7）。"""
+        session = _current()
+        build = self._build_or_404(session, int(build_id))
+        if ST_ABORTED not in BUILD_TRANSITIONS.get(build.status, set()):
+            raise ApiError("TOP-1004", details={
+                "reason": f"abort_not_allowed:status={build.status}",
+                "build_id": int(build_id)})
+        if int(expected_revision) != int(build.revision):
+            raise ApiError("COMMON-1409", details={
+                "resource": "graph_build", "id": str(build_id),
+                "expected_revision": expected_revision,
+                "actual_revision": int(build.revision)})
+        if self._active_ref(session) == str(build_id):
+            raise ApiError("TOP-1004", details={
+                "reason": "abort_active_build", "build_id": int(build_id)})
+        cleanup: dict = {}
+        try:
+            cleanup = GraphEngine().cleanup_build(int(build_id))
+            build.orphan_flag = bool(cleanup.get("deleted_nodes", 0) > 0)
+        except ApiError as exc:
+            build.orphan_flag = True
+            cleanup = {"failed": True, "reason": exc.code}
+        build.status = ST_ABORTED
+        build.revision += 1
+        build.updated_at = utcnow()
+        build.updated_by = operator
+        record(
+            session,
+            event_code=EVT_BUILD_ABORTED,
+            subject_type="GRAPH_BUILD",
+            subject_id=build.public_id,
+            object_type="graph_build",
+            object_id=str(build_id),
+            detail={"cleanup": cleanup, "orphan_flag": build.orphan_flag},
+            created_by=operator,
+        )
+        return {**self._view(build), "projection": "ABORTED", "cleanup": cleanup}
+
+    # ------------------------------------------------------------ 拓扑浏览
+    @transactional()
+    def read_graph(self, build_id: int | None = None, *, limit: int = 500) -> dict:
+        """拓扑浏览 Tab：读取指定/活动批次的节点与边（只读、上限 500）。"""
+        session = _current()
+        target = int(build_id) if build_id is not None else None
+        if target is None:
+            # M4-14：默认连接可指定拓扑浏览默认图谱；失效/已清理则回落活动发布。
+            from backend.core.modules.topology.connection import GraphConnectionService
+
+            preferred = GraphConnectionService().default_build_id()
+            if preferred is not None:
+                row = session.get(GraphBuild, int(preferred))
+                if row is not None and row.status == ST_READY:
+                    target = int(preferred)
+            if target is None:
+                active_ref = self._active_ref(session)
+                if active_ref is None:
+                    return {"build_id": None, "nodes": [], "edges": [],
+                            "node_count": 0, "edge_count": 0, "truncated": False}
+                target = int(active_ref)
+        self._build_or_404(session, target)
+        return GraphEngine().read_build(target, limit=limit)
+
+    # ------------------------------------------------------------ 旧版本清理
+    @transactional()
+    def purge_expired(self, *, retention_days: int = 30,
+                      operator: str = "system") -> dict:
+        """beat graph.build_purge：清理非 ACTIVE 且超保留期的 READY 批次（05 §17）。"""
+        from datetime import timedelta
+
+        from sqlalchemy import select
+
+        from backend.core.modules.incident.service import IncidentService
+
+        session = _current()
+        cutoff = utcnow() - timedelta(days=max(1, int(retention_days)))
+        active_ref = self._active_ref(session)
+        candidates = session.execute(
+            select(GraphBuild).where(GraphBuild.status == ST_READY)
+        ).scalars().all()
+        purged: list[int] = []
+        skipped: list[dict] = []
+        for build in candidates:
+            if str(build.build_id) == active_ref:
+                continue
+            superseded = build.superseded_at or build.published_at or build.created_at
+            if superseded is not None and superseded > cutoff:
+                continue
+            open_incidents = IncidentService().count_open_by_build(
+                session, int(build.build_id))
+            if open_incidents:
+                skipped.append({"build_id": int(build.build_id),
+                                "references": {"open_incidents": open_incidents}})
+                continue
+            build.status = ST_PURGING
+            build.updated_at = utcnow()
+            build.updated_by = operator
+            session.flush()
+            try:
+                cleanup = GraphEngine().cleanup_build(int(build.build_id))
+            except ApiError as exc:
+                build.orphan_flag = True
+                skipped.append({"build_id": int(build.build_id),
+                                "error": exc.code})
+                continue
+            build.status = ST_PURGED
+            build.orphan_flag = False
+            build.updated_at = utcnow()
+            purged.append(int(build.build_id))
+            record(
+                session,
+                event_code=EVT_BUILD_PURGED,
+                subject_type="GRAPH_BUILD",
+                subject_id=build.public_id,
+                object_type="graph_build",
+                object_id=str(build.build_id),
+                detail={"cleanup": cleanup},
+                created_by=operator,
+            )
+        return {"purged": purged, "skipped": skipped,
+                "retention_days": max(1, int(retention_days))}
 
     # ------------------------------------------------------------ 活动指针
     @transactional()
@@ -347,6 +660,26 @@ class TopologyService:
             "biz_no": build.biz_no, "status": build.status,
             "node_count": int(build.node_count),
             "edge_count": int(build.edge_count),
+            "revision": int(build.revision),
             "orphan_flag": bool(build.orphan_flag),
             "validate_report_json": build.validate_report_json,
+            "published_at": build.published_at.isoformat() if build.published_at else None,
+            "superseded_at": (build.superseded_at.isoformat()
+                              if build.superseded_at else None),
+            "created_at": build.created_at.isoformat() if build.created_at else None,
+            "created_by": build.created_by,
         }
+
+    @staticmethod
+    def _active_ref(session: Any) -> str | None:
+        """当前活动 GRAPH 批次的 object_ref（build_id 字符串）；无则 None。"""
+        pointer = ReleaseService().latest_pointer("GRAPH")
+        return pointer["object_ref"] if pointer else None
+
+    @staticmethod
+    def _projection(build: GraphBuild, active_ref: str | None) -> str:
+        if str(build.build_id) == active_ref:
+            return "ACTIVE"
+        if build.status == ST_READY and (build.published_at or build.superseded_at):
+            return "SUPERSEDED"
+        return build.status

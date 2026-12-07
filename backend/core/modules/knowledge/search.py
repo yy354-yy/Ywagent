@@ -28,6 +28,18 @@ from backend.settings import get_settings
 logger = logging.getLogger(__name__)
 
 
+def low_relevance(
+    exact: list[ChannelHit], keyword: list[ChannelHit],
+    vector: list[ChannelHit], min_score: float,
+) -> tuple[bool, float]:
+    """相关性闸门（纯函数）：无词面命中且向量最高余弦低于阈值 → 视为库内无相关内容。
+
+    返回 (是否过滤, 向量最高分)。阈值由 `OPS_RETRIEVAL_MIN_VECTOR_SCORE` 控制。
+    """
+    best = max((h.score for h in vector), default=0.0)
+    return (not exact and not keyword and best < min_score), best
+
+
 class KnowledgeSearchService:
     """检索入口：search(knowledge_set_ids, query, top_k) —— 权限裁剪前置。"""
 
@@ -159,11 +171,29 @@ class KnowledgeSearchService:
                     "degraded": [], "total": 0}
 
         degraded: list[str] = []
+        exact = self.exact_channel(session, query, version_ids)
+        keyword = self.keyword_channel(session, query, version_ids)
+        vector = self.vector_channel(session, query, version_ids, degraded)
         channels: dict[str, list[ChannelHit]] = {
-            "exact": self.exact_channel(session, query, version_ids),
-            "keyword": self.keyword_channel(session, query, version_ids),
+            "exact": exact,
+            "keyword": keyword,
+            "vector": vector,
         }
-        channels["vector"] = self.vector_channel(session, query, version_ids, degraded)
+
+        # 相关性闸门：库内没有词面命中时只看向量；最高余弦低于阈值说明“没有相关内容”，
+        # 直接返回空，避免无关问题被 top-k 硬凑出引用（回答仍可基于常识但不带引用）。
+        min_score = float(get_settings().retrieval_min_vector_score)
+        skip, best_vector = low_relevance(exact, keyword, vector, min_score)
+        if skip:
+            return {
+                "query": query, "items": [], "citations": [], "degraded": degraded,
+                "debug": {
+                    "best_vector_score": round(best_vector, 4),
+                    "min_vector_score": min_score,
+                    "filtered": "low_relevance",
+                },
+                "total": 0,
+            }
 
         engine = RetrievalEngine(
             rrf_k=get_settings().retrieval_rrf_k,
@@ -186,7 +216,8 @@ class KnowledgeSearchService:
             "citations": [
                 {"doc_id": c.doc_id, "doc_name": c.doc_name, "version": c.version,
                  "chunk_seq": c.chunk_seq, "section_path": c.section_path,
-                 "snippet": c.snippet, "document_version_id": c.document_version_id}
+                 "snippet": c.snippet, "document_version_id": c.document_version_id,
+                 "chunk_id": c.chunk_id}
                 for c in result.citations[:top_k]
             ],
             "degraded": result.degraded,

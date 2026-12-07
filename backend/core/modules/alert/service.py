@@ -20,6 +20,7 @@ from typing import Any
 
 from sqlalchemy import select, text
 
+from backend.core.modules.asset.service import AssetService
 from backend.core.modules.alert.models import (
     AlertDelivery,
     AlertEpisode,
@@ -478,11 +479,33 @@ class AlertService:
         SAVEPOINT 回滚后重读活跃发作归并（04 §3）。"""
         try:
             with session.begin_nested():
+                asset_ref = (delivery.standard_fields_json or {}).get("asset_ref") or {}
+                external_key = (
+                    asset_ref.get("external_key")
+                    if isinstance(asset_ref, dict) else None) or None
+                # M4-27：告警按资产键自动归属；无匹配时进待绑定队列，不静默丢弃
+                lookup_key = external_key
+                hint = "ALERT"
+                if isinstance(asset_ref, dict):
+                    lookup_key = lookup_key or asset_ref.get("instance") \
+                        or asset_ref.get("host") or asset_ref.get("name")
+                    hint = str(asset_ref.get("source_type") or "ALERT")
+                asset_id = None
+                if lookup_key:
+                    asset_id = AssetService().resolve_any_source(
+                        str(lookup_key),
+                        environment=str(std.get("environment") or "default"),
+                        raw=asset_ref, source_hint=hint,
+                        operator="alert.ingest",
+                    )
                 episode = AlertEpisode(
                     public_id=new_public_id(),
                     source_id=delivery.source_id,
                     fingerprint=fp,
                     open_key=fp,
+                    asset_external_key=external_key or (
+                        str(lookup_key) if lookup_key else None),
+                    asset_id=asset_id,
                     alert_type=str(std.get("alert_type") or ""),
                     environment=std.get("environment"),
                     status="OPEN",

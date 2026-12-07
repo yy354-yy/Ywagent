@@ -1,0 +1,382 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smart-ops.local/contracts/rules/diagnostic-rule.draft.schema.json",
+  "title": "诊断规则 · 草稿宽松版",
+  "description": "草稿保存用（draft Schema）：违规 → RULE-1001，允许保存并打草稿标记，不可发布。发布校验请使用 diagnostic-rule.schema.json（违规 → RULE-1004）。未知字段不硬拒绝：透传保存至规则的 x_extensions 扩展区并在草稿校验结果中给 warning；evidence 枚举放宽，含 change_event 等扩展值。",
+  "type": "object",
+  "required": [
+    "code",
+    "version",
+    "enabled",
+    "scope",
+    "trigger",
+    "conditions",
+    "evidence",
+    "conclusion"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "code": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "x_extensions": {
+      "type": "object",
+      "description": "未知/实验字段统一透传至此扩展区；草稿校验对扩展键给 warning，不影响保存。"
+    },
+    "scope": {
+      "type": "object",
+      "properties": {
+        "environment": {
+          "type": "string"
+        },
+        "business": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true,
+      "description": "草稿版允许 environment / business 均缺省（发布版要求至少一项）。"
+    },
+    "trigger": {
+      "type": "object",
+      "required": [
+        "event_type"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "event_type": {
+          "type": "string"
+        },
+        "severity_min": {
+          "enum": [
+            "info",
+            "warning",
+            "high",
+            "critical"
+          ],
+          "description": "四级单序枚举，单调序 info < warning < high < critical。"
+        },
+        "absence": {
+          "type": "object",
+          "required": [
+            "expect_event_type",
+            "window_s"
+          ],
+          "properties": {
+            "expect_event_type": {
+              "type": "string"
+            },
+            "window_s": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "grace_s": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "草稿版可缺省（发布版 required）：宽限时间，窗口结束后再等 grace_s 才判缺席。"
+            }
+          },
+          "description": "缺席表达分支：窗口 window_s 内未收到 expect_event_type 事件即视为缺席触发。由周期任务 absence_rule_evaluator 周期评估（登记见 06 §13.10），不由告警事件驱动；grace_s 为宽限时间语义（发布版必填）。判定四态见 02 §5.6。"
+        }
+      }
+    },
+    "conditions": {
+      "$ref": "#/$defs/conditionGroup"
+    },
+    "time": {
+      "type": "object",
+      "properties": {
+        "basis": {
+          "enum": [
+            "occurred_at"
+          ]
+        },
+        "min_delay_s": {
+          "type": "integer"
+        },
+        "max_delay_s": {
+          "type": "integer"
+        }
+      }
+    },
+    "topology": {
+      "type": "object",
+      "properties": {
+        "relationship": {
+          "type": "string"
+        },
+        "direction": {
+          "type": "string"
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        }
+      },
+      "description": "草稿版 relationship/direction 可缺省（发布版 required）。"
+    },
+    "exclusions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "required"
+      ],
+      "properties": {
+        "required": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "anchor_alert",
+              "symptom_alert",
+              "active_dependency",
+              "change_event",
+              "log_fragment",
+              "metric_snapshot"
+            ]
+          }
+        },
+        "supporting": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "db_rejected_connections",
+              "connection_pool_wait",
+              "change_event",
+              "log_fragment",
+              "metric_snapshot",
+              "topology_path"
+            ]
+          }
+        }
+      },
+      "description": "草稿版放宽枚举：change_event 等扩展证据允许出现在清单中；发布版仅接受已实现子集，未实现字段 → RULE-1004 禁发布。"
+    },
+    "conclusion": {
+      "type": "object",
+      "required": [
+        "code",
+        "severity"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{2,63}$"
+        },
+        "severity": {
+          "enum": [
+            "info",
+            "warning",
+            "high",
+            "critical"
+          ],
+          "description": "四级单序枚举，单调序 info < warning < high < critical。"
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "草稿版放宽；发布版仅允许 create_ticket。"
+          },
+          "policy": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "conditionGroup": {
+      "type": "object",
+      "description": "每个条件组仅允许一个组合键（all/any/not 三选一，oneOf 保证）；复合逻辑用嵌套条件组表达。草稿版沿用同一硬约束（结构错误即 RULE-1001，不可存草稿）。",
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/conditionGroup"
+              },
+              {
+                "$ref": "#/$defs/condition"
+              }
+            ]
+          },
+          "minItems": 1
+        },
+        "any": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/conditionGroup"
+              },
+              {
+                "$ref": "#/$defs/condition"
+              }
+            ]
+          },
+          "minItems": 1
+        },
+        "not": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/conditionGroup"
+            },
+            {
+              "$ref": "#/$defs/condition"
+            }
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "all"
+          ]
+        },
+        {
+          "required": [
+            "any"
+          ]
+        },
+        {
+          "required": [
+            "not"
+          ]
+        }
+      ]
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "metric",
+            "operator",
+            "value"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "metric": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_.]{2,63}$"
+            },
+            "operator": {
+              "enum": [
+                "gte",
+                "gt",
+                "lte",
+                "lt",
+                "eq",
+                "neq",
+                "between"
+              ]
+            },
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              ]
+            },
+            "unit": {
+              "type": "string"
+            },
+            "duration_s": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "min_coverage_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "max_sample_gap_s": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "alert_type"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "alert_type": {
+              "type": "string"
+            },
+            "min_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "severity_min": {
+              "enum": [
+                "info",
+                "warning",
+                "high",
+                "critical"
+              ],
+              "description": "四级单序枚举，单调序 info < warning < high < critical。"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "asset_attr",
+            "operator"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "asset_attr": {
+              "type": "string"
+            },
+            "operator": {
+              "enum": [
+                "eq",
+                "neq",
+                "in",
+                "not_in",
+                "exists"
+              ]
+            },
+            "value": {}
+          }
+        }
+      ]
+    }
+  }
+}

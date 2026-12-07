@@ -54,6 +54,227 @@ def publish_schema() -> dict:
     return _load_schema("diagnostic-rule.schema.json")
 
 
+# ---------------------------------------------------------------------------
+# 前端可视化字段目录（M4-15）：由草稿/发布 Schema 与注册表派生，避免前端硬编码
+# ---------------------------------------------------------------------------
+
+_FIELD_LABELS: dict[str, str] = {
+    "code": "规则编码",
+    "version": "版本",
+    "enabled": "启用",
+    "environment": "环境",
+    "business": "业务线",
+    "event_type": "事件类型",
+    "severity_min": "最低告警级别",
+    "absence": "缺席分支",
+    "expect_event_type": "期望事件类型",
+    "window_s": "观察窗口（秒）",
+    "grace_s": "宽限时间（秒）",
+    "basis": "时间基准",
+    "min_delay_s": "最小延迟（秒）",
+    "max_delay_s": "最大延迟（秒）",
+    "relationship": "关系类型",
+    "direction": "遍历方向",
+    "max_depth": "最大深度",
+    "severity": "结论级别",
+    "required": "必需证据",
+    "supporting": "辅助证据",
+    "policy": "动作策略",
+    "metric": "指标",
+    "operator": "操作符",
+    "value": "阈值",
+    "unit": "单位",
+    "duration_s": "持续时长（秒）",
+    "min_coverage_ratio": "最小覆盖率",
+    "max_sample_gap_s": "最大采样间隔（秒）",
+    "alert_type": "告警类型",
+    "min_count": "最小次数",
+    "asset_attr": "资产属性",
+}
+
+
+def _type_of(node: dict) -> str:
+    if "enum" in node:
+        return "enum"
+    node_type = node.get("type")
+    if isinstance(node_type, list):
+        return "string"
+    if node_type == "integer":
+        return "integer"
+    if node_type == "number":
+        return "number"
+    if node_type == "boolean":
+        return "boolean"
+    if node_type == "array":
+        return "string_list"
+    if node_type == "object":
+        return "object"
+    if "oneOf" in node:
+        kinds = {sub.get("type") for sub in node["oneOf"] if isinstance(sub, dict)}
+        if kinds == {"number", "array"}:
+            return "number_or_range"
+    return "any"
+
+
+def _field_from(key: str, node: dict, *, required: bool,
+                label: str | None = None) -> dict:
+    item: dict[str, Any] = {
+        "key": key,
+        "label": label or _FIELD_LABELS.get(key, key),
+        "type": _type_of(node),
+        "required": required,
+    }
+    if "enum" in node:
+        item["options"] = list(node["enum"])
+    elif isinstance(node.get("items"), dict) and "enum" in node["items"]:
+        item["options"] = list(node["items"]["enum"])
+    for bound, target in (("minimum", "min"), ("maximum", "max"),
+                          ("minItems", "min_items"), ("maxItems", "max_items")):
+        if bound in node:
+            item[target] = node[bound]
+    if "pattern" in node:
+        item["pattern"] = node["pattern"]
+    return item
+
+
+def _object_fields(spec: dict) -> list[dict]:
+    required = set(spec.get("required") or [])
+    return [_field_from(key, node, required=key in required)
+            for key, node in (spec.get("properties") or {}).items()]
+
+
+def _field_with_options(key: str, node: dict, options: list[str], *,
+                        required: bool, label: str | None = None) -> dict:
+    """草稿 Schema 放宽为 string 的注册表字段：目录侧补回枚举，避免前端自由输入。"""
+    item = _field_from(key, node, required=required, label=label)
+    item["type"] = "enum"
+    item["options"] = options
+    return item
+
+
+def dsl_catalog() -> dict:
+    """规则可视化字段目录（草稿 Schema + 注册表派生，单一口径）。
+
+    - `sections`：规则主体的分组表单字段（点路径 key，前端按路径读写）；
+    - `condition_kinds`：三类叶子条件及各自字段/必填；
+    - `enums` / `implemented`：发布可选项与已实现子集；
+    - `default_draft`：新建草稿的合法初始结构（前端直接深拷贝）。
+    """
+    schema = draft_schema()
+    defs = schema.get("$defs", {})
+    condition_specs = (defs.get("condition") or {}).get("oneOf") or []
+    kind_by_key = {"metric": "指标阈值", "alert_type": "告警条件", "asset_attr": "资产属性"}
+    condition_kinds: list[dict] = []
+    for spec in condition_specs:
+        props = spec.get("properties") or {}
+        kind = next((k for k in kind_by_key if k in props), None)
+        if kind is None:
+            continue
+        condition_kinds.append({
+            "kind": kind,
+            "label": kind_by_key[kind],
+            "fields": _object_fields(spec),
+        })
+
+    top_props = schema.get("properties") or {}
+    top_required = set(schema.get("required") or [])
+    scope = (top_props.get("scope") or {}).get("properties") or {}
+    trigger = (top_props.get("trigger") or {}).get("properties") or {}
+    time_spec = (top_props.get("time") or {}).get("properties") or {}
+    topology = (top_props.get("topology") or {}).get("properties") or {}
+    conclusion = (top_props.get("conclusion") or {}).get("properties") or {}
+    evidence = (top_props.get("evidence") or {}).get("properties") or {}
+    action_spec = ((top_props.get("actions") or {}).get("items") or {})
+
+    sections = [
+        {"section": "basic", "title": "基本信息", "fields": [
+            _field_from("code", top_props.get("code") or {}, required="code" in top_required),
+            _field_from("version", top_props.get("version") or {}, required=False),
+            _field_from("enabled", top_props.get("enabled") or {}, required=False),
+        ]},
+        {"section": "scope", "title": "作用范围", "fields": [
+            _field_from("environment", scope.get("environment") or {}, required=False),
+            _field_from("business", scope.get("business") or {}, required=False),
+        ]},
+        {"section": "trigger", "title": "触发条件", "fields": [
+            _field_from("event_type", trigger.get("event_type") or {}, required=True),
+            _field_from("severity_min", trigger.get("severity_min") or {}, required=False),
+        ]},
+        {"section": "time", "title": "时间约束（可选）", "fields": [
+            _field_from("basis", time_spec.get("basis") or {}, required=False),
+            _field_from("min_delay_s", time_spec.get("min_delay_s") or {}, required=False),
+            _field_from("max_delay_s", time_spec.get("max_delay_s") or {}, required=False),
+        ]},
+        {"section": "topology", "title": "拓扑范围（可选）", "fields": [
+            _field_with_options("relationship", topology.get("relationship") or {},
+                                sorted(RELATIONSHIPS), required=False),
+            _field_with_options("direction", topology.get("direction") or {},
+                                sorted(TOPOLOGY_DIRECTIONS), required=False),
+            _field_from("max_depth", topology.get("max_depth") or {}, required=False),
+        ]},
+        {"section": "conclusion", "title": "诊断结论", "fields": [
+            _field_from("code", conclusion.get("code") or {}, required=True,
+                        label="结论编码"),
+            _field_from("severity", conclusion.get("severity") or {}, required=True),
+        ]},
+        {"section": "evidence", "title": "证据要求", "fields": [
+            _field_from("required", evidence.get("required") or {}, required=True),
+            _field_from("supporting", evidence.get("supporting") or {}, required=False),
+        ]},
+        {"section": "exclusions", "title": "排除条件", "fields": [
+            _field_with_options("exclusions", top_props.get("exclusions") or {},
+                                sorted(EXCLUSIONS_IMPLEMENTED), required=False),
+        ]},
+        {"section": "actions", "title": "自动动作（可选）", "fields": [
+            _field_with_options("type", action_spec.get("properties", {}).get("type") or {},
+                                sorted(ACTION_TYPES), required=True, label="动作类型"),
+            _field_from("policy", action_spec.get("properties", {}).get("policy") or {},
+                        required=False),
+        ]},
+    ]
+
+    return {
+        "schema_version": "diagnostic-rule/draft-v1.4",
+        "combinators": ["all", "any", "not"],
+        "sections": sections,
+        "condition_kinds": condition_kinds,
+        "enums": {
+            "severity": ["info", "warning", "high", "critical"],
+            "metric_operator": sorted(OPERATORS),
+            "asset_operator": sorted(ASSET_OPERATORS),
+            "relationship": sorted(RELATIONSHIPS),
+            "direction": sorted(TOPOLOGY_DIRECTIONS),
+            "time_basis": ["occurred_at"],
+            "action_type": sorted(ACTION_TYPES),
+            "evidence_required": list((evidence.get("required") or {}).get("items", {})
+                                      .get("enum") or []),
+            "evidence_supporting": list((evidence.get("supporting") or {}).get("items", {})
+                                        .get("enum") or []),
+            "exclusions": sorted(EXCLUSIONS_IMPLEMENTED),
+        },
+        "implemented": {
+            "evidence_required": sorted(EVIDENCE_IMPLEMENTED),
+            "evidence_supporting": sorted(SUPPORTING_IMPLEMENTED),
+            "exclusions": sorted(EXCLUSIONS_IMPLEMENTED),
+            "action_type": sorted(ACTION_TYPES),
+        },
+        "limits": {"topology_max_depth": 3, "condition_min_items": 1},
+        "default_draft": {
+            "code": "RULE_NEW_001",
+            "version": 1,
+            "enabled": True,
+            "scope": {"environment": "production"},
+            "trigger": {"event_type": "db_connection_usage_high"},
+            "conditions": {"all": [{
+                "metric": "db.connection.usage", "operator": "gte", "value": 90,
+                "duration_s": 300, "min_coverage_ratio": 0.8, "max_sample_gap_s": 90,
+            }]},
+            "conclusion": {"code": "db_connection_exhaustion", "severity": "high"},
+            "evidence": {"required": ["anchor_alert", "symptom_alert"]},
+        },
+    }
+
+
 def _issue(code: str, path: str, message: str, severity: str = "error") -> dict:
     return {"code": code, "severity": severity, "path": path, "message": message}
 
