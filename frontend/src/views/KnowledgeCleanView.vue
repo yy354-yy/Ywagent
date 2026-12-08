@@ -165,11 +165,15 @@ const draft = reactive({
   steps: [] as EditableStep[],
 })
 
-/* 画布交互：选中节点、拖拽排序、缩放 */
+/* 画布交互：自由定位、连线排序、缩放 */
+const NODE_W = 220
+const NODE_H = 96
 const selectedKey = ref<number | null>(null)
-const dragIndex = ref<number | null>(null)
-const dragOverKey = ref<number | null>(null)
 const canvasZoom = ref(1)
+const stageRef = ref<HTMLElement | null>(null)
+const positions = reactive<Record<number, { x: number; y: number }>>({})
+const draggingKey = ref<number | null>(null)
+const linking = ref<{ fromKey: number; x: number; y: number } | null>(null)
 const selectedStep = computed(
   () => draft.steps.find((s) => s.key === selectedKey.value) ?? null,
 )
@@ -188,6 +192,141 @@ function zoomBy(delta: number): void {
   canvasZoom.value = Math.min(1.2, Math.max(0.7, Math.round((canvasZoom.value + delta) * 10) / 10))
 }
 
+function pos(step: EditableStep): { x: number; y: number } {
+  return positions[step.key] ?? { x: 32, y: 56 }
+}
+
+/** 横向排布：从当前顺序生成一行节点，供新建/整理使用。 */
+function layoutNodes(): void {
+  draft.steps.forEach((step, index) => {
+    positions[step.key] = { x: 32 + index * 264, y: 56 }
+  })
+}
+
+/** 连线重排后避免节点重叠：按顺序把后面的节点推到前一个右侧。 */
+function resolveOverlaps(): void {
+  let prevRight = 0
+  for (const step of draft.steps) {
+    const p = pos(step)
+    if (p.x < prevRight + 60) p.x = prevRight + 60
+    prevRight = p.x + NODE_W
+  }
+}
+
+const stageSize = computed(() => {
+  const list = Object.values(positions)
+  const maxX = list.reduce((m, p) => Math.max(m, p.x), 0)
+  const maxY = list.reduce((m, p) => Math.max(m, p.y), 0)
+  return {
+    width: Math.max(560, maxX + NODE_W + 24),
+    height: Math.max(420, maxY + NODE_H + 60),
+  }
+})
+
+function connectionPath(from: EditableStep, to: EditableStep): string {
+  const a = pos(from)
+  const b = pos(to)
+  const x1 = a.x + NODE_W
+  const y1 = a.y + 46
+  const x2 = b.x
+  const y2 = b.y + 46
+  const curve = Math.max(50, Math.abs(x2 - x1) * 0.45)
+  return `M ${x1} ${y1} C ${x1 + curve} ${y1}, ${x2 - curve} ${y2}, ${x2} ${y2}`
+}
+
+const connections = computed(() =>
+  draft.steps.slice(0, -1).map((step, index) => ({
+    key: `${step.key}-${draft.steps[index + 1].key}`,
+    path: connectionPath(step, draft.steps[index + 1]),
+  })),
+)
+
+const linkPreviewPath = computed(() => {
+  const link = linking.value
+  if (!link) return ''
+  const source = draft.steps.find((s) => s.key === link.fromKey)
+  if (!source) return ''
+  const a = pos(source)
+  const x1 = a.x + NODE_W
+  const y1 = a.y + 46
+  const curve = Math.max(50, Math.abs(link.x - x1) * 0.45)
+  return `M ${x1} ${y1} C ${x1 + curve} ${y1}, ${link.x - curve} ${link.y}, ${link.x} ${link.y}`
+})
+
+function stagePoint(event: PointerEvent): { x: number; y: number } {
+  const rect = stageRef.value?.getBoundingClientRect()
+  if (!rect) return { x: 0, y: 0 }
+  return {
+    x: (event.clientX - rect.left) / canvasZoom.value,
+    y: (event.clientY - rect.top) / canvasZoom.value,
+  }
+}
+
+/** 拖动节点本身只改变位置；拖动右侧圆点到另一个节点才改变执行顺序。 */
+let nodeDrag: { key: number; offsetX: number; offsetY: number } | null = null
+
+function onNodePointerDown(event: PointerEvent, step: EditableStep): void {
+  const target = event.target as HTMLElement
+  if (target.closest('button, input, textarea, select, .port-out')) return
+  event.preventDefault()
+  selectStep(step)
+  const p = pos(step)
+  const point = stagePoint(event)
+  nodeDrag = { key: step.key, offsetX: point.x - p.x, offsetY: point.y - p.y }
+  draggingKey.value = step.key
+  ;(event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId)
+}
+
+function onNodePointerMove(event: PointerEvent): void {
+  if (!nodeDrag) return
+  const point = stagePoint(event)
+  const p = positions[nodeDrag.key]
+  if (!p) return
+  p.x = Math.max(8, Math.round(point.x - nodeDrag.offsetX))
+  p.y = Math.max(8, Math.round(point.y - nodeDrag.offsetY))
+}
+
+function onNodePointerUp(): void {
+  nodeDrag = null
+  draggingKey.value = null
+}
+
+function startLink(event: PointerEvent, step: EditableStep): void {
+  event.preventDefault()
+  const point = stagePoint(event)
+  linking.value = { fromKey: step.key, x: point.x, y: point.y }
+  const move = (ev: PointerEvent): void => {
+    const p = stagePoint(ev)
+    linking.value = { fromKey: step.key, x: p.x, y: p.y }
+  }
+  const up = (ev: PointerEvent): void => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    linking.value = null
+    const el = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-node-key]') as HTMLElement | null
+    const targetKey = Number(el?.dataset.nodeKey ?? 0)
+    if (targetKey && targetKey !== step.key) reorderAfter(step.key, targetKey)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+
+function reorderAfter(fromKey: number, targetKey: number): void {
+  const rows = draft.steps
+  const target = rows.find((s) => s.key === targetKey)
+  if (!target) return
+  const targetIndex = rows.indexOf(target)
+  rows.splice(targetIndex, 1)
+  const fromIndex = rows.findIndex((s) => s.key === fromKey)
+  if (fromIndex < 0) {
+    rows.push(target)
+    return
+  }
+  rows.splice(fromIndex + 1, 0, target)
+  layoutNodes()
+}
+
+
 const editorTitle = computed(() => (editingId.value ? '编辑清洗策略' : '新建清洗策略'))
 
 function resetDraft(): void {
@@ -196,8 +335,9 @@ function resetDraft(): void {
   draft.llmFailurePolicy = 'FALLBACK'
   draft.steps = []
   selectedKey.value = null
-  dragIndex.value = null
-  dragOverKey.value = null
+  for (const key of Object.keys(positions)) delete positions[Number(key)]
+  draggingKey.value = null
+  linking.value = null
   canvasZoom.value = 1
   formError.value = ''
   preview.value = null
@@ -209,6 +349,7 @@ function openCreate(): void {
   editingRevision.value = null
   resetDraft()
   draft.steps = [defaultStep('NORMALIZE'), defaultStep('HTML_MD')]
+  layoutNodes()
   selectedKey.value = draft.steps[0]?.key ?? null
   editorOpen.value = true
 }
@@ -237,6 +378,7 @@ function openEdit(row: CleanStrategyDto): void {
     return item
   })
   selectedKey.value = draft.steps[0]?.key ?? null
+  layoutNodes()
   editorOpen.value = true
 }
 
@@ -247,32 +389,29 @@ function addStep(type: string): void {
   }
   const step = defaultStep(type as CleanStepType)
   draft.steps.push(step)
+  const last = draft.steps[draft.steps.length - 2]
+  positions[step.key] = last
+    ? { x: pos(last).x + 264, y: pos(last).y }
+    : { x: 32, y: 56 }
   selectedKey.value = step.key
 }
 
 function removeStep(index: number): void {
   const [removed] = draft.steps.splice(index, 1)
+  if (removed) delete positions[removed.key]
   if (removed && selectedKey.value === removed.key) {
     selectedKey.value = draft.steps[Math.min(index, draft.steps.length - 1)]?.key ?? null
   }
+  resolveOverlaps()
 }
 
-function onDragStart(index: number): void {
-  dragIndex.value = index
-}
-
-function onDragOver(step: EditableStep): void {
-  dragOverKey.value = step.key
-}
-
-function onDrop(targetIndex: number): void {
-  const from = dragIndex.value
-  dragIndex.value = null
-  dragOverKey.value = null
-  if (from === null || from === targetIndex) return
+function moveStep(index: number, delta: number): void {
+  const target = index + delta
+  if (target < 0 || target >= draft.steps.length) return
   const rows = draft.steps
-  const [item] = rows.splice(from, 1)
-  rows.splice(targetIndex, 0, item)
+  const [item] = rows.splice(index, 1)
+  rows.splice(target, 0, item)
+  layoutNodes()
 }
 
 function resetPrompt(step: EditableStep): void {
@@ -598,8 +737,8 @@ async function runQuick(): Promise<void> {
     <BaseModal
       v-model:open="editorOpen"
       :title="editorTitle"
-      description="步骤按从上到下顺序执行；大模型步骤选择模型路由，不需要填写任何 ID。"
-      :width="1040"
+      description="横向画布：拖动节点调整位置，拖动节点右侧圆点到另一个节点可调整执行顺序；大模型步骤选择模型路由，不需要填写任何 ID。"
+      :width="1280"
     >
       <div class="editor">
         <div class="form-grid">
@@ -625,9 +764,10 @@ async function runQuick(): Promise<void> {
           <header class="editor__section-head">
             <div>
               <strong>流程画布</strong>
-              <span class="caption">共 {{ draft.steps.length }} 个节点 · 从上到下执行，拖拽节点可排序</span>
+              <span class="caption">共 {{ draft.steps.length }} 个节点 · 横向排布；拖动节点换位置，拖动右侧圆点到另一个节点可调整执行顺序</span>
             </div>
             <div class="canvas-tools">
+              <button type="button" class="icon-btn" title="横向整理" @click="layoutNodes">整理</button>
               <button type="button" class="icon-btn" title="缩小" @click="zoomBy(-0.1)">−</button>
               <span class="caption">{{ Math.round(canvasZoom * 100) }}%</span>
               <button type="button" class="icon-btn" title="放大" @click="zoomBy(0.1)">＋</button>
@@ -652,41 +792,52 @@ async function runQuick(): Promise<void> {
               </button>
             </aside>
 
-            <div class="canvas" :style="{ zoom: canvasZoom }">
-              <div v-if="!draft.steps.length" class="canvas-empty">
-                画布还是空的。从左侧步骤库点击节点，按「归一化 → 规则清洗 → 大模型 → 分段」的顺序搭建。
-              </div>
-              <div v-else class="flow">
-                <template v-for="(step, index) in draft.steps" :key="step.key">
-                  <div
-                    class="canvas-node"
-                    :class="{
-                      'is-selected': selectedKey === step.key,
-                      'is-dragging': dragIndex === index,
-                      'is-over': dragOverKey === step.key && dragIndex !== index,
-                    }"
-                    draggable="true"
-                    @click="selectStep(step)"
-                    @dragstart="onDragStart(index)"
-                    @dragover.prevent="onDragOver(step)"
-                    @drop.prevent="onDrop(index)"
-                    @dragend="dragIndex = null; dragOverKey = null"
-                  >
-                    <div class="canvas-node__head">
-                      <span class="drag-handle" title="拖拽排序">⠿</span>
-                      <span class="node-index">{{ index + 1 }}</span>
-                      <div class="node-title">
-                        <b>{{ stepTypeMeta(step.type).label }}</b>
-                        <small>{{ stepSummary(step) }}</small>
-                      </div>
-                      <button type="button" class="node-del" title="删除节点" @click.stop="removeStep(index)">×</button>
+            <div class="canvas-scroll">
+              <div
+                ref="stageRef"
+                class="canvas-stage"
+                :style="{ width: `${stageSize.width}px`, height: `${stageSize.height}px`, zoom: canvasZoom }"
+              >
+                <svg class="wires" :width="stageSize.width" :height="stageSize.height" aria-hidden="true">
+                  <path v-for="c in connections" :key="c.key" :d="c.path" class="wire" />
+                  <path v-if="linking" :d="linkPreviewPath" class="wire is-temp" />
+                </svg>
+                <div v-if="!draft.steps.length" class="canvas-empty">
+                  画布还是空的。从左侧步骤库点击节点，按「归一化 → 规则清洗 → 大模型 → 分段」的顺序搭建。
+                </div>
+                <div
+                  v-for="(step, index) in draft.steps"
+                  :key="step.key"
+                  class="canvas-node"
+                  :class="{
+                    'is-selected': selectedKey === step.key,
+                    'is-dragging': draggingKey === step.key,
+                  }"
+                  :style="{ left: `${pos(step).x}px`, top: `${pos(step).y}px` }"
+                  :data-node-key="step.key"
+                  @click="selectStep(step)"
+                  @pointerdown="onNodePointerDown($event, step)"
+                  @pointermove="onNodePointerMove($event)"
+                  @pointerup="onNodePointerUp"
+                  @pointercancel="onNodePointerUp"
+                >
+                  <span class="node-port node-port--in" aria-hidden="true"></span>
+                  <span
+                    class="node-port node-port--out"
+                    title="拖到另一个节点，把它排到这个节点之后"
+                    @pointerdown.stop="startLink($event, step)"
+                  ></span>
+                  <div class="canvas-node__head">
+                    <span class="drag-handle" title="拖动节点">⠿</span>
+                    <span class="node-index">{{ index + 1 }}</span>
+                    <div class="node-title">
+                      <b>{{ stepTypeMeta(step.type).label }}</b>
+                      <small>{{ stepSummary(step) }}</small>
                     </div>
-                    <p class="node-desc">{{ stepTypeMeta(step.type).description }}</p>
+                    <button type="button" class="node-del" title="删除节点" @click.stop="removeStep(index)">×</button>
                   </div>
-                  <div v-if="index < draft.steps.length - 1" class="canvas-link">
-                    <span></span>
-                  </div>
-                </template>
+                  <p class="node-desc">{{ stepTypeMeta(step.type).description }}</p>
+                </div>
               </div>
             </div>
 
@@ -694,9 +845,13 @@ async function runQuick(): Promise<void> {
               <template v-if="selectedStep">
                 <header class="inspector__head">
                   <span class="node-index">{{ selectedIndex + 1 }}</span>
-                  <div>
+                  <div class="inspector__title">
                     <b>{{ stepTypeMeta(activeStep.type).label }}</b>
                     <small>{{ stepTypeMeta(activeStep.type).description }}</small>
+                  </div>
+                  <div class="inspector__move">
+                    <button type="button" :disabled="selectedIndex <= 0" title="提前一步" @click="moveStep(selectedIndex, -1)">←</button>
+                    <button type="button" :disabled="selectedIndex >= draft.steps.length - 1" title="延后一步" @click="moveStep(selectedIndex, 1)">→</button>
                   </div>
                 </header>
 
@@ -1142,8 +1297,8 @@ async function runQuick(): Promise<void> {
 .editor__section {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 13px 14px;
+  gap: 14px;
+  padding: 17px 18px;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.018);
@@ -1164,23 +1319,23 @@ async function runQuick(): Promise<void> {
 /* ---------- 流程画布 ---------- */
 .workbench {
   display: grid;
-  grid-template-columns: 172px minmax(0, 1fr) 318px;
-  gap: 10px;
+  grid-template-columns: 214px minmax(0, 1fr) 330px;
+  gap: 14px;
   align-items: stretch;
 }
 .palette {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px;
+  gap: 8px;
+  height: 460px;
+  padding: 12px;
+  overflow-y: auto;
   border: 1px solid var(--glass-line-soft);
   border-radius: 12px;
   background: rgba(11, 15, 21, 0.5);
-  max-height: 540px;
-  overflow: auto;
 }
 .palette__title {
-  padding: 2px 4px 4px;
+  padding: 0 2px 4px;
   font-size: 10.5px;
   letter-spacing: 0.09em;
   text-transform: uppercase;
@@ -1189,11 +1344,11 @@ async function runQuick(): Promise<void> {
 .palette-item {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 8px 9px;
+  gap: 4px;
+  padding: 10px 11px;
   text-align: left;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 10px;
   background: rgba(255, 255, 255, 0.025);
   cursor: pointer;
   transition: background 150ms ease, border-color 150ms ease;
@@ -1204,8 +1359,12 @@ async function runQuick(): Promise<void> {
   color: var(--txt);
 }
 .palette-item small {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   font-size: 10.5px;
-  line-height: 1.45;
+  line-height: 1.55;
   color: var(--txt-3);
 }
 .palette-item:hover:not(:disabled) {
@@ -1216,65 +1375,75 @@ async function runQuick(): Promise<void> {
   opacity: 0.38;
   cursor: not-allowed;
 }
-.canvas {
+.canvas-scroll {
   position: relative;
+  height: 460px;
   overflow: auto;
-  max-height: 540px;
-  padding: 18px 16px;
   border: 1px solid var(--glass-line-soft);
   border-radius: 12px;
-  background:
-    radial-gradient(120% 80% at 18% 0%, rgba(145, 168, 204, 0.075), transparent 62%),
-    repeating-linear-gradient(0deg, transparent 0 23px, rgba(187, 188, 203, 0.045) 23px 24px),
-    repeating-linear-gradient(90deg, transparent 0 23px, rgba(187, 188, 203, 0.045) 23px 24px),
-    rgba(6, 9, 13, 0.62);
+  background: rgba(6, 9, 13, 0.62);
+}
+.canvas-stage {
+  position: relative;
+  min-width: 100%;
+  background-image:
+    radial-gradient(120% 90% at 12% 0%, rgba(145, 168, 204, 0.08), transparent 60%),
+    repeating-linear-gradient(0deg, transparent 0 23px, rgba(187, 188, 203, 0.05) 23px 24px),
+    repeating-linear-gradient(90deg, transparent 0 23px, rgba(187, 188, 203, 0.05) 23px 24px);
+}
+.wires {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.wire {
+  fill: none;
+  stroke: rgba(145, 168, 204, 0.55);
+  stroke-width: 1.6;
+}
+.wire.is-temp {
+  stroke: var(--acc);
+  stroke-dasharray: 5 4;
 }
 .canvas-empty {
+  position: absolute;
+  inset: 0;
   display: grid;
   place-items: center;
-  min-height: 240px;
+  max-width: 430px;
+  margin: auto;
   padding: 28px;
   text-align: center;
   font-size: 12px;
   line-height: 1.85;
   color: var(--txt-3);
 }
-.flow {
-  display: flex;
-  flex-direction: column;
-  max-width: 470px;
-  margin: 0 auto;
-}
 .canvas-node {
-  position: relative;
-  padding: 10px 12px;
+  position: absolute;
+  width: 220px;
+  padding: 12px 13px;
   border: 1px solid var(--glass-line-soft);
   border-radius: 12px;
   background: linear-gradient(180deg, rgba(30, 37, 49, 0.94), rgba(16, 21, 29, 0.94));
   box-shadow: 0 10px 22px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   cursor: grab;
+  user-select: none;
+  touch-action: none;
   transition: border-color 160ms ease, box-shadow 160ms ease;
 }
 .canvas-node:hover {
-  border-color: rgba(187, 188, 203, 0.26);
+  border-color: rgba(187, 188, 203, 0.28);
 }
 .canvas-node.is-selected {
   border-color: var(--acc);
   box-shadow: 0 0 0 1px rgba(145, 168, 204, 0.42), 0 12px 26px rgba(0, 0, 0, 0.42);
 }
 .canvas-node.is-dragging {
-  opacity: 0.4;
-}
-.canvas-node.is-over::before {
-  content: '';
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  top: -6px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--acc);
-  box-shadow: 0 0 8px rgba(145, 168, 204, 0.7);
+  z-index: 3;
+  cursor: grabbing;
+  box-shadow: 0 18px 36px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(145, 168, 204, 0.3);
 }
 .canvas-node__head {
   display: flex;
@@ -1288,6 +1457,26 @@ async function runQuick(): Promise<void> {
   letter-spacing: -1px;
   cursor: grab;
   user-select: none;
+}
+.node-port {
+  position: absolute;
+  top: 41px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(145, 168, 204, 0.85);
+  background: #0d131b;
+}
+.node-port--in {
+  left: -6px;
+}
+.node-port--out {
+  right: -6px;
+  background: rgba(145, 168, 204, 0.9);
+  cursor: crosshair;
+}
+.node-port--out:hover {
+  box-shadow: 0 0 0 4px rgba(145, 168, 204, 0.2);
 }
 .node-index {
   display: grid;
@@ -1336,49 +1525,61 @@ async function runQuick(): Promise<void> {
   color: var(--sev);
 }
 .node-desc {
-  margin: 6px 0 0 29px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 7px 0 0 29px;
   font-size: 10.5px;
   line-height: 1.55;
   color: var(--txt-3);
 }
-.canvas-link {
-  position: relative;
-  display: flex;
-  justify-content: center;
-  height: 26px;
-}
-.canvas-link::before {
-  content: '';
-  width: 1px;
-  height: 100%;
-  background: linear-gradient(180deg, rgba(187, 188, 203, 0.35), rgba(145, 168, 204, 0.55));
-}
-.canvas-link span {
-  position: absolute;
-  bottom: 0;
-  width: 7px;
-  height: 7px;
-  border-right: 1px solid rgba(145, 168, 204, 0.75);
-  border-bottom: 1px solid rgba(145, 168, 204, 0.75);
-  transform: rotate(45deg);
-}
 .inspector {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 12px;
+  gap: 14px;
+  height: 460px;
+  padding: 14px;
+  overflow-y: auto;
   border: 1px solid var(--glass-line-soft);
   border-radius: 12px;
-  background: rgba(11, 15, 21, 0.5);
-  max-height: 540px;
-  overflow: auto;
+  background: rgba(11, 15, 21, 0.58);
 }
 .inspector__head {
   display: flex;
-  gap: 9px;
+  gap: 10px;
   align-items: flex-start;
-  padding-bottom: 10px;
+  padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
+}
+.inspector__title {
+  flex: 1;
+  min-width: 0;
+}
+.inspector__move {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+.inspector__move button {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.inspector__move button:hover:not(:disabled) {
+  border-color: var(--acc);
+  color: var(--txt);
+}
+.inspector__move button:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
 }
 .inspector__head b {
   display: block;
@@ -1655,9 +1856,13 @@ async function runQuick(): Promise<void> {
   line-height: 1.75;
   color: var(--txt-2);
 }
-@media (max-width: 1080px) {
+@media (max-width: 1240px) {
   .workbench {
-    grid-template-columns: 150px minmax(0, 1fr) 270px;
+    grid-template-columns: 190px minmax(0, 1fr);
+  }
+  .inspector {
+    grid-column: 1 / -1;
+    height: 320px;
   }
 }
 @media (max-width: 860px) {
@@ -1674,6 +1879,7 @@ async function runQuick(): Promise<void> {
   .palette {
     flex-direction: row;
     flex-wrap: wrap;
+    height: auto;
     max-height: none;
   }
   .palette__title {
@@ -1682,9 +1888,12 @@ async function runQuick(): Promise<void> {
   .palette-item {
     flex: 1 1 140px;
   }
-  .canvas,
+  .canvas-scroll {
+    height: 380px;
+  }
   .inspector {
-    max-height: none;
+    height: auto;
+    max-height: 420px;
   }
 }
 </style>
