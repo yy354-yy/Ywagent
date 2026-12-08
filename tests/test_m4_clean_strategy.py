@@ -1,7 +1,7 @@
 """知识加工（清洗策略）单元 + 集成测试（金仓实库；前缀 TESTSCC / pytest-clean）。
 
 覆盖：
-- 步骤类型选项为中文，OCR 明确禁用；
+- 步骤类型选项为中文，OCR 步骤已接入且可配置；
 - normalize_clean_steps 的类型/正则/长度/步数校验与参数收敛；
 - 策略 CRUD、重名 409、revision CAS 冲突、停用后不可被上传引用；
 - 上传按 strategy_id 快照步骤到 document_version.parse_meta_json；
@@ -64,7 +64,7 @@ def _cleanup(session) -> None:
 
 # ---------------------------------------------------------------- 单元：选项与校验
 
-def test_step_options_are_chinese_and_ocr_disabled() -> None:
+def test_step_options_are_chinese_and_ocr_enabled() -> None:
     opts = {o["type"]: o for o in clean_step_options()}
     assert set(opts) == {
         CLEAN_STEP_NORMALIZE, CLEAN_STEP_HTML_MD, CLEAN_STEP_EXCLUDE_LINES,
@@ -73,8 +73,34 @@ def test_step_options_are_chinese_and_ocr_disabled() -> None:
     }
     assert opts[CLEAN_STEP_SPLIT_SEPARATOR]["label"] == "按分隔符分段"
     assert opts[CLEAN_STEP_LLM_SPLIT]["label"] == "大模型语义分段"
-    assert opts[CLEAN_STEP_OCR]["disabled"] is True
+    assert opts[CLEAN_STEP_OCR]["label"] == "OCR 识别"
+    assert opts[CLEAN_STEP_OCR]["disabled"] is False
+    assert {x["value"] for x in opts[CLEAN_STEP_OCR]["ocr_langs"]} >= {"ch", "en"}
+    assert {x["value"] for x in opts[CLEAN_STEP_OCR]["ocr_modes"]} == {"AUTO", "FORCE"}
+    assert {x["value"] for x in opts[CLEAN_STEP_OCR]["ocr_backends"]} >= {
+        "AUTO", "MINERU", "PADDLE", "GENERIC"}
     assert all(o["label"] != o["type"] for o in opts.values())
+
+
+def test_ocr_step_normalized_with_defaults() -> None:
+    steps = normalize_clean_steps([
+        {"type": CLEAN_STEP_OCR},
+        {"type": CLEAN_STEP_OCR, "lang": "en", "mode": "force",
+         "backend": "paddle", "min_chars": 99999, "route_key": " OCR "},
+    ])
+    assert steps[0] == {"type": CLEAN_STEP_OCR, "route_key": None, "lang": "ch",
+                        "mode": "AUTO", "backend": "AUTO", "min_chars": 20}
+    assert steps[1]["mode"] == "FORCE"
+    assert steps[1]["backend"] == "PADDLE"
+    assert steps[1]["lang"] == "en"
+    assert steps[1]["min_chars"] == 5000
+    assert steps[1]["route_key"] == "OCR"
+    # 非法语言/模式/后端回落到默认，不报错（避免历史策略无法加载）
+    fallback = normalize_clean_steps([{
+        "type": CLEAN_STEP_OCR, "lang": "xx", "mode": "WHATEVER",
+        "backend": "unknown"}])[0]
+    assert (fallback["lang"], fallback["mode"], fallback["backend"]) == (
+        "ch", "AUTO", "AUTO")
 
 
 def test_llm_prompt_defaults_and_variables_exposed() -> None:
@@ -173,6 +199,76 @@ def test_preview_split_separator_without_hit_keeps_section() -> None:
     ])
     assert out["section_count"] == 1
     assert out["after"] == "没有分隔符"
+
+
+def test_preview_ocr_step_notes_parse_stage() -> None:
+    out = preview_clean_text("正文", [{"type": CLEAN_STEP_OCR}])
+    assert out["after"] == "正文"
+    assert any("解析阶段" in w for w in out["warnings"])
+    trace = out["trace"][0]
+    assert trace["type"] == CLEAN_STEP_OCR and trace["chars_after"] == 2
+
+
+def test_apply_clean_strategy_ocr_note_by_doc_type() -> None:
+    from backend.core.modules.knowledge.pipeline import Section, apply_clean_strategy
+
+    _, warnings = apply_clean_strategy(
+        [Section(section_path="ROOT", text="正文")],
+        [{"type": CLEAN_STEP_OCR}], doc_type="MD")
+    assert any("仅对扫描件/图片生效" in w for w in warnings)
+
+    _, applied = apply_clean_strategy(
+        [Section(section_path="OCR 第 1 页", text="识别正文", page_no=1)],
+        [{"type": CLEAN_STEP_OCR}], doc_type="IMAGE")
+    assert any("已在解析阶段执行" in w for w in applied)
+
+
+def test_parse_image_requires_ocr_step() -> None:
+    from backend.core.modules.knowledge.pipeline import parse_document
+
+    with pytest.raises(ApiError) as err:
+        parse_document("IMAGE", b"\x89PNG fake", filename="screen.png")
+    assert err.value.code == "KB-1001"
+    assert err.value.details.get("reason") == "image_requires_ocr"
+
+
+def test_doc_type_for_image_suffixes() -> None:
+    from backend.core.modules.knowledge.pipeline import doc_type_for
+
+    for name in ("scan.png", "scan.JPG", "scan.jpeg", "scan.tiff", "scan.webp"):
+        assert doc_type_for(name) == "IMAGE"
+    assert doc_type_for("handbook.pdf") == "PDF"
+
+
+def test_parse_image_uses_ocr_route_and_backend(monkeypatch) -> None:
+    from backend.core.engines.model_gateway.engine import ModelGateway
+    from backend.core.modules.knowledge.pipeline import parse_document
+
+    seen: dict = {}
+
+    def fake_ocr(self, data, **kwargs):  # noqa: ANN001, ANN003
+        seen.update(kwargs)
+        return {"text": "识别正文", "page_texts": ["识别正文", "第二页"],
+                "engine": "paddle", "pages": 2, "model": "stub"}
+
+    monkeypatch.setattr(ModelGateway, "ocr", fake_ocr)
+    sections = parse_document("IMAGE", b"fake-png", ocr={
+        "type": CLEAN_STEP_OCR, "route_key": None, "lang": "en",
+        "mode": "AUTO", "backend": "PADDLE", "min_chars": 20,
+    }, filename="scan.png")
+    assert seen["lang"] == "en" and seen["backend"] == "PADDLE"
+    assert [s.section_path for s in sections] == ["OCR 第 1 页", "OCR 第 2 页"]
+    assert sections[0].text == "识别正文"
+
+
+def test_ocr_style_detection() -> None:
+    from backend.core.engines.model_gateway.engine import ResolvedRoute, _ocr_style
+
+    assert _ocr_style(ResolvedRoute(base_url="http://h/v1", model_name="mineru"), None) == "MINERU"
+    assert _ocr_style(ResolvedRoute(base_url="http://h", model_name="pp-ocr-v4"), None) == "PADDLE"
+    assert _ocr_style(ResolvedRoute(base_url="http://h", model_name="x"), None) == "GENERIC"
+    assert _ocr_style(ResolvedRoute(base_url="http://h", model_name="x"), "mineru") == "MINERU"
+    assert _ocr_style(ResolvedRoute(base_url="http://h", model_name="mineru"), "GENERIC") == "GENERIC"
 
 
 def test_normalize_clean_config_keeps_strategy_reference() -> None:

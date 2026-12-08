@@ -889,6 +889,12 @@ export interface CleanStepDto {
   maxChars?: number
   /** LLM_SPLIT 目标语义段长度 */
   targetChars?: number
+  /** OCR：null=平台默认 OCR 路由（需先在模型配置登记 OCR 模型） */
+  lang?: string
+  mode?: 'AUTO' | 'FORCE'
+  backend?: 'AUTO' | 'MINERU' | 'PADDLE' | 'GENERIC'
+  /** OCR 自动模式：页面文本少于该字数视为扫描页 */
+  minChars?: number
 }
 
 export interface CleanStrategyDto {
@@ -918,6 +924,10 @@ export interface CleanStepTypeOptionDto {
   defaultSystemPrompt?: string
   defaultPromptTemplate?: string
   promptVariables?: string[]
+  /** OCR 步骤参数选项 */
+  ocrLangs?: { value: string; label: string }[]
+  ocrModes?: { value: string; label: string; desc: string }[]
+  ocrBackends?: { value: string; label: string }[]
 }
 
 export interface CleanModelRouteOptionDto {
@@ -931,6 +941,8 @@ export interface CleanStrategyOptionsDto {
   stepTypes: CleanStepTypeOptionDto[]
   separatorPresets: { value: string; label: string }[]
   modelRoutes: CleanModelRouteOptionDto[]
+  /** OCR 能力路由（未配置时为平台默认占位） */
+  ocrRoutes: CleanModelRouteOptionDto[]
   llmFailurePolicies: { value: string; label: string; desc: string }[]
 }
 

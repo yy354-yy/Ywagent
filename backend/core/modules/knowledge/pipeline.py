@@ -168,16 +168,27 @@ class Section:
 def doc_type_for(filename: str) -> str:
     suffix = (filename.rsplit(".", 1)[-1] if "." in filename else "").lower()
     return {"md": "MD", "txt": "MD", "pdf": "PDF", "docx": "WORD", "doc": "WORD",
-            "xlsx": "EXCEL", "xls": "EXCEL", "html": "HTML"}.get(suffix, "MD")
+            "xlsx": "EXCEL", "xls": "EXCEL", "html": "HTML",
+            "png": "IMAGE", "jpg": "IMAGE", "jpeg": "IMAGE", "bmp": "IMAGE",
+            "tif": "IMAGE", "tiff": "IMAGE", "webp": "IMAGE"}.get(suffix, "MD")
 
 
-def parse_document(doc_type: str, data: bytes) -> list[Section]:
-    """分类型解析出纯文本 + 章节；不可解析内容抛 KB-1001（→ FAILED）。"""
+def parse_document(
+    doc_type: str, data: bytes, *,
+    ocr: dict[str, Any] | None = None, filename: str = "",
+) -> list[Section]:
+    """分类型解析出纯文本 + 章节；不可解析内容抛 KB-1001（→ FAILED）。
+
+    ocr：清洗策略里 OCR 步骤的配置（route_key/lang/mode/backend/min_chars）。
+    传入时：图片直接识别；PDF 文本不足（或 mode=FORCE）时回退 OCR。
+    """
     try:
         if doc_type in ("MD", "WIKI", "CASE", "HTML"):
             return _parse_text(data.decode("utf-8"))
         if doc_type == "PDF":
-            return _parse_pdf(data)
+            return _parse_pdf(data, ocr=ocr, filename=filename or "document.pdf")
+        if doc_type == "IMAGE":
+            return _parse_image(data, ocr=ocr, filename=filename or "image.png")
         if doc_type == "WORD":
             return _parse_docx(data)
         if doc_type == "EXCEL":
@@ -406,7 +417,24 @@ CLEAN_STEP_REGEX_REPLACE = "REGEX_REPLACE"  # 正则/文本替换
 CLEAN_STEP_SPLIT_SEPARATOR = "SPLIT_SEPARATOR"  # 按自定义分隔符机械分段
 CLEAN_STEP_LLM_CLEAN = "LLM_CLEAN"          # 大模型清洗（去噪/纠错/断行修复）
 CLEAN_STEP_LLM_SPLIT = "LLM_SPLIT"          # 大模型语义分段（插入切分边界）
-CLEAN_STEP_OCR = "OCR"                      # 预留位：OCR 服务尚未接入
+CLEAN_STEP_OCR = "OCR"                      # OCR 识别（扫描件/图片；解析阶段执行）
+
+OCR_MODE_AUTO = "AUTO"      # 仅当文本不足（扫描件/图片）时识别
+OCR_MODE_FORCE = "FORCE"    # 强制识别并替换原文（内嵌文本乱码时用）
+OCR_MODES: tuple[str, ...] = (OCR_MODE_AUTO, OCR_MODE_FORCE)
+
+OCR_BACKEND_AUTO = "AUTO"   # 按模型名/地址自动识别 MinerU 或 PaddleOCR
+OCR_BACKENDS: tuple[str, ...] = ("AUTO", "MINERU", "PADDLE", "GENERIC")
+
+# 常见 OCR 语言码（PaddleOCR/MinerU 通用口径）
+OCR_LANGS: tuple[tuple[str, str], ...] = (
+    ("ch", "中文（简体）"),
+    ("en", "英文"),
+    ("chinese_cht", "中文（繁体）"),
+    ("japan", "日文"),
+    ("korean", "韩文"),
+)
+OCR_LANG_CODES: tuple[str, ...] = tuple(code for code, _ in OCR_LANGS)
 
 CLEAN_STEP_TYPES: tuple[str, ...] = (
     CLEAN_STEP_NORMALIZE, CLEAN_STEP_HTML_MD, CLEAN_STEP_EXCLUDE_LINES,
@@ -422,7 +450,7 @@ STEP_LABELS: dict[str, str] = {
     CLEAN_STEP_SPLIT_SEPARATOR: "按分隔符分段",
     CLEAN_STEP_LLM_CLEAN: "大模型清洗",
     CLEAN_STEP_LLM_SPLIT: "大模型语义分段",
-    CLEAN_STEP_OCR: "OCR 识别（未接入）",
+    CLEAN_STEP_OCR: "OCR 识别",
 }
 
 # LLM 步骤的默认提示词（前端通过 /clean-strategies/options 读取，可改可恢复）
@@ -494,8 +522,21 @@ def clean_step_options() -> list[dict[str, Any]]:
          "default_prompt_template": DEFAULT_LLM_SPLIT_PROMPT,
          "prompt_variables": list(_LLM_SPLIT_VARS)},
         {"type": CLEAN_STEP_OCR, "label": STEP_LABELS[CLEAN_STEP_OCR],
-         "description": "扫描件/图片文字识别；平台尚未接入 OCR 服务，当前步骤会被跳过",
-         "disabled": True},
+         "description": "扫描件/图片先文字识别再清洗分段；解析阶段执行，支持 MinerU / PaddleOCR / 通用 OCR 服务",
+         "disabled": False,
+         "ocr_langs": [{"value": code, "label": label} for code, label in OCR_LANGS],
+         "ocr_modes": [
+             {"value": OCR_MODE_AUTO, "label": "自动（仅扫描件/图片）",
+              "desc": "PDF 无可用文本或图片时识别，已有文本的文档不重复识别"},
+             {"value": OCR_MODE_FORCE, "label": "强制识别",
+              "desc": "无论是否已有文本都识别并替换，适合内嵌文本乱码的扫描件"},
+         ],
+         "ocr_backends": [
+             {"value": "AUTO", "label": "自动识别（推荐）"},
+             {"value": "MINERU", "label": "MinerU（/file_parse 整包解析）"},
+             {"value": "PADDLE", "label": "PaddleOCR（/ocr 图片识别）"},
+             {"value": "GENERIC", "label": "通用 /ocr 接口"},
+         ]},
     ]
 
 
@@ -602,6 +643,20 @@ def normalize_clean_steps(raw: Any) -> list[dict[str, Any]]:
                     "max": _MAX_SEPARATOR_CHARS})
             step["separator"] = separator
             step["keep_separator"] = bool(item.get("keep_separator", False))
+        elif stype == CLEAN_STEP_OCR:
+            route_key = item.get("route_key")
+            step["route_key"] = str(route_key).strip()[:64] if route_key else None
+            lang = str(item.get("lang") or "ch").strip()
+            step["lang"] = lang if lang in OCR_LANG_CODES else "ch"
+            mode = str(item.get("mode") or OCR_MODE_AUTO).upper()
+            step["mode"] = mode if mode in OCR_MODES else OCR_MODE_AUTO
+            backend = str(item.get("backend") or OCR_BACKEND_AUTO).upper()
+            step["backend"] = backend if backend in OCR_BACKENDS else OCR_BACKEND_AUTO
+            try:
+                min_chars = int(item.get("min_chars", 20))
+            except (TypeError, ValueError):
+                min_chars = 20
+            step["min_chars"] = max(0, min(min_chars, 5000))
         elif stype in (CLEAN_STEP_LLM_CLEAN, CLEAN_STEP_LLM_SPLIT):
             route_key = item.get("route_key")
             step["route_key"] = str(route_key).strip()[:64] if route_key else None
@@ -794,20 +849,71 @@ def _split_sections_by_separator(
             for i, piece in enumerate(parts)]
 
 
+def ocr_request_from_steps(steps: Any) -> dict[str, Any] | None:
+    """取策略里的 OCR 步骤配置（解析阶段使用；无 OCR 步骤返回 None）。"""
+    for step in normalize_clean_steps(steps):
+        if step["type"] == CLEAN_STEP_OCR:
+            return step
+    return None
+
+
+def _ocr_sections(
+    data: bytes, filename: str, cfg: dict[str, Any],
+) -> list[Section]:
+    """调用 OCR 模型把文件识别成章节（逐页优先，MinerU 整包则按 Markdown 切）。"""
+    from backend.core.engines.model_gateway.engine import ModelGateway
+
+    result = ModelGateway().ocr(
+        data, filename=filename, route_key=cfg.get("route_key"),
+        lang=str(cfg.get("lang") or "ch"),
+        backend=str(cfg.get("backend") or "AUTO"))
+    page_texts = [str(t) for t in (result.get("page_texts") or []) if str(t).strip()]
+    if page_texts:
+        return [Section(section_path=f"OCR 第 {index} 页", text=text, page_no=index)
+                for index, text in enumerate(page_texts, start=1)]
+    body = str(result.get("text") or "").strip()
+    if not body:
+        raise ApiError(ERR_PARSE_FAILED, details={"reason": "ocr_empty_text"})
+    try:
+        return _parse_text(body)
+    except ApiError:
+        return [Section(section_path="OCR", text=body)]
+
+
+def _ocr_applied(sections: list[Section]) -> bool:
+    return any(sec.section_path.startswith("OCR") for sec in sections)
+
+
 def apply_clean_strategy(
     sections: list[Section], steps: Any, *,
     llm_failure_policy: str = LLM_FAILURE_FALLBACK,
+    doc_type: str | None = None,
 ) -> tuple[list[Section], list[str]]:
-    """按有序步骤执行清洗/语义分段；返回（章节列表, 警告列表）。"""
+    """按有序步骤执行清洗/语义分段；返回（章节列表, 警告列表）。
+
+    OCR 步骤在解析阶段执行（见 parse_document），这里只做状态说明，
+    避免对已识别文本重复调用 OCR 服务。
+    """
     normalized = normalize_clean_steps(steps)
     policy = (llm_failure_policy if llm_failure_policy in LLM_FAILURE_POLICIES
               else LLM_FAILURE_FALLBACK)
     warnings: list[str] = []
     current = list(sections)
+    ocr_done = _ocr_applied(current)
     for step in normalized:
         stype = step["type"]
         if stype == CLEAN_STEP_OCR:
-            warnings.append("OCR 步骤尚未接入（平台无 OCR 服务），本次已跳过")
+            if ocr_done:
+                pages = sum(1 for sec in current if sec.section_path.startswith("OCR"))
+                warnings.append(
+                    f"OCR 已在解析阶段执行（识别 {pages or 1} 段），此处不重复调用")
+            elif doc_type == "IMAGE":
+                warnings.append("OCR 未执行：未配置 OCR 模型路由，图片无法解析")
+            elif doc_type == "PDF":
+                warnings.append("OCR 未触发：文档已有可用文本（自动模式）；如需强制识别请选「强制识别」")
+            else:
+                warnings.append(
+                    f"OCR 步骤仅对扫描件/图片生效，当前文档类型 {doc_type or '未知'} 已跳过")
             continue
         if stype == CLEAN_STEP_SPLIT_SEPARATOR:
             nxt: list[Section] = []
@@ -872,7 +978,9 @@ def preview_clean_text(
         warning_start = len(warnings)
         try:
             if stype == CLEAN_STEP_OCR:
-                warnings.append("OCR 步骤尚未接入（平台无 OCR 服务），本次已跳过")
+                warnings.append(
+                    "OCR 在解析阶段对扫描件/图片生效，文本预览不重复识别；"
+                    "上传扫描件或图片时即可验证识别效果")
             elif stype == CLEAN_STEP_SPLIT_SEPARATOR:
                 nxt: list[Section] = []
                 for sec in current:
@@ -956,21 +1064,51 @@ def _parse_text(content: str) -> list[Section]:
     return sections
 
 
-def _parse_pdf(data: bytes) -> list[Section]:
+def _parse_pdf(
+    data: bytes, *, ocr: dict[str, Any] | None = None, filename: str = "document.pdf",
+) -> list[Section]:
     import io
 
     import pdfplumber
 
-    sections: list[Section] = []
+    pages: list[tuple[int, str]] = []
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
-            body = (page.extract_text() or "").strip()
-            if body:
-                sections.append(Section(section_path=f"page {page_no}", text=body,
-                                        page_no=page_no))
+            pages.append((page_no, (page.extract_text() or "").strip()))
+    if ocr:
+        min_chars = int(ocr.get("min_chars") or 20)
+        total = sum(len(body) for _, body in pages)
+        forced = str(ocr.get("mode") or OCR_MODE_AUTO) == OCR_MODE_FORCE
+        scanned = not pages or total < min_chars * max(1, len(pages))
+        if forced or scanned:
+            try:
+                return _ocr_sections(data, filename, ocr)
+            except ApiError:
+                if forced or not total:
+                    raise
+                logger.warning(
+                    "PDF 文本不足且 OCR 失败，回退内嵌文本（%s 字）", total,
+                    exc_info=True)
+    sections = [Section(section_path=f"page {page_no}", text=body, page_no=page_no)
+                for page_no, body in pages if body]
     if not sections:
-        raise ApiError(ERR_PARSE_FAILED, details={"reason": "no extractable text"})
+        raise ApiError(ERR_PARSE_FAILED, details={
+            "reason": "no extractable text",
+            "hint": "扫描件请在清洗策略中加入并配置「OCR 识别」步骤",
+        })
     return sections
+
+
+def _parse_image(
+    data: bytes, *, ocr: dict[str, Any] | None = None, filename: str = "image.png",
+) -> list[Section]:
+    """图片文档：必须配置 OCR 步骤，否则给出可操作提示。"""
+    if not ocr:
+        raise ApiError(ERR_PARSE_FAILED, details={
+            "reason": "image_requires_ocr",
+            "hint": "图片文档需要在清洗策略中加入「OCR 识别」步骤并配置 OCR 模型",
+        })
+    return _ocr_sections(data, filename, ocr)
 
 
 def _parse_docx(data: bytes) -> list[Section]:
@@ -1219,15 +1357,20 @@ def process_document(
     # ---- parse + 清洗（按上传时选定的策略） ----
     try:
         raw = _load_object(meta[2])
-        sections = parse_document(meta[1], raw)
         parse_meta = _load_parse_meta(doc_version_id)
         clean_cfg = parse_meta.get("clean_config") if isinstance(parse_meta, dict) else None
         clean_cfg = normalize_clean_config(clean_cfg)
+        ocr_cfg = None
+        if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
+            ocr_cfg = ocr_request_from_steps(clean_cfg.get("steps"))
+        filename = "document.pdf" if meta[1] == "PDF" else "image.png"
+        sections = parse_document(meta[1], raw, ocr=ocr_cfg, filename=filename)
         if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
             sections, clean_warnings = apply_clean_strategy(
                 sections, clean_cfg.get("steps"),
                 llm_failure_policy=clean_cfg.get("llm_failure_policy")
-                or LLM_FAILURE_FALLBACK)
+                or LLM_FAILURE_FALLBACK,
+                doc_type=meta[1])
             for warning in clean_warnings:
                 logger.warning("knowledge clean warning doc_version=%s: %s",
                                doc_version_id, warning)

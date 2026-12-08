@@ -36,6 +36,7 @@ const options = ref<CleanStrategyOptionsDto>({
   stepTypes: [],
   separatorPresets: [],
   modelRoutes: [],
+  ocrRoutes: [],
   llmFailurePolicies: [],
 })
 const loading = ref(false)
@@ -147,6 +148,13 @@ function defaultStep(type: CleanStepType): EditableStep {
     base.targetChars = 1200
     base.systemPrompt = llmDefaults(type).system
     base.promptTemplate = llmDefaults(type).prompt
+  }
+  if (type === 'OCR') {
+    base.routeKey = null
+    base.lang = 'ch'
+    base.mode = 'AUTO'
+    base.backend = 'AUTO'
+    base.minChars = 20
   }
   return base
 }
@@ -425,12 +433,21 @@ function separatorLabel(value?: string): string {
   return JSON.stringify(value)
 }
 
-function routeLabel(step: EditableStep): string {
-  const found = options.value.modelRoutes.find(
+function routeLabel(step: EditableStep, routes = options.value.modelRoutes): string {
+  const found = routes.find(
     (r) => String(r.routeKey ?? '') === String(step.routeKey ?? ''),
   )
   if (!found) return '平台默认'
   return found.modelName ? `${found.label} · ${found.modelName}` : found.label
+}
+
+function ocrModeLabel(value?: string): string {
+  return value === 'FORCE' ? '强制识别' : '自动识别'
+}
+
+function ocrLangLabel(value?: string): string {
+  const langs = stepOption('OCR')?.ocrLangs ?? []
+  return langs.find((l) => l.value === value)?.label ?? value ?? '中文'
 }
 
 function stepSummary(step: EditableStep): string {
@@ -446,7 +463,7 @@ function stepSummary(step: EditableStep): string {
     case 'LLM_SPLIT':
       return `${routeLabel(step)} · 目标 ${step.targetChars ?? 1200} 字`
     case 'OCR':
-      return 'OCR 服务未接入'
+      return `${ocrModeLabel(step.mode)} · ${ocrLangLabel(step.lang)} · ${routeLabel(step, options.value.ocrRoutes)}`
     default:
       return '无需参数'
   }
@@ -477,6 +494,13 @@ function toSaveSteps(): CleanStepDto[] {
       out.promptTemplate = s.promptTemplate ?? ''
       if (s.type === 'LLM_CLEAN') out.maxChars = Number(s.maxChars) || 3000
       else out.targetChars = Number(s.targetChars) || 1200
+    }
+    if (s.type === 'OCR') {
+      out.routeKey = s.routeKey ?? null
+      out.lang = s.lang ?? 'ch'
+      out.mode = s.mode ?? 'AUTO'
+      out.backend = s.backend ?? 'AUTO'
+      out.minChars = Number(s.minChars ?? 20)
     }
     return out
   })
@@ -949,6 +973,57 @@ async function runQuick(): Promise<void> {
                     <span class="field__label">补充要求（可选，追加到系统提示词）</span>
                     <input v-model="activeStep.instruction" class="input" placeholder="例如：保留表格行，删除所有英文页脚" />
                   </label>
+                </div>
+
+                <div v-else-if="activeStep.type === 'OCR'" class="inspector__body">
+                  <label class="field">
+                    <span class="field__label">OCR 模型路由</span>
+                    <select v-model="activeStep.routeKey" class="select">
+                      <option v-for="r in options.ocrRoutes" :key="String(r.routeKey)" :value="r.routeKey">
+                        {{ r.label }}<template v-if="r.modelName"> · {{ r.modelName }}</template>
+                      </option>
+                    </select>
+                    <span class="field__hint">
+                      只列已启用的 OCR 路由。首次使用请到「模型配置」新增 OCR 模型
+                      （MinerU / PaddleOCR / 自建 /ocr 服务），并设为平台默认。
+                    </span>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">识别模式</span>
+                    <select v-model="activeStep.mode" class="select">
+                      <option v-for="m in stepOption('OCR')?.ocrModes ?? []" :key="m.value" :value="m.value">
+                        {{ m.label }}
+                      </option>
+                    </select>
+                    <span class="field__hint">
+                      {{ (stepOption('OCR')?.ocrModes ?? []).find((m) => m.value === activeStep.mode)?.desc }}
+                    </span>
+                  </label>
+                  <label v-if="activeStep.mode !== 'FORCE'" class="field">
+                    <span class="field__label">扫描页判定阈值（字/页）</span>
+                    <input v-model.number="activeStep.minChars" class="input" type="number" min="0" max="5000" step="10" />
+                    <span class="field__hint">PDF 每页可提取文字少于该值即视为扫描页，自动转 OCR；0 表示只要有文字就不识别。</span>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">识别语言</span>
+                    <select v-model="activeStep.lang" class="select">
+                      <option v-for="l in stepOption('OCR')?.ocrLangs ?? []" :key="l.value" :value="l.value">
+                        {{ l.label }}
+                      </option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">服务协议</span>
+                    <select v-model="activeStep.backend" class="select">
+                      <option v-for="b in stepOption('OCR')?.ocrBackends ?? []" :key="b.value" :value="b.value">
+                        {{ b.label }}
+                      </option>
+                    </select>
+                    <span class="field__hint">「自动识别」按模型名/地址判断；不确定时保持自动。</span>
+                  </label>
+                  <p class="caption">
+                    OCR 在解析阶段最先执行（不受画布位置影响）：扫描版 PDF 自动识别，图片文档必须识别；识别结果再进入后续清洗与切分步骤。
+                  </p>
                 </div>
 
                 <div v-else class="inspector__body">

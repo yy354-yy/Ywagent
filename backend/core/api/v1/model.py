@@ -10,6 +10,8 @@
 - PATCH    /api/v1/model-routes/{id}       更新回退配置/配额引用/优先级/启停（同能力、不得与主模型相同）
 - GET      /api/v1/model-providers/{id}/models  读取供应商 /models 可用模型清单（只读探测）
 
+能力（capability）：CHAT / EMBEDDING / RERANK / OCR（M4-41 新增 OCR）。
+
 权限码：model:read（读）/ model:manage（维护）。
 """
 
@@ -67,7 +69,7 @@ class RoutePatchIn(BaseModel):
 
 
 # ---- M4-19 模型接入：供应商 / 模型 / 路由 ------------------------------------
-_CAPABILITY_PATTERN = "^(CHAT|EMBEDDING|RERANK)$"
+_CAPABILITY_PATTERN = "^(CHAT|EMBEDDING|RERANK|OCR)$"
 
 
 class ProviderIn(BaseModel):
@@ -378,7 +380,7 @@ def test_provider(
 @router.get("/model-providers/{provider_id}/models")
 def list_provider_models(
     provider_id: int,
-    capability: str | None = Query(default=None, description="CHAT/EMBEDDING/RERANK；留空返回全部"),
+    capability: str | None = Query(default=None, description="CHAT/EMBEDDING/RERANK/OCR；留空返回全部"),
     _user: AuthContext = Depends(require_permission("model:manage")),  # noqa: B008
 ) -> dict:
     """读取供应商 /models 的可用模型清单（只读探测，不回显密钥）。

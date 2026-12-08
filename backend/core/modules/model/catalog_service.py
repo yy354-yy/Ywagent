@@ -20,6 +20,7 @@ from sqlalchemy import func, select, text as sa_text
 from backend.core.engines.model_gateway.engine import (
     CAPABILITY_CHAT,
     CAPABILITY_EMBEDDING,
+    CAPABILITY_OCR,
     CAPABILITY_RERANK,
     decrypt_secret,
     encrypt_secret,
@@ -33,13 +34,16 @@ from backend.core.modules.audit.service import record
 from backend.shared.common.errors import ApiError
 from backend.shared.common.timeutil import utcnow
 
-CAPABILITIES: tuple[str, ...] = (CAPABILITY_CHAT, CAPABILITY_EMBEDDING, CAPABILITY_RERANK)
+CAPABILITIES: tuple[str, ...] = (
+    CAPABILITY_CHAT, CAPABILITY_EMBEDDING, CAPABILITY_RERANK, CAPABILITY_OCR)
 CAPABILITY_UNKNOWN = "UNKNOWN"
 CAPABILITY_OTHER = "OTHER"
 
 # 供应商 /models 往往把对话、向量、重排、图像、语音混在一个清单里，历史模型也
 # 不会主动下线。这里按模型名做「保守分类」：只有命中明确特征才归类，识别不了的
 # 归到 UNKNOWN，避免把 wanx/whisper 这类模型塞进对话候选。
+_OCR_HINTS = ("mineru", "paddleocr", "paddle-ocr", "pp-ocr", "ppocr",
+              "rapidocr", "tesseract", "-ocr", "ocr-", "ocr_", "ocr2")
 _RERANK_HINTS = ("rerank", "re-rank", "reranking", "reranker")
 _EMBED_HINTS = (
     "embedding", "embeddings", "embed-", "-embed", "text-embedding",
@@ -50,7 +54,7 @@ _EMBED_HINTS = (
 _NON_CHAT_HINTS = (
     "whisper", "tts", "cosyvoice", "sambert", "paraformer", "asr", "speech",
     "wanx", "dall-e", "stable-diffusion", "sdxl", "cogvideo", "sora",
-    "moderation", "guard", "ocr", "video", "image", "image-generation", "flux-",
+    "moderation", "guard", "video", "image", "image-generation", "flux-",
     "flux.1", "kling", "seedream", "seedance",
 )
 _CHAT_HINTS = (
@@ -65,12 +69,14 @@ _CHAT_HINTS = (
 def classify_model(model_id: str) -> str:
     """按模型名推断能力。
 
-    RERANK / EMBEDDING / CHAT 为可识别能力；图像、语音、视频等明确非对话
+    RERANK / EMBEDDING / OCR / CHAT 为可识别能力；图像、语音、视频等明确非对话
     家族返回 OTHER；完全看不出用途的返回 UNKNOWN（对话列表会附带展示并标注）。
     """
     name = str(model_id or "").lower()
     if any(hint in name for hint in _RERANK_HINTS):
         return CAPABILITY_RERANK
+    if any(hint in name for hint in _OCR_HINTS):
+        return CAPABILITY_OCR
     if any(hint in name for hint in _EMBED_HINTS):
         return CAPABILITY_EMBEDDING
     if any(hint in name for hint in _NON_CHAT_HINTS):

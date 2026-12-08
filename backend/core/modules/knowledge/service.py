@@ -434,35 +434,40 @@ class KnowledgeService:
         return preview_clean_text(text, steps, llm_failure_policy=policy)
 
     def clean_strategy_options(self, session: Any) -> dict[str, Any]:
-        """策略编辑器选项：步骤类型 + 可用对话模型路由 + LLM 失败策略。"""
+        """策略编辑器选项：步骤类型 + 可用对话/OCR 模型路由 + LLM 失败策略。"""
         from backend.core.modules.model.service import ModelQuotaService
 
-        routes: list[dict[str, Any]] = []
-        try:
-            for row in ModelQuotaService().list_routes(session, capability="CHAT"):
-                if not row.get("enabled"):
-                    continue
-                routes.append({
-                    "route_key": row.get("route_key"),
-                    "label": ("平台默认" if not row.get("route_key")
-                              else str(row.get("route_key"))),
-                    "model_name": row.get("model_name"),
-                    "provider": row.get("provider"),
-                })
-        except Exception as exc:  # noqa: BLE001 — 模型未配置不阻断策略编辑
-            logger.warning("clean strategy route options degraded: %s", exc)
-        deduped: dict[str, dict[str, Any]] = {}
-        for item in routes:
-            key = str(item["route_key"] or "")
-            deduped.setdefault(key, item)
-        route_options = list(deduped.values())
-        if not route_options:
-            route_options = [{"route_key": None, "label": "平台默认",
-                              "model_name": None, "provider": None}]
+        def _routes(capability: str) -> list[dict[str, Any]]:
+            routes: list[dict[str, Any]] = []
+            try:
+                for row in ModelQuotaService().list_routes(
+                        session, capability=capability):
+                    if not row.get("enabled"):
+                        continue
+                    routes.append({
+                        "route_key": row.get("route_key"),
+                        "label": ("平台默认" if not row.get("route_key")
+                                  else str(row.get("route_key"))),
+                        "model_name": row.get("model_name"),
+                        "provider": row.get("provider"),
+                    })
+            except Exception as exc:  # noqa: BLE001 — 模型未配置不阻断策略编辑
+                logger.warning("%s route options degraded: %s", capability, exc)
+            deduped: dict[str, dict[str, Any]] = {}
+            for item in routes:
+                key = str(item["route_key"] or "")
+                deduped.setdefault(key, item)
+            options = list(deduped.values())
+            if not options:
+                options = [{"route_key": None, "label": "平台默认",
+                            "model_name": None, "provider": None}]
+            return options
+
         return {
             "step_types": clean_step_options(),
             "separator_presets": [dict(p) for p in CLEAN_SEPARATOR_PRESETS],
-            "model_routes": route_options,
+            "model_routes": _routes("CHAT"),
+            "ocr_routes": _routes("OCR"),
             "llm_failure_policies": [
                 {"value": LLM_FAILURE_FALLBACK, "label": "回退继续（推荐）",
                  "desc": "大模型失败时保留规则清洗结果，文档继续入库"},
@@ -2060,6 +2065,7 @@ def _content_type(doc_type: str) -> str:
     return {"MD": "text/markdown", "PDF": "application/pdf", "WORD":
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "EXCEL": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "IMAGE": "application/octet-stream",
             "HTML": "text/html"}.get(doc_type, "application/octet-stream")
 
 

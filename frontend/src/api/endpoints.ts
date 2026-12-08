@@ -1432,8 +1432,9 @@ export function fetchModelConfigs(capability?: string): Promise<AdminRow[]> {
 export function updateModelRoute(id: number, body: { fallbackConfigId?: number | null; quotaRef?: string | null; priority?: number | null; enabled?: boolean | null }): Promise<AdminRow> {
   return request(`/api/v1/model-routes/${id}`, { method: 'PATCH', body })
 }
+export type ModelCapability = 'CHAT' | 'EMBEDDING' | 'RERANK' | 'OCR'
 export function createModelRoute(body: {
-  capability: 'CHAT' | 'EMBEDDING' | 'RERANK'
+  capability: ModelCapability
   configId: number
   routeKey?: string | null
   priority?: number
@@ -1484,7 +1485,7 @@ export function testModelProviderParams(body: {
 export interface ProviderModelDto {
   id: string
   ownedBy: string
-  capability: 'CHAT' | 'EMBEDDING' | 'RERANK' | 'UNKNOWN' | 'OTHER'
+  capability: ModelCapability | 'UNKNOWN' | 'OTHER'
   capabilityInferred: boolean
   alreadyAdded: boolean
 }
@@ -1496,7 +1497,7 @@ export interface ProviderModelsDto {
   ok: boolean
   detail: string
   latencyMs: number
-  capability: 'CHAT' | 'EMBEDDING' | 'RERANK' | null
+  capability: ModelCapability | null
   total: number
   count: number
   unknownCount: number
@@ -1504,7 +1505,7 @@ export interface ProviderModelsDto {
 }
 
 export function fetchProviderModels(
-  id: number, capability?: 'CHAT' | 'EMBEDDING' | 'RERANK',
+  id: number, capability?: ModelCapability,
 ): Promise<ProviderModelsDto> {
   const qs = capability ? `?capability=${capability}` : ''
   return request(`/api/v1/model-providers/${id}/models${qs}`)
@@ -1512,7 +1513,7 @@ export function fetchProviderModels(
 
 export function createModelConfig(body: {
   providerId: number
-  capability: 'CHAT' | 'EMBEDDING' | 'RERANK'
+  capability: ModelCapability
   modelName: string
   maxTokens?: number | null
   temperature?: number | null
@@ -1525,7 +1526,7 @@ export function createModelConfig(body: {
 }
 export function updateModelConfig(id: number, body: {
   providerId?: number
-  capability?: 'CHAT' | 'EMBEDDING' | 'RERANK'
+  capability?: ModelCapability
   modelName?: string
   maxTokens?: number | null
   temperature?: number | null

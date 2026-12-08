@@ -13065,10 +13065,10 @@
                   "type": "null"
                 }
               ],
-              "description": "CHAT/EMBEDDING/RERANK；留空返回全部",
+              "description": "CHAT/EMBEDDING/RERANK/OCR；留空返回全部",
               "title": "Capability"
             },
-            "description": "CHAT/EMBEDDING/RERANK；留空返回全部"
+            "description": "CHAT/EMBEDDING/RERANK/OCR；留空返回全部"
           }
         ],
         "responses": {
@@ -15080,7 +15080,7 @@
           },
           "capability": {
             "type": "string",
-            "pattern": "^(CHAT|EMBEDDING|RERANK)$",
+            "pattern": "^(CHAT|EMBEDDING|RERANK|OCR)$",
             "title": "Capability"
           },
           "model_name": {
@@ -15170,7 +15170,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^(CHAT|EMBEDDING|RERANK)$"
+                "pattern": "^(CHAT|EMBEDDING|RERANK|OCR)$"
               },
               {
                 "type": "null"
@@ -18236,7 +18236,7 @@
         "properties": {
           "capability": {
             "type": "string",
-            "pattern": "^(CHAT|EMBEDDING|RERANK)$",
+            "pattern": "^(CHAT|EMBEDDING|RERANK|OCR)$",
             "title": "Capability"
           },
           "config_id": {

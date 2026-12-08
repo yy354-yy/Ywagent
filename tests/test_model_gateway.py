@@ -79,7 +79,11 @@ def seeded(sessionmaker_, stub_settings):
                              capability="RERANK", enabled=True,
                              created_at=now, created_by="pytest-m0mg",
                              updated_at=now, updated_by="pytest-m0mg")
-        s.add_all([chat_cfg, emb_cfg, rr_cfg])
+        ocr_cfg = ModelConfig(provider_id=provider.provider_id, model_name="TESTMG-paddleocr-model",
+                              capability="OCR", enabled=True,
+                              created_at=now, created_by="pytest-m0mg",
+                              updated_at=now, updated_by="pytest-m0mg")
+        s.add_all([chat_cfg, emb_cfg, rr_cfg, ocr_cfg])
         s.flush()
         s.add_all([
             ModelRoute(capability="CHAT", route_key=None, config_id=chat_cfg.config_id,
@@ -97,9 +101,13 @@ def seeded(sessionmaker_, stub_settings):
             ModelRoute(capability="RERANK", route_key=None, config_id=rr_cfg.config_id,
                        priority=1000, enabled=True, created_at=now, created_by="pytest-m0mg",
                        updated_at=now, updated_by="pytest-m0mg"),
+            ModelRoute(capability="OCR", route_key=None, config_id=ocr_cfg.config_id,
+                       priority=1000, enabled=True, created_at=now, created_by="pytest-m0mg",
+                       updated_at=now, updated_by="pytest-m0mg"),
         ])
     return {"provider_id": provider.provider_id, "chat_cfg": chat_cfg.config_id,
-            "emb_cfg": emb_cfg.config_id, "rerank_cfg": rr_cfg.config_id}
+            "emb_cfg": emb_cfg.config_id, "rerank_cfg": rr_cfg.config_id,
+            "ocr_cfg": ocr_cfg.config_id}
 
 
 def _gw(sessionmaker_, stub_settings, handler, async_=False):
@@ -378,3 +386,51 @@ def test_api_key_stored_ciphertext(sessionmaker_, seeded, kingbase_engine):
         provider = s.execute(select(ModelProvider).where(
             ModelProvider.provider_id == seeded["provider_id"])).scalar_one()
         assert isinstance(provider.created_at, datetime)
+
+
+# ---- OCR（M4-41）：MinerU / PaddleOCR / 空结果 --------------------------------
+def test_ocr_mineru_multipart_and_usage(sessionmaker_, seeded, stub_settings):
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["ctype"] = request.headers.get("content-type", "")
+        seen["body"] = request.content.decode("utf-8", "ignore")
+        return httpx.Response(200, json={
+            "md_content": "# 运维手册\n\n重启服务前先备份配置。"})
+
+    gw = _gw(sessionmaker_, stub_settings, handler)
+    out = gw.ocr(b"%PDF-1.7 fake", filename="manual.pdf", backend="MINERU",
+                 lang="ch")
+    assert seen["path"].endswith("/file_parse")
+    assert seen["ctype"].startswith("multipart/form-data")
+    assert 'name="parse_method"' in seen["body"] or "parse_method" in seen["body"]
+    assert out["engine"] == "mineru"
+    assert out["text"].startswith("# 运维手册")
+    rows = _usage_rows(sessionmaker_, seeded["ocr_cfg"])
+    assert rows and rows[-1][0].capability == "OCR"
+
+
+def test_ocr_paddle_falls_back_and_splits_pages(sessionmaker_, seeded, stub_settings):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/ocr"):
+            return httpx.Response(404, json={"detail": "not found"})
+        return httpx.Response(200, json={"results": [{"rec_texts": ["服务器温度过高"]}]})
+
+    gw = _gw(sessionmaker_, stub_settings, handler)
+    out = gw.ocr(b"\x89PNG fake", filename="screen.png", backend="PADDLE")
+    assert calls == ["/v1/ocr", "/v1/predict/ocr_system"]
+    assert out["page_texts"] == ["服务器温度过高"]
+    assert out["pages"] == 1
+
+
+def test_ocr_empty_text_raises_model_1001(sessionmaker_, seeded, stub_settings):
+    gw = _gw(sessionmaker_, stub_settings,
+             lambda r: httpx.Response(200, json={"results": []}))
+    with pytest.raises(ApiError) as err:
+        gw.ocr(b"fake", filename="blank.png", backend="GENERIC")
+    assert err.value.code == ERR_UNAVAILABLE
+    assert err.value.details.get("reason") == "empty_text"

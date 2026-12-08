@@ -35,7 +35,7 @@ import {
 } from '@/api/endpoints'
 import type { ModelUsageDto } from '@/api/types'
 
-type Capability = 'CHAT' | 'EMBEDDING' | 'RERANK'
+type Capability = 'CHAT' | 'EMBEDDING' | 'RERANK' | 'OCR'
 
 const toast = useToastStore()
 
@@ -51,7 +51,14 @@ const capabilityOptions: { value: Capability; label: string }[] = [
   { value: 'CHAT', label: '对话 CHAT' },
   { value: 'EMBEDDING', label: '向量 EMBEDDING' },
   { value: 'RERANK', label: '重排 RERANK' },
+  { value: 'OCR', label: '识别 OCR（MinerU / PaddleOCR）' },
 ]
+const capabilityPlaceholder: Record<Capability, string> = {
+  CHAT: '如：gpt-4o-mini / qwen-plus / deepseek-chat',
+  EMBEDDING: '如：text-embedding-v3 / bge-m3',
+  RERANK: '如：bge-reranker-v2-m3 / qwen3-rerank',
+  OCR: '如：mineru / paddleocr / pp-ocr-v4',
+}
 const capLabel = (value: unknown) =>
   capabilityOptions.find((x) => x.value === String(value))?.label ?? String(value ?? '—')
 
@@ -697,7 +704,7 @@ async function toggleQuota(row: AdminRow): Promise<void> {
       <div>
         <p class="page-kicker">系统配置 · 模型与路由</p>
         <h1 class="page-title">模型配置</h1>
-        <p class="page-desc">登记供应商与模型（对话 / 向量 / 重排），再维护能力路由、回退链与调用配额；发送与向量化都走真实网关。</p>
+        <p class="page-desc">登记供应商与模型（对话 / 向量 / 重排 / OCR），再维护能力路由、回退链与调用配额；对话、向量化与扫描件识别都走真实网关。</p>
       </div>
       <div class="head-actions">
         <BaseButton v-if="tab === 'providers'" type="primary" @click="openProvider()">新建供应商</BaseButton>
@@ -783,7 +790,7 @@ async function toggleQuota(row: AdminRow): Promise<void> {
         </div>
       </template>
       <template #empty>
-        <EmptyState text="尚未登记模型，先在「供应商」页签创建供应商，再新建对话 / 向量 / 重排模型" />
+        <EmptyState text="尚未登记模型，先在「供应商」页签创建供应商，再新建对话 / 向量 / 重排 / OCR 模型" />
       </template>
     </BaseTable>
 
@@ -924,7 +931,7 @@ async function toggleQuota(row: AdminRow): Promise<void> {
         <BaseInput
           v-model="configForm.modelName"
           label="模型名称"
-          placeholder="如：gpt-4o-mini / bge-m3 / bge-reranker-v2-m3"
+          :placeholder="capabilityPlaceholder[configForm.capability]"
           :list="remoteModels.length ? 'provider-models' : undefined"
         />
         <datalist v-if="remoteModels.length" id="provider-models">
@@ -939,6 +946,11 @@ async function toggleQuota(row: AdminRow): Promise<void> {
           <span v-if="remoteDetail" class="hint">{{ remoteDetail }}</span>
         </div>
         <p v-if="remoteError" class="hint warn">{{ remoteError }}</p>
+        <p v-if="configForm.capability === 'OCR'" class="hint">
+          OCR 供应商填服务根地址即可：MinerU 自建服务用 <span class="mono">/file_parse</span>（可整包解析 PDF），
+          PaddleOCR 用 <span class="mono">/ocr</span>（图片识别，PDF 会逐页渲染）。
+          创建后在「知识加工」策略里加入「OCR 识别」步骤即可用于扫描件。
+        </p>
         <p v-else-if="remoteModels.length" class="hint">
           仅显示「{{ capLabel(configForm.capability) }}」相关候选；在「模型名称」中输入即可按前缀筛选，带「已添加」表示该供应商下已登记。
           <template v-if="remoteUnknown">

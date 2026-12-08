@@ -1,4 +1,4 @@
-"""模型网关（MG-01/02/03，M0；详设 02 §7）：Chat/Embedding/Rerank 三适配、路由、熔断、用量。
+"""模型网关（MG-01/02/03，M0；详设 02 §7）：Chat/Embedding/Rerank/OCR 四适配、路由、熔断、用量。
 
 - 路由：resolve(capability, route_key) —— DB model_route 优先精确 route_key 匹配，
   再回退 route_key IS NULL 的平台默认路由，同组内 priority 大者优先；
@@ -19,6 +19,13 @@
 OpenAI 兼容端点：/chat/completions、/embeddings；rerank 无 OpenAI 兼容标准，
 按业界常见 POST {base_url}/rerank（Cohere/Jina 风格：{model, query, documents, top_n}
 → results[{index, relevance_score}]）实现。
+
+OCR 无统一协议（M4-41）：按供应商/模型名识别三种风格——
+- MINERU：multipart POST {base_url}/file_parse（PDF/图片整包解析，返回 md_content）；
+- PADDLE：POST {base_url}/ocr {images:[base64]}（PaddleOCR 3.x / PaddleX 服务），
+  404/405 时回退 /predict/ocr_system；
+- GENERIC：POST {base_url}/ocr {image: base64}，兼容自建轻量服务。
+PDF 逐页识别由 knowledge.pipeline 用 pypdfium2 渲染后传入 images。
 """
 
 from __future__ import annotations
@@ -45,6 +52,7 @@ CONFIG_HINT = "模型服务地址在 model_provider 配置或 OPS_LLM_BASE_URL �
 CAPABILITY_CHAT = "CHAT"
 CAPABILITY_EMBEDDING = "EMBEDDING"
 CAPABILITY_RERANK = "RERANK"
+CAPABILITY_OCR = "OCR"
 
 _ESTIMATED_CHARS_PER_TOKEN = 4  # 粗略估算口径（中英混合偏保守）
 
@@ -119,9 +127,12 @@ class ModelGateway:
     # ---- 基础设施 ----
     @staticmethod
     def _default_client(base_url: str, purpose: str = "model"):  # noqa: ANN201
-        from backend.shared.security.egress import EgressGuard
+        # 必须用 guard_from_settings()：裸 EgressGuard() 是空白名单，
+        # 内网模型/OCR 地址即便登记在 OPS_EGRESS_PRIVATE_ALLOW 也会被拒。
+        from backend.shared.security.egress import guard_from_settings
 
-        return EgressGuard().client(purpose=purpose, timeout_s=get_settings().llm_timeout_s)
+        return guard_from_settings().client(
+            purpose=purpose, timeout_s=get_settings().llm_timeout_s)
 
     def _session(self):  # noqa: ANN201
         if self._sm is not None:
@@ -416,10 +427,109 @@ class ModelGateway:
         results.sort(key=lambda r: r["score"], reverse=True)
         return results
 
+    # ---- OCR（M4-41：MinerU / PaddleOCR / 通用服务） ----
+    def ocr(
+        self, data: bytes, *, filename: str = "document.pdf",
+        route_key: str | None = None, lang: str = "ch",
+        backend: str | None = None, images: list[bytes] | None = None,
+    ) -> dict:
+        """识别扫描件/图片文字，返回 {text, page_texts, engine, pages, model}。
+
+        - MINERU 风格整包解析 PDF/图片（/file_parse），page_texts 为空；
+        - PADDLE / GENERIC 风格按「每页一张图」识别：PDF 用 pypdfium2 逐页渲染，
+          逐页返回 page_texts，便于按页落章节；
+        - images 可显式传入页面图（调用方已渲染时）。
+        失败抛 MODEL-1001，details 带 op/status/body 便于前端定位。
+        """
+        route = self.resolve(CAPABILITY_OCR, route_key)
+        started = time.monotonic()
+        style = _ocr_style(route, backend)
+        try:
+            if style == "MINERU":
+                text = self._ocr_mineru(route, data, filename, lang)
+                page_texts: list[str] = []
+            else:
+                page_images = images or (
+                    _render_pdf_pages(data) if _is_pdf(data, filename) else [data])
+                page_texts = self._ocr_page_images(
+                    route, style, page_images, lang, filename)
+                text = "\n\n".join(t for t in page_texts if t.strip())
+            if not text.strip():
+                raise ApiError(ERR_UNAVAILABLE, details={
+                    "op": "ocr", "reason": "empty_text",
+                    "hint": "上游未返回文字：请确认文件清晰、语言参数正确，或更换 OCR 服务"})
+        except ApiError:
+            self._record_usage(route, CAPABILITY_OCR, None, None, started, True, failed=True)
+            raise
+        except Exception as exc:  # noqa: BLE001 — 渲染/编码/解析异常同口径
+            self._record_usage(route, CAPABILITY_OCR, None, None, started, True, failed=True)
+            raise ApiError(ERR_UNAVAILABLE, details={
+                "op": "ocr", "reason": str(exc)[:200]}) from exc
+        self._record_usage(
+            route, CAPABILITY_OCR,
+            _estimate_tokens(text), None, started, estimated=True,
+        )
+        return {
+            "text": text, "page_texts": page_texts, "engine": style.lower(),
+            "pages": len(page_texts), "model": route.model_name,
+        }
+
+    def _ocr_mineru(
+        self, route: ResolvedRoute, data: bytes, filename: str, lang: str,
+    ) -> str:
+        """MinerU 自建服务：multipart POST /file_parse，整包解析 PDF/图片。"""
+        body = self._request(
+            route, f"{route.base_url.rstrip('/')}/file_parse",
+            files={"files": (filename or "document.pdf", data,
+                             "application/pdf")},
+            data={
+                "parse_method": "auto",
+                "lang": lang or "ch",
+                "return_md": "true",
+                "return_content_list": "false",
+                "return_images": "false",
+                "table_enable": "true",
+            },
+            op="/file_parse",
+        )
+        return _ocr_text_from_body(body)
+
+    def _ocr_page_images(
+        self, route: ResolvedRoute, style: str, images: list[bytes],
+        lang: str, filename: str,
+    ) -> list[str]:
+        """逐页识别（页序与 PDF 一致）；单页失败即整体失败，避免静默缺页。"""
+        import base64
+
+        texts: list[str] = []
+        for index, image in enumerate(images, start=1):
+            b64 = base64.b64encode(image).decode("ascii")
+            if style == "PADDLE":
+                payload = {"images": [b64]}
+                try:
+                    body = self._post(route, "/ocr", payload)
+                except ApiError as exc:
+                    if (exc.code != ERR_UNAVAILABLE
+                            or exc.details.get("status") not in (404, 405)):
+                        raise
+                    body = self._post(route, "/predict/ocr_system", payload)
+            else:
+                body = self._request(
+                    route, f"{route.base_url.rstrip('/')}/ocr",
+                    json={
+                        "image": b64,
+                        "filename": f"{filename}-p{index}.png",
+                        "lang": lang or "ch",
+                    },
+                    op="/ocr",
+                )
+            texts.append(_ocr_text_from_body(body))
+        return texts
+
     # ---- HTTP 收口 ----
     @staticmethod
-    def _headers(route: ResolvedRoute) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+    def _headers(route: ResolvedRoute, json_body: bool = True) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"} if json_body else {}
         rid = request_id_var.get()
         if rid:
             headers["X-Request-Id"] = str(rid)
@@ -457,10 +567,22 @@ class ModelGateway:
     def _post_absolute(
         self, route: ResolvedRoute, url: str, payload: dict, *, op: str,
     ) -> dict:
+        return self._request(route, url, json=payload, op=op)
+
+    def _request(
+        self, route: ResolvedRoute, url: str, *, op: str,
+        json: dict | None = None, data: dict | None = None,
+        files: Any = None,
+    ) -> dict:
+        """统一出站收口：JSON 或 multipart（OCR 上传文件）。"""
         self._breaker_check(route)
         client = self._client_factory(route.base_url, "model")
         try:
-            resp = client.post(url, json=payload, headers=self._headers(route))
+            if files is not None:
+                resp = client.post(url, data=data, files=files,
+                                   headers=self._headers(route, json_body=False))
+            else:
+                resp = client.post(url, json=json, headers=self._headers(route))
             if resp.status_code >= 300:
                 self._breaker_fail(route)
                 _raise_unavailable(op, resp.status_code, resp.text)
@@ -571,6 +693,107 @@ def _rerank_results(body: dict, documents: list[str]) -> list[dict]:
     ]
 
 
+# ---- OCR 风格识别与结果抽取（M4-41） ---------------------------------------
+_OCR_MAX_RENDER_PAGES = 200   # 单文档逐页渲染上限（防超大扫描件打满内存）
+
+
+def _is_pdf(data: bytes, filename: str) -> bool:
+    name = str(filename or "").lower()
+    return name.endswith(".pdf") or data[:5] == b"%PDF-"
+
+
+def _render_pdf_pages(data: bytes) -> list[bytes]:
+    """PDF 逐页渲染成 PNG（150dpi 左右），供 PaddleOCR/通用图片接口识别。"""
+    import io
+
+    try:
+        import pypdfium2 as pdfium
+    except ImportError as exc:  # pragma: no cover —— 依赖缺失时给出可操作提示
+        raise ApiError(ERR_UNAVAILABLE, details={
+            "op": "ocr", "reason": "pypdfium2_missing",
+            "hint": "未安装 pypdfium2，无法把 PDF 渲染为图片；请改用 MinerU 整包解析",
+        }) from exc
+    images: list[bytes] = []
+    pdf = pdfium.PdfDocument(io.BytesIO(data))
+    try:
+        total = min(len(pdf), _OCR_MAX_RENDER_PAGES)
+        for index in range(total):
+            page = pdf[index]
+            bitmap = page.render(scale=2.0)
+            image = bitmap.to_pil()
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            images.append(buf.getvalue())
+    finally:
+        pdf.close()
+    return images
+
+
+def _ocr_style(route: ResolvedRoute, backend: str | None) -> str:
+    """按显式选择 > 模型名 > 服务地址推断 OCR 协议风格。"""
+    chosen = str(backend or "").upper()
+    if chosen in ("MINERU", "PADDLE", "GENERIC"):
+        return chosen
+    name = f"{route.model_name or ''} {route.base_url or ''}".lower()
+    if "mineru" in name:
+        return "MINERU"
+    if any(hint in name for hint in ("paddle", "pp-ocr", "ppocr", "rapidocr")):
+        return "PADDLE"
+    return "GENERIC"
+
+
+_OCR_SKIP_KEYS = {"type", "label", "score", "confidence", "bbox", "boxes", "points",
+                  "page_idx", "page_no", "img_path", "image_path", "width", "height"}
+
+
+def _collect_ocr_text(node: Any) -> list[str]:
+    """从 MinerU/PaddleOCR/自建服务的多种响应结构里抽取正文。"""
+    if isinstance(node, list):
+        out: list[str] = []
+        for item in node:
+            out.extend(_collect_ocr_text(item))
+        return out
+    if not isinstance(node, dict):
+        return []
+    for key in ("md_content", "markdown"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return [value]
+    for key in ("rec_texts", "texts"):
+        value = node.get(key)
+        if isinstance(value, list):
+            texts = [str(item) for item in value if str(item).strip()]
+            if texts:
+                return ["\n".join(texts)]
+    for key in ("content_list", "results", "data", "output", "prunedResult", "pages"):
+        if key in node:
+            found = _collect_ocr_text(node[key])
+            if found:
+                return found
+    for key in ("text", "content", "rec_text"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return [value]
+    out = []
+    for key, value in node.items():
+        if key in _OCR_SKIP_KEYS:
+            continue
+        if isinstance(value, (dict, list)):
+            out.extend(_collect_ocr_text(value))
+    return out
+
+
+def _ocr_text_from_body(body: Any) -> str:
+    seen: set[str] = set()
+    parts: list[str] = []
+    for chunk in _collect_ocr_text(body):
+        text = chunk.strip()
+        if text and text not in seen:
+            seen.add(text)
+            parts.append(text)
+    return "\n\n".join(parts)
+
+
 # ---- 异步门面（agent 王国经 shared/contracts.ModelContract.async_gateway 获取） ----
 class AsyncModelGateway(ModelGateway):
     """异步门面：httpx.AsyncClient 经 EgressGuard.async_client（M0-MG-02 补齐）。"""
@@ -586,9 +809,10 @@ class AsyncModelGateway(ModelGateway):
 
     @staticmethod
     def _default_async_client(base_url: str, purpose: str = "model"):  # noqa: ANN201
-        from backend.shared.security.egress import EgressGuard
+        from backend.shared.security.egress import guard_from_settings
 
-        return EgressGuard().async_client(purpose=purpose, timeout_s=get_settings().llm_timeout_s)
+        return guard_from_settings().async_client(
+            purpose=purpose, timeout_s=get_settings().llm_timeout_s)
 
     def async_gateway(self) -> "AsyncModelGateway":
         """shared/contracts.ModelContract 入口：返回自身（进程内实现，拆服务换 HTTP）。"""
@@ -680,7 +904,7 @@ class AsyncModelGateway(ModelGateway):
                     if piece:
                         completion_chars += len(piece)
                         yield piece
-        except ApiError as exc:
+        except ApiError:
             # 熔断计数：ApiError 分支同样计失败（审计 P2-20：async 通道熔断永不打开）
             self._breaker_fail(route)
             self._record_usage(route, CAPABILITY_CHAT, None, None, started, True,

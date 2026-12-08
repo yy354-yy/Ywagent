@@ -1743,8 +1743,8 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
 
         <template v-else-if="uploadStep === 2">
           <label class="field-inline">
-            <span class="label">文件（md / pdf / docx / xlsx / html）</span>
-            <input type="file" accept=".md,.pdf,.docx,.xlsx,.html,.htm" @change="pickFile" />
+            <span class="label">文件（md / pdf / docx / xlsx / html / 图片）</span>
+            <input type="file" accept=".md,.pdf,.docx,.xlsx,.html,.htm,.png,.jpg,.jpeg,.bmp,.tiff,.webp" @change="pickFile" />
           </label>
           <BaseInput v-model="uploadTitle" label="标题（可选，默认取文件名）" />
           <div class="field-inline">
