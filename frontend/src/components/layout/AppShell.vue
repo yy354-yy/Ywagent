@@ -207,8 +207,18 @@ async function logout() {
   await router.push('/login')
 }
 async function newConversation() {
-  session.reset()
+  /* 已在对话页时 router.push('/') 会被去重，必须显式清空当前会话；
+   * 不在对话页则由路由重新挂载 ChatView（本身就是新会话）。 */
   go('/')
+  if (isWorkspaceRoute.value) {
+    window.dispatchEvent(new CustomEvent('ywagent:new-session'))
+  }
+}
+
+/** 导航点击：工作空间的“新建对话”需要额外触发新会话。 */
+function onNavClick(item: NavItem) {
+  mobileOpen.value = false
+  if (item.to === '/') newConversation()
 }
 
 const mq = window.matchMedia('(max-width: 860px)')
@@ -292,7 +302,7 @@ onBeforeUnmount(() => {
                 class="nav-item"
                 :class="{ 'is-active': isActive(item) }"
                 :aria-current="isActive(item) ? 'page' : undefined"
-                @click="mobileOpen = false"
+                @click="onNavClick(item)"
               >
                 <AppIcon class="nav-ico" :name="item.icon" :size="16" />
                 <span class="nav-label">{{ item.label }}</span>
@@ -445,7 +455,7 @@ onBeforeUnmount(() => {
   position: fixed;
   inset: 0;
   z-index: 125;
-  background: rgba(3, 5, 8, 0.58);
-  backdrop-filter: blur(3px);
+  /* 移动端导航遮罩同样不用 backdrop-filter，避免整屏闪屏 */
+  background: rgba(3, 5, 8, 0.64);
 }
 </style>

@@ -68,6 +68,7 @@ function onResize() {
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('ywagent:new-session', newSession)
   void nextTick(() => syncDock(false))
   if (!useMock) return
   incident.loadMock('INC-20261130-000143')
@@ -83,6 +84,7 @@ onMounted(() => {
 onUnmounted(() => {
   handle?.close()
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('ywagent:new-session', newSession)
 })
 
 watch([hasWork, workHidden], () => nextTick(() => syncDock(true)))

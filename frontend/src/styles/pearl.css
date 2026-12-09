@@ -79,6 +79,10 @@
   border-radius: 50%;
   filter: blur(64px);
   opacity: 0.72;
+  /* 让两团光各自成为独立合成层：避免每帧跟着背景一起重新栅格化 */
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
 }
 .app-frame::before {
   width: 68vw;
@@ -103,6 +107,22 @@
 @keyframes pearl-drift-b {
   from { transform: translate3d(0, 0, 0) scale(1.05); }
   to { transform: translate3d(-5%, -6%, 0) scale(1); }
+}
+
+/* 全屏遮罩（弹窗 / 抽屉 / 命令面板 / 移动端导航）打开时冻结背景漫射光。
+ * 原因：遮罩用的是全屏 backdrop-filter，背景层若仍在做 34s/40s 的位移+缩放，
+ * Chrome 每帧都要重新采样并重算一次高斯模糊；Intel 核显等环境下会退化成整屏
+ * 闪屏（甚至合成器卡死）。冻结后遮罩采样的是静止图层，闪烁消失；
+ * 遮罩关闭即从暂停位置继续漂移，动效设计不变。 */
+body:has(.ui-modal-mask) .app-frame::before,
+body:has(.ui-modal-mask) .app-frame::after,
+body:has(.ui-drawer-mask) .app-frame::before,
+body:has(.ui-drawer-mask) .app-frame::after,
+body:has(.palette-overlay) .app-frame::before,
+body:has(.palette-overlay) .app-frame::after,
+body:has(.rail-scrim) .app-frame::before,
+body:has(.rail-scrim) .app-frame::after {
+  animation-play-state: paused;
 }
 
 /* 壳面反射：非均匀珍珠光泽（四处不对称高光 + 一段虹彩弧），叠加成“贝母层” */
@@ -673,8 +693,8 @@
   display: grid;
   place-items: start center;
   padding: 12vh 20px 20px;
-  background: rgba(4, 6, 8, 0.55);
-  backdrop-filter: blur(4px);
+  /* 去掉全屏 backdrop-filter，改由不透明度压暗，避免合成层闪屏 */
+  background: rgba(4, 6, 8, 0.64);
 }
 .palette {
   width: min(620px, 100%);

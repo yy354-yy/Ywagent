@@ -66,9 +66,10 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   padding: 32px;
-  background: rgba(4, 7, 13, 0.62);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* 全屏遮罩不再用 backdrop-filter：遮罩层的背景采样要在每帧重算，
+   * 叠加背景漫射光/玻璃面板时 Chrome（Intel 核显尤甚）会整屏闪屏。
+   * 这里用略高的不透明度补回原来的“压暗”观感，视觉几乎一致。 */
+  background: rgba(4, 7, 13, 0.72);
 }
 .ui-modal {
   position: relative;
