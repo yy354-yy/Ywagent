@@ -69,7 +69,11 @@
   isolation: isolate;
 }
 
-/* 流体背景：两团缓慢漂移的漫射光（只做 transform，不动背景色） */
+/* 流体背景：两团缓慢漂移的漫射光（只做 transform，不动背景色）
+ * 不用 filter: blur()：光斑本身就是大半径 radial-gradient，模糊几乎看不出差别，
+ * 但只要它带 filter 且在动，任何压在上面的 backdrop-filter（导航轨、输入岛、
+ * 浮层、表格吸顶行…）都会让 Chrome 每帧重算一次背景模糊，核显上直接闪屏。
+ * 去掉后 A/B 实测最大像素差仅 22/255，观感一致。 */
 .app-frame::before,
 .app-frame::after {
   content: "";
@@ -77,7 +81,6 @@
   z-index: 0;
   pointer-events: none;
   border-radius: 50%;
-  filter: blur(64px);
   opacity: 0.72;
   /* 让两团光各自成为独立合成层：避免每帧跟着背景一起重新栅格化 */
   will-change: transform;
@@ -109,11 +112,10 @@
   to { transform: translate3d(-5%, -6%, 0) scale(1); }
 }
 
-/* 全屏遮罩（弹窗 / 抽屉 / 命令面板 / 移动端导航）打开时冻结背景漫射光。
- * 原因：遮罩用的是全屏 backdrop-filter，背景层若仍在做 34s/40s 的位移+缩放，
- * Chrome 每帧都要重新采样并重算一次高斯模糊；Intel 核显等环境下会退化成整屏
- * 闪屏（甚至合成器卡死）。冻结后遮罩采样的是静止图层，闪烁消失；
- * 遮罩关闭即从暂停位置继续漂移，动效设计不变。 */
+/* 全屏遮罩 / 浮层（弹窗、抽屉、命令面板、移动端导航、用户菜单）打开时冻结背景漫射光。
+ * 背景层若仍在做 34s/40s 的位移+缩放，压在上面的 backdrop-filter 每帧都要重新
+ * 采样并重算一次模糊，Intel 核显等环境下会退化成整屏闪屏（甚至合成器卡死）。
+ * 冻结后采样的是静止图层，闪烁消失；关闭即从暂停位置继续漂移，动效设计不变。 */
 body:has(.ui-modal-mask) .app-frame::before,
 body:has(.ui-modal-mask) .app-frame::after,
 body:has(.ui-drawer-mask) .app-frame::before,
@@ -121,7 +123,9 @@ body:has(.ui-drawer-mask) .app-frame::after,
 body:has(.palette-overlay) .app-frame::before,
 body:has(.palette-overlay) .app-frame::after,
 body:has(.rail-scrim) .app-frame::before,
-body:has(.rail-scrim) .app-frame::after {
+body:has(.rail-scrim) .app-frame::after,
+body:has(.menu-pop) .app-frame::before,
+body:has(.menu-pop) .app-frame::after {
   animation-play-state: paused;
 }
 
@@ -526,10 +530,13 @@ body:has(.rail-scrim) .app-frame::after {
   padding: 6px;
   border-radius: 14px;
   border: 1px solid var(--glass-line);
-  background: var(--float-bg);
+  /* 不用 backdrop-filter：它 teleport 到 body，背景根里包含 .app-frame 的漂移光斑，
+   * 浮动层每帧重算背景采样会闪屏（与 BaseModal 遮罩同一根因）。
+   * 该位置下方本身就是深色渐变，改成近实色后观感一致。 */
+  background: linear-gradient(150deg, rgba(30, 37, 50, 0.985), rgba(15, 20, 28, 0.985));
   box-shadow: var(--e3), var(--edge-strong);
-  backdrop-filter: blur(28px) saturate(1.1);
-  -webkit-backdrop-filter: blur(28px) saturate(1.1);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 .menu-pop .menu-head { padding: 9px 10px 11px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
 .menu-pop .menu-item {

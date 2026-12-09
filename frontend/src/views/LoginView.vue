@@ -105,6 +105,7 @@ async function submit(): Promise<void> {
 /* ── 开场编排：品牌 → 标题 → 刻度 → 登录卡；本次会话只播一次 ── */
 const INTRO_KEY = 'ywagent.login-intro'
 let intro: gsap.core.Timeline | null = null
+let introGuard = 0
 const fastForward = () => intro?.timeScale(6)
 
 function playIntro() {
@@ -114,8 +115,15 @@ function playIntro() {
   try { seen = sessionStorage.getItem(INTRO_KEY) === '1' } catch { /* 忽略 */ }
   if (motionSkipped()) { el.classList.add('is-entrance-ready'); return }
   const q = (s: string) => el.querySelectorAll(s)
-  intro = gsap.timeline({ paused: true, onComplete: () => { intro = null } })
-  intro.set(['.login-brand', '.hero-line', '.cap-item', '.login-card', '.login-plate'].flatMap((s) => [...q(s)]), { opacity: 0, y: 16 })
+  const ITEMS = '.login-brand, .hero-line, .cap-item, .login-card, .login-plate'
+  /* 兜底：入场动画把元素设成 opacity:0，任何异常（后台标签页里 rAF 不触发、
+   * 合成器丢帧、timeline 被打断）都不允许内容停在不可见状态。 */
+  const revealNow = () => {
+    el.classList.add('is-entrance-ready')
+    gsap.set(q(ITEMS), { opacity: 1, y: 0, clearProps: 'transform' })
+  }
+  intro = gsap.timeline({ paused: true, onComplete: () => { window.clearTimeout(introGuard); intro = null } })
+  intro.set([...q(ITEMS)], { opacity: 0, y: 16 })
   intro.add(() => el.classList.add('is-entrance-ready'))
   intro.to(q('.login-brand'), { opacity: 1, y: 0, duration: 0.7, ease: EASE.reveal }, 0)
   intro.to(q('.hero-line'), { opacity: 1, y: 0, duration: 0.9, ease: EASE.reveal, stagger: 0.08 }, 0.1)
@@ -126,6 +134,12 @@ function playIntro() {
   if (seen) intro.timeScale(2.4)
   try { sessionStorage.setItem(INTRO_KEY, '1') } catch { /* 忽略 */ }
   afterTwoFrames(() => intro?.play(0))
+  introGuard = window.setTimeout(() => {
+    if (!intro || intro.progress() >= 1) return
+    intro.kill()
+    intro = null
+    revealNow()
+  }, 4000)
 }
 
 const CAPABILITIES = [
@@ -150,6 +164,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.clearInterval(clockTimer)
+  window.clearTimeout(introGuard)
   window.removeEventListener('pointerdown', fastForward)
   window.removeEventListener('keydown', fastForward)
   intro?.kill()
@@ -160,7 +175,6 @@ onBeforeUnmount(() => {
   <div ref="root" class="login">
     <section class="login-canvas" aria-label="系统介绍">
       <div class="canvas-grid" aria-hidden="true" />
-      <div class="canvas-glow" aria-hidden="true" />
 
       <div class="login-brand">
         <span class="brand-mark"><span class="brand-dot" /></span>
@@ -282,7 +296,11 @@ onBeforeUnmount(() => {
   background: var(--stage);
   overflow: hidden;
 }
-/* 左侧画布：深色环境光 + 网格 + 流体 */
+/* 左侧画布：深色环境光 + 网格
+ * 注意：这里不再放「大尺寸 + filter: blur() + 无限动画」的光斑。
+ * 那种图层在 Intel 核显等合成路径上每帧都要重栅格化几十万像素的高斯模糊，
+ * 表现为整屏闪烁、文字/刻度整块丢帧（用户截图即此现象）。环境光改为
+ * 一次性栅格化的静态 radial-gradient，观感一致但不产生每帧合成开销。 */
 .login-canvas {
   position: relative;
   min-width: 0;
@@ -291,8 +309,8 @@ onBeforeUnmount(() => {
   padding: 28px 42px 26px;
   overflow: hidden;
   background:
-    radial-gradient(60% 50% at 18% 8%, rgba(145, 168, 204, 0.12), transparent 62%),
-    radial-gradient(45% 40% at 78% 92%, rgba(122, 96, 204, 0.1), transparent 64%),
+    radial-gradient(58% 52% at 20% 2%, rgba(145, 168, 204, 0.15), transparent 66%),
+    radial-gradient(44% 40% at 82% 98%, rgba(122, 96, 204, 0.11), transparent 66%),
     linear-gradient(160deg, #0d1013, #07090b 70%);
 }
 .canvas-grid {
@@ -306,18 +324,6 @@ onBeforeUnmount(() => {
   background-size: 56px 56px;
   mask-image: radial-gradient(80% 70% at 40% 30%, #000 20%, transparent 80%);
 }
-.canvas-glow {
-  position: absolute;
-  width: 70vw;
-  height: 70vw;
-  left: -20%;
-  top: -40%;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(145, 168, 204, 0.16), transparent 62%);
-  filter: blur(50px);
-  animation: login-drift 26s ease-in-out infinite alternate;
-}
-@keyframes login-drift { to { transform: translate3d(7%, 6%, 0) scale(1.1); } }
 
 .login-brand { position: relative; display: flex; align-items: center; gap: 11px; }
 .brand-mark {
@@ -358,12 +364,15 @@ onBeforeUnmount(() => {
   border: 1px solid var(--glass-line-soft);
   background: linear-gradient(150deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.015));
   box-shadow: var(--edge), 0 10px 30px rgba(0, 0, 0, 0.25);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  /* 玻璃片一律不用 backdrop-filter：只要背景里有动画层，Chrome 就会每帧
+   * 重算一次背景模糊，核显上退化成整屏闪屏（与弹窗遮罩同一根因）。
+   * 底色本身是深色渐变，去掉模糊后观感几乎一致。 */
 }
 .is-dial { width: 236px; height: 236px; flex: none; border-radius: 50%; display: grid; place-items: center; }
 .is-dial svg { position: absolute; inset: 10px; width: calc(100% - 20px); height: calc(100% - 20px); overflow: visible; }
-.dial-tick { stroke: rgba(255, 255, 255, 0.16); stroke-width: 0.5; stroke-linecap: round; transition: stroke 0.4s ease; }
+/* 刻度只做整秒跳变：不加 transition 就不会每秒持续合成多帧，
+ * 弱显卡上登录页稳态几乎零重绘（只剩时间数字本身）。 */
+.dial-tick { stroke: rgba(255, 255, 255, 0.16); stroke-width: 0.5; stroke-linecap: round; }
 .dial-tick.is-major { stroke: rgba(255, 255, 255, 0.34); stroke-width: 0.9; }
 .dial-tick.is-on { stroke: rgba(155, 227, 90, 0.85); }
 .dial-center { display: flex; flex-direction: column; align-items: center; gap: 4px; }
@@ -396,7 +405,20 @@ onBeforeUnmount(() => {
   background: radial-gradient(70% 60% at 70% 30%, rgba(145, 168, 204, 0.06), transparent 70%), #0a0c0e;
   border-left: 1px solid var(--line);
 }
-.login-card { width: min(384px, 100%); border-radius: 24px; perspective: 900px; }
+/* 右侧登录卡
+ * 卡片来自 .m-float，自带 backdrop-filter: blur(30px)。登录页背景里只要有
+ * 动画图层，Chrome 就会把卡片区域的高斯背景采样每帧重算一次；核显上直接
+ * 退化成闪屏。这里改为近实色玻璃：视觉几乎无差别，但不再有背景采样。 */
+.login-card {
+  width: min(384px, 100%);
+  border-radius: 24px;
+  perspective: 900px;
+  background:
+    radial-gradient(100% 70% at 12% 0%, rgba(255, 255, 255, 0.06), transparent 56%),
+    linear-gradient(150deg, rgba(28, 35, 47, 0.97), rgba(14, 19, 27, 0.97));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
 .login-card-inner { padding: 30px 28px 24px; }
 .login-card-title { margin-top: 10px; font-size: 24px; font-weight: 720; letter-spacing: -0.035em; color: var(--txt); }
 .login-card-sub { margin-top: 6px; font-size: 12px; color: var(--txt-2); }
@@ -433,12 +455,10 @@ onBeforeUnmount(() => {
 
 @media (max-width: 1080px) {
   .login { grid-template-columns: minmax(0, 1fr); }
-  .login-side { position: absolute; inset: 0; background: rgba(6, 8, 10, 0.72); backdrop-filter: blur(6px); border: 0; }
+  /* 全屏覆盖层不再用 backdrop-filter（与弹窗遮罩同一根因），改用不透明度压暗 */
+  .login-side { position: absolute; inset: 0; background: rgba(6, 8, 10, 0.88); border: 0; }
   .login-canvas { padding: 24px; }
   .is-dial { display: none; }
   .cap-list { display: none; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .canvas-glow { animation: none; }
 }
 </style>

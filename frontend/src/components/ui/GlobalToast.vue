@@ -56,9 +56,10 @@ const store = useToastStore()
   padding: 10px 14px;
   border-radius: 12px;
   border: 1px solid var(--glass-border);
-  background: var(--glass-bg);
-  backdrop-filter: blur(28px) saturate(1.6);
-  -webkit-backdrop-filter: blur(28px) saturate(1.6);
+  /* 同 .menu-pop：固定定位的浮层不再用 backdrop-filter，避免背景漂移时每帧重算采样 */
+  background: rgba(22, 28, 39, 0.96);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 12px 40px rgba(0, 0, 0, 0.45);
   font-size: 13px;
   color: var(--txt);
