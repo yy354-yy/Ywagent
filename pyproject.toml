@@ -15,6 +15,7 @@ dependencies = [
     "sqlalchemy>=2.0",
     "alembic>=1.13",
     "psycopg2-binary>=2.9",  # PostgreSQL / 金仓驱动（DSN kingbase+psycopg2 / postgresql+psycopg2）
+    "pymysql>=1.1",          # MySQL 数据源驱动（增量同步/模板查询走 _connect_table_params）
     "paramiko>=3.4",         # SSH 直装探针（probe/remote_install.py）
     "python-multipart>=0.0.9",  # 知识库上传等 multipart 表单（FastAPI File/Form 必需）
     "celery>=5.3",

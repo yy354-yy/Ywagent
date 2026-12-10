@@ -44,7 +44,7 @@ const form = reactive({
   credentialRef: '', credentialName: '', httpUrl: '', rowPath: 'items', egressPurpose: 'DATASOURCE',
   objectEndpoint: '', objectBucket: '', objectAccessKey: '',
   status: 'ACTIVE' as 'ACTIVE' | 'DISABLED', syncEnabled: false, syncTable: '',
-  cursorFields: 'updated_at,id', pageSize: '200',
+  cursorFields: 'updated_at,id', pageSize: '200', syncPrefix: '',
   freeQueryEnabled: false, blockedTables: '', freeQueryMaxRows: '200', freeQueryTimeout: '10',
 })
 
@@ -142,7 +142,7 @@ function reset(): void {
     httpUrl: '', rowPath: 'items', egressPurpose: 'DATASOURCE',
     objectEndpoint: '', objectBucket: '', objectAccessKey: '',
     status: 'ACTIVE', syncEnabled: false, syncTable: '',
-    cursorFields: 'updated_at,id', pageSize: '200',
+    cursorFields: 'updated_at,id', pageSize: '200', syncPrefix: '',
     freeQueryEnabled: false, blockedTables: '', freeQueryMaxRows: '200', freeQueryTimeout: '10',
   })
   error.value = ''
@@ -161,22 +161,30 @@ function populate(row: DatasourceDto): void {
   form.username = String(params.user ?? '')
   form.credentialRef = row.credentialRef == null ? '' : String(row.credentialRef)
   form.httpUrl = String(params.url ?? '')
-  form.rowPath = String(params.row_path ?? 'items')
+  /* params_json 经 client 的 snake→camel 映射，这里两种写法都兼容：
+   * 只读 snake 会把已有配置读成默认值，保存时就被悄悄覆盖。 */
+  form.rowPath = String(params.rowPath ?? params.row_path ?? 'items')
   form.objectEndpoint = String(params.endpoint ?? '')
   form.objectBucket = String(params.bucket ?? '')
-  form.objectAccessKey = String(params.access_key ?? '')
+  form.objectAccessKey = String(params.accessKey ?? params.access_key ?? '')
   form.egressPurpose = row.egressPurpose || 'DATASOURCE'
   form.status = row.status
   const sync = (params.sync ?? {}) as Record<string, unknown>
+  const syncFields = sync.cursorFields ?? sync.cursor_fields
+  const syncPage = sync.pageSize ?? sync.page_size
   form.syncEnabled = Object.keys(sync).length > 0
   form.syncTable = String(sync.table ?? '')
-  form.cursorFields = Array.isArray(sync.cursor_fields) ? sync.cursor_fields.join(',') : 'updated_at,id'
-  form.pageSize = String(sync.page_size ?? 200)
-  const fq = (params.free_query ?? {}) as Record<string, unknown>
+  form.cursorFields = Array.isArray(syncFields) ? syncFields.join(',') : 'updated_at,id'
+  form.pageSize = String(syncPage ?? 200)
+  form.syncPrefix = String(sync.prefix ?? '')
+  const fq = (params.freeQuery ?? params.free_query ?? {}) as Record<string, unknown>
+  const fqBlocked = fq.blockedTables ?? fq.blocked_tables
+  const fqMaxRows = fq.maxRows ?? fq.max_rows
+  const fqTimeout = fq.timeoutS ?? fq.timeout_s
   form.freeQueryEnabled = fq.enabled === true
-  form.blockedTables = Array.isArray(fq.blocked_tables) ? fq.blocked_tables.join(', ') : ''
-  form.freeQueryMaxRows = String(fq.max_rows ?? 200)
-  form.freeQueryTimeout = String(fq.timeout_s ?? 10)
+  form.blockedTables = Array.isArray(fqBlocked) ? fqBlocked.join(', ') : ''
+  form.freeQueryMaxRows = String(fqMaxRows ?? 200)
+  form.freeQueryTimeout = String(fqTimeout ?? 10)
   stage.value = 'connection'
 }
 
@@ -279,7 +287,13 @@ function next(): void {
 }
 
 function params(): Record<string, unknown> {
-  const sync = form.syncEnabled ? {
+  /* 对象存储没有表：游标固定 last_modified+name，前缀可选 */
+  const objectSync = {
+    cursor_fields: ['last_modified', 'name'],
+    page_size: Math.max(1, Number(form.pageSize) || 200),
+    ...(form.syncPrefix.trim() ? { prefix: form.syncPrefix.trim() } : {}),
+  }
+  const sync = isObject.value ? objectSync : form.syncEnabled ? {
     cursor_fields: form.cursorFields.split(',').map((item) => item.trim()).filter(Boolean),
     page_size: Math.max(1, Number(form.pageSize) || 200),
     ...(isHttp.value ? { row_path: form.rowPath.trim() || 'items' } : { table: form.syncTable.trim() }),
@@ -476,6 +490,14 @@ async function save(): Promise<void> {
           <p v-else-if="egressNotice" class="egress-notice">出站策略列表读取失败（{{ egressNotice }}），已使用默认策略。</p>
 
           <details v-if="!isObject" class="advanced"><summary>增量同步设置</summary><label class="check"><input v-model="form.syncEnabled" type="checkbox" />启用增量同步</label><div v-if="form.syncEnabled" class="form-grid advanced-fields"><BaseInput v-if="!isHttp" v-model="form.syncTable" label="同步表名" placeholder="orders" /><BaseInput v-model="form.cursorFields" label="游标字段" placeholder="updated_at,id" /><BaseInput v-model="form.pageSize" label="每批数量" placeholder="200" /></div></details>
+          <details v-if="isObject" class="advanced">
+            <summary>增量同步设置</summary>
+            <p class="field-hint">对象存储按「最后修改时间 + 文件名」推进游标，不需要填表名；可用前缀限定目录。</p>
+            <div class="form-grid advanced-fields">
+              <BaseInput v-model="form.syncPrefix" label="对象前缀（可空）" placeholder="如：incoming/2026-12/" />
+              <BaseInput v-model="form.pageSize" label="每批数量" placeholder="200" />
+            </div>
+          </details>
           <details v-if="!isHttp && !isObject" class="advanced">
             <summary>智能体自主查询（只读）</summary>
             <label class="check"><input v-model="form.freeQueryEnabled" type="checkbox" />允许智能体自主查询该库</label>
