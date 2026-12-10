@@ -18,14 +18,15 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
+from backend.core.modules.audit.service import record
 from backend.core.modules.authorization.service import AuthorizationService
 from backend.core.modules.release.service import ReleaseService
-from backend.shared.conversation_policy import normalize_policy
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
+from backend.shared.conversation_policy import normalize_policy
 from backend.shared.persistence.base import current_session, transactional
 
 OBJECT_TYPE_ASSISTANT = "ASSISTANT"
@@ -131,21 +132,6 @@ def _str_list(values: Any) -> list[str]:
     return sorted({str(v).strip() for v in values if str(v).strip()})
 
 
-def _int_list(values: Any) -> list[int]:
-    if values in (None, ""):
-        return []
-    if not isinstance(values, (list, tuple)):
-        raise ApiError("COMMON-0422", details={"field": "list"})
-    out: set[int] = set()
-    for value in values:
-        try:
-            out.add(int(value))
-        except (TypeError, ValueError):
-            raise ApiError("COMMON-0422", details={
-                "field": "list", "reason": "not_integer"}) from None
-    return sorted(out)
-
-
 def _svc() -> AssistantService:
     return AssistantService()
 
@@ -160,21 +146,20 @@ class AssistantService:
         self, *, name: str, capability_routes: dict[str, str],
         knowledge_set_ids: list[int], tool_enabled: dict[str, Any],
         prompt_template_ref: str | None = None, config_id: int | None = None,
-        asset_scope_id: int | None = None, rule_set_id: int | None = None,
+        rule_set_id: int | None = None,
         tool_set_id: int | None = None, expected_revision: int | None = None,
         conversation_policy: dict[str, Any] | None = None,
         operator: str = "api",
     ) -> dict:
         """保存草稿：config_id 缺省新建 DRAFT；存在则全量覆盖 + revision 递增。
         已 PUBLISHED 的配置再保存 = 开新草稿态（下个版本快照以保存内容为准）。
-        六类对象引用在此做存在性/状态校验（REL-1001）。"""
+        对象引用在此做存在性/状态校验（REL-1001）。"""
         session = current_session()
         assert session is not None
         from backend.core.modules.assistant.models import AssistantConfig
 
         self._validate_references(
-            session, asset_scope_id=asset_scope_id, rule_set_id=rule_set_id,
-            tool_set_id=tool_set_id)
+            session, rule_set_id=rule_set_id, tool_set_id=tool_set_id)
         _assert_knowledge_sets(session, knowledge_set_ids or [])
         routes = _clean_capability_routes(capability_routes)
         _assert_capability_routes(session, routes)
@@ -196,7 +181,6 @@ class AssistantService:
             cfg.name = name
             cfg.capability_routes_json = routes or dict(_DEFAULT_ROUTES)
             cfg.knowledge_set_ids = [int(k) for k in (knowledge_set_ids or [])]
-            cfg.asset_scope_id = asset_scope_id
             cfg.rule_set_id = rule_set_id
             cfg.tool_set_id = tool_set_id
             cfg.tool_enabled_json = dict(tool_enabled or {})
@@ -213,7 +197,7 @@ class AssistantService:
             public_id=new_public_id(), name=name,
             capability_routes_json=routes or dict(_DEFAULT_ROUTES),
             knowledge_set_ids=[int(k) for k in (knowledge_set_ids or [])],
-            asset_scope_id=asset_scope_id, rule_set_id=rule_set_id,
+            rule_set_id=rule_set_id,
             tool_set_id=tool_set_id,
             tool_enabled_json=dict(tool_enabled or {}),
             prompt_template_ref=prompt_template_ref,
@@ -226,22 +210,18 @@ class AssistantService:
 
     @staticmethod
     def _validate_references(
-        session: Any, *, asset_scope_id: int | None, rule_set_id: int | None,
+        session: Any, *, rule_set_id: int | None,
         tool_set_id: int | None,
     ) -> None:
-        """六类对象引用校验（REL-1001）：存在且为启用状态。
+        """对象引用校验（REL-1001）：存在且为启用状态。
 
         knowledge_set_ids 保持 M2 语义（检索层按知识集成员与授权裁剪），
-        新增的三类对象在保存草稿与发布时校验。
+        规则集与工具集在保存草稿与发布时校验。
         """
-        from backend.core.modules.assistant.models import AssetScope, ToolSet
+        from backend.core.modules.assistant.models import ToolSet
         from backend.core.modules.rule_mgmt.service import RuleService
 
         missing: list[str] = []
-        if asset_scope_id is not None:
-            scope = session.get(AssetScope, int(asset_scope_id))
-            if scope is None or scope.status != "ACTIVE":
-                missing.append(f"asset_scope:{asset_scope_id}")
         if rule_set_id is not None and RuleService().get_rule_set(session, rule_set_id) is None:
             missing.append(f"rule_set:{rule_set_id}")
         if tool_set_id is not None:
@@ -264,7 +244,7 @@ class AssistantService:
             raise ApiError("COMMON-0404", details={"resource": "assistant_config",
                                                    "id": config_id})
         self._validate_references(
-            session, asset_scope_id=cfg.asset_scope_id, rule_set_id=cfg.rule_set_id,
+            session, rule_set_id=cfg.rule_set_id,
             tool_set_id=cfg.tool_set_id)
         _assert_knowledge_sets(session, cfg.knowledge_set_ids or [])
         _assert_capability_routes(session, _clean_capability_routes(cfg.capability_routes_json))
@@ -278,11 +258,9 @@ class AssistantService:
             "name": cfg.name,
             "capability_routes": _clean_capability_routes(cfg.capability_routes_json),
             "knowledge_set_ids": [int(k) for k in (cfg.knowledge_set_ids or [])],
-            "asset_scope_id": cfg.asset_scope_id,
             "rule_set_id": cfg.rule_set_id,
             "tool_set_id": cfg.tool_set_id,
-            # 六类对象在发布时点展开冻结（引用对象后续改动不影响已发布快照）
-            "asset_scope": self._snapshot_asset_scope(session, cfg.asset_scope_id),
+            # 配置对象在发布时点展开冻结（引用对象后续改动不影响已发布快照）
             "rule_set": self._snapshot_rule_set(session, cfg.rule_set_id),
             "tool_set": self._snapshot_tool_set(session, cfg.tool_set_id),
             "tool_enabled": dict(cfg.tool_enabled_json or {}),
@@ -333,6 +311,9 @@ class AssistantService:
                 ]
         # 兼容 M4-13 之前的快照：缺策略时补默认值，不改变已有字段语义。
         snap["conversation_policy"] = normalize_policy(snap.get("conversation_policy") or {})
+        # 兼容 M4-52 之前的快照：资产范围已移除，向外投影时丢弃历史字段。
+        snap.pop("asset_scope_id", None)
+        snap.pop("asset_scope", None)
         # 兼容旧快照（只存 ref）：按当前版本解析模板正文；新快照已冻结正文。
         if not snap.get("prompt_template") and snap.get("prompt_template_ref"):
             prompt = self._resolve_prompt_template(session, snap["prompt_template_ref"])
@@ -393,7 +374,6 @@ class AssistantService:
             "name": cfg.name,
             "capability_routes": dict(cfg.capability_routes_json or {}),
             "knowledge_set_ids": [int(k) for k in (cfg.knowledge_set_ids or [])],
-            "asset_scope_id": cfg.asset_scope_id,
             "rule_set_id": cfg.rule_set_id,
             "tool_set_id": cfg.tool_set_id,
             "tool_enabled": dict(cfg.tool_enabled_json or {}),
@@ -428,83 +408,6 @@ class AssistantService:
             select(AssistantConfig).where(AssistantConfig.name == str(name).strip())
         ).scalar_one_or_none()
         return self._view(cfg) if cfg is not None else None
-
-    @transactional()
-    def list_asset_scopes(self) -> list[dict]:
-        session = current_session()
-        assert session is not None
-        from backend.core.modules.assistant.models import AssetScope
-
-        rows = session.execute(
-            select(AssetScope).order_by(AssetScope.scope_id)
-        ).scalars().all()
-        return [self._asset_scope_view(row) for row in rows]
-
-    @transactional()
-    def create_asset_scope(
-        self, *, name: str, business: str | None = None,
-        environments: list[str] | None = None, asset_ids: list[int] | None = None,
-        operator: str = "api",
-    ) -> dict:
-        session = current_session()
-        assert session is not None
-        from backend.core.modules.assistant.models import AssetScope
-
-        name = _require_name(name)
-        _assert_unique_name(session, AssetScope, name)
-        scope = AssetScope(
-            public_id=new_public_id(), name=name, business=(business or None),
-            environments_json=_str_list(environments),
-            asset_ids_json=_int_list(asset_ids), status="ACTIVE",
-            created_by=operator, updated_by=operator,
-        )
-        session.add(scope)
-        session.flush()
-        return self._asset_scope_view(scope)
-
-    @transactional()
-    def update_asset_scope(
-        self, scope_id: int, values: dict, *, expected_revision: int | None = None,
-        operator: str = "api",
-    ) -> dict:
-        session = current_session()
-        assert session is not None
-        from backend.core.modules.assistant.models import AssetScope
-        from backend.shared.persistence.base import guarded_update
-
-        scope = session.get(AssetScope, int(scope_id))
-        if scope is None:
-            raise ApiError("COMMON-0404", details={
-                "resource": "asset_scope", "id": int(scope_id)})
-        allowed = {k: v for k, v in values.items()
-                   if k in ("name", "business", "environments", "asset_ids", "status")}
-        if not allowed:
-            raise ApiError("COMMON-0422", details={"field": "asset_scope"})
-        if "name" in allowed:
-            allowed["name"] = _require_name(allowed["name"])
-            _assert_unique_name(session, AssetScope, allowed["name"],
-                                exclude_id=int(scope_id))
-        if "environments" in allowed:
-            allowed["environments_json"] = _str_list(allowed.pop("environments"))
-        if "asset_ids" in allowed:
-            allowed["asset_ids_json"] = _int_list(allowed.pop("asset_ids"))
-        if "business" in allowed:
-            allowed["business"] = (allowed["business"] or None)
-        if "status" in allowed and allowed["status"] not in ("ACTIVE", "DISABLED"):
-            raise ApiError("COMMON-0422", details={
-                "field": "status", "allowed": ["ACTIVE", "DISABLED"]})
-        allowed["updated_at"] = utcnow()
-        allowed["updated_by"] = operator
-        if expected_revision is None:
-            for key, val in allowed.items():
-                setattr(scope, key, val)
-            scope.revision = int(scope.revision or 1) + 1
-            session.flush()
-        else:
-            guarded_update(session, AssetScope, int(scope_id),
-                           int(expected_revision), allowed)
-            session.expire(scope)
-        return self._asset_scope_view(session.get(AssetScope, int(scope_id)))
 
     @transactional()
     def list_tool_sets(self) -> list[dict]:
@@ -617,6 +520,42 @@ class AssistantService:
         return {**self._view(self._get_config_row(int(cfg["config_id"]))),
                 "rollback": out}
 
+    @transactional()
+    def delete_config(self, config_id: int, *, operator: str = "api") -> dict:
+        """删除智能体草稿。已有发布记录（含历史版本）时拒绝：release_record 不可变，
+        删除后活动指针/历史会悬空，因此只允许删除从未发布过的 DRAFT。"""
+        session = current_session()
+        assert session is not None
+        from backend.core.modules.release.models import ReleaseRecord
+
+        cfg = self._get_config_row(config_id)
+        releases = int(session.scalar(
+            select(func.count()).select_from(ReleaseRecord).where(
+                ReleaseRecord.object_type == OBJECT_TYPE_ASSISTANT,
+                ReleaseRecord.object_ref == str(int(config_id)),
+            )
+        ) or 0)
+        if releases or cfg.status != "DRAFT":
+            raise ApiError(
+                "COMMON-0409",
+                "已发布的智能体不能删除（存在不可变发布记录）",
+                details={
+                    "resource": "assistant_config", "id": int(config_id),
+                    "reason": "published", "releases": releases,
+                },
+            )
+        public_id = cfg.public_id
+        name = cfg.name
+        session.delete(cfg)
+        session.flush()
+        record(
+            session, event_code="assistant_config_deleted",
+            subject_type="ASSISTANT", subject_id=public_id,
+            object_type="assistant_config", object_id=str(int(config_id)),
+            detail={"name": name}, created_by=operator,
+        )
+        return {"config_id": int(config_id), "deleted": True}
+
     def _get_config_row(self, config_id: int) -> Any:
         session = current_session()
         assert session is not None
@@ -629,31 +568,12 @@ class AssistantService:
         return cfg
 
     @staticmethod
-    def _asset_scope_view(scope: Any) -> dict:
-        return {
-            "scope_id": int(scope.scope_id), "public_id": scope.public_id,
-            "name": scope.name, "business": scope.business,
-            "environments": list(scope.environments_json or []),
-            "asset_ids": [int(a) for a in (scope.asset_ids_json or [])],
-            "status": scope.status, "revision": int(scope.revision or 1),
-        }
-
-    @staticmethod
     def _tool_set_view(row: Any) -> dict:
         return {
             "tool_set_id": int(row.tool_set_id), "public_id": row.public_id,
             "name": row.name, "tools": list(row.tools_json or []),
             "status": row.status, "revision": int(row.revision or 1),
         }
-
-    @staticmethod
-    def _snapshot_asset_scope(session: Any, scope_id: int | None) -> dict | None:
-        if scope_id is None:
-            return None
-        from backend.core.modules.assistant.models import AssetScope
-
-        scope = session.get(AssetScope, int(scope_id))
-        return AssistantService._asset_scope_view(scope) if scope else None
 
     @staticmethod
     def _snapshot_tool_set(session: Any, tool_set_id: int | None) -> dict | None:
@@ -689,7 +609,10 @@ class RetrievalPort:
     """
 
     def search(self, req: dict[str, Any], run_token: str) -> dict[str, Any]:
-        from backend.core.modules.knowledge.service import KnowledgeSearchService
+        from backend.core.modules.knowledge.service import (
+            KnowledgeSearchService,
+            KnowledgeService,
+        )
         from backend.shared.persistence.base import transactional as _tx
 
         auth = AuthorizationService()
@@ -711,8 +634,11 @@ class RetrievalPort:
 
         @_tx()
         def _search() -> dict:
+            enabled, top_n = KnowledgeService.effective_rerank_policy(
+                current_session(), allowed)
             return KnowledgeSearchService().search(
-                current_session(), allowed, query, top_k=top_k)
+                current_session(), allowed, query, top_k=top_k,
+                rerank_enabled=enabled, rerank_top_n=top_n)
 
         result = _search()
         return {
@@ -731,7 +657,10 @@ class KnowledgeToolPort:
     数据范围同 RetrievalPort：入参知识集 ∩ 用户授权）。"""
 
     def retrieve(self, query: str, knowledge_set_ids: list[str], run_token: str) -> dict[str, Any]:
-        from backend.core.modules.knowledge.service import KnowledgeSearchService
+        from backend.core.modules.knowledge.service import (
+            KnowledgeSearchService,
+            KnowledgeService,
+        )
 
         auth = AuthorizationService()
         ctx = auth.resolve_auth_context(run_token)
@@ -748,8 +677,11 @@ class KnowledgeToolPort:
 
         @transactional()
         def _search() -> dict:
+            enabled, top_n = KnowledgeService.effective_rerank_policy(
+                current_session(), allowed)
             return KnowledgeSearchService().search(
-                current_session(), allowed, str(query), top_k=8)
+                current_session(), allowed, str(query), top_k=8,
+                rerank_enabled=enabled, rerank_top_n=top_n)
 
         result = _search()
         return {"total": result.get("total", 0),

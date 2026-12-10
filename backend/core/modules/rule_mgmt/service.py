@@ -303,6 +303,8 @@ class RuleService:
             "missing_evidence": result["missing_evidence"],
             "conclusion": decision.conclusion,
             "create_ticket_intent": decision.create_ticket_intent,
+            "notify_intent": decision.notify_intent,
+            "analysis_intent": decision.analysis_intent,
             "differs_from_baseline": decision.conclusion != baseline,
         }
 
@@ -449,14 +451,24 @@ class RuleService:
 
     @staticmethod
     def _absence_scope_assets(session: Any, scope: dict) -> list[int]:
-        from backend.core.modules.asset.service import AssetService
+        """M4-56：资产表已删除；环境按事件反查对象，业务维度不再支持（返回全部对象）。"""
+        from sqlalchemy import text
 
         environment = scope.get("environment")
         business = scope.get("business")
         if not environment and not business:
             return []
-        return AssetService().list_ids_by_scope(
-            session, environment=environment, business=business)
+        if environment:
+            rows = session.execute(text(
+                "SELECT DISTINCT asset_id FROM public.alert_episode "
+                " WHERE environment = :env AND asset_id IS NOT NULL"
+            ), {"env": str(environment)}).scalars().all()
+            if rows:
+                return [int(r) for r in rows]
+        rows = session.execute(text(
+            "SELECT DISTINCT asset_id FROM public.metric_sample WHERE asset_id IS NOT NULL"
+        )).scalars().all()
+        return [int(r) for r in rows]
 
     @staticmethod
     def _latest_absence_state(session: Any, rule_version_id: int,

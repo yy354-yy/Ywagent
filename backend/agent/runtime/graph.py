@@ -582,10 +582,6 @@ class FactCardNode:
             "candidates": [],
             "impact": {"observed": [], "potential": [], "confirmed_no": [], "unknown": []},
             "metrics": [],
-            "tickets": [
-                {"no": t.get("biz_no") or t.get("public_id"), "status": t.get("status")}
-                for t in (incident.get("tickets") or [])
-            ],
             "meta": {"analysis_version": None, "unavailable_reason": "NO_ANALYSIS_RUN"},
         }
 
@@ -757,11 +753,6 @@ class PlanExecuteNode:
                         params["knowledge_set_ids"] = assistant["knowledge_set_ids"]
                     if incident.get("title") and params.get("query") == ctx.message_text[:120]:
                         params["query"] = incident["title"]
-                if step["tool"] == "ticket.search" and incident.get("incident_id"):
-                    q = params.get("q")
-                    if not isinstance(q, dict):
-                        q = {}
-                    params["q"] = {**q, "incident_id": incident["incident_id"]}
                 step = {**step, "params": params}
                 key = (step["tool"], json.dumps(params, sort_keys=True))
                 if key in seen:
@@ -831,7 +822,7 @@ class PlanExecuteNode:
                 hits = any(row.get("series") for row in body.get("data") or [] if isinstance(row, dict))
             else:
                 field = {"knowledge.search": "items", "graph.query": "paths",
-                         "ticket.search": "tickets", "datasource.sql_template": "rows"}.get(tool)
+                         "datasource.sql_template": "rows"}.get(tool)
                 hits = bool(body.get(field))
             entry["has_evidence"] = bool(hits)
             entry["ok"] = True

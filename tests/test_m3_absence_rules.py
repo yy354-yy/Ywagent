@@ -27,7 +27,10 @@ from backend.core.engines.rule.absence import (
     AbsenceJudge,
 )
 from backend.core.modules.rule_mgmt.service import RuleService
+from backend.core.modules.metric.models import MetricDefinition
+from backend.core.modules.metric.service import MetricService
 from backend.shared.common.errors import ApiError
+from backend.shared.identity.object_key import object_id
 from backend.shared.persistence.base import transactional
 from backend.shared.security import perm_cache
 from backend.shared.security.deps import set_authorization_resolver
@@ -93,13 +96,8 @@ def _mk_rule(session, *, environment: str = "TESTABS-env",
 
 
 def _mk_asset(session, *, environment: str = "TESTABS-env") -> int:
-    return int(session.execute(text(
-        "INSERT INTO asset (public_id, asset_type, name, environment, business, "
-        "source_type, external_key, status, created_by, updated_by) VALUES "
-        "(:p, 'Host', :n, :e, 'TESTABS', 'TESTABS', :k, 'ACTIVE', :by, :by) "
-        "RETURNING asset_id"
-    ), {"p": f"TESTABS{uuid.uuid4().hex[:16]}", "n": f"TESTABS-host-{_suffix()}",
-        "e": environment, "k": f"TESTABS-{_suffix()}", "by": OPERATOR}).scalar_one())
+    """M4-56：资产表已下线，对象标识按外部键哈希生成。"""
+    return object_id(f"TESTABS-{_suffix()}", source_type="TESTABS")
 
 
 def _sess():
@@ -241,7 +239,8 @@ def test_scope_assets_and_rejects_non_absence_rule(sessionmaker_) -> None:
         asset_b = _mk_asset(db, environment=env)
         db.commit()
     now = datetime.now(UTC)
-    out = _eval(rule_id, FakePort([now - timedelta(seconds=100)]), now=now)
+    out = _eval(rule_id, FakePort([now - timedelta(seconds=100)]), now=now,
+                asset_ids=[asset_a, asset_b])
     assert out["evaluated"] == 2
     assert out["triggered"] == 2
     assert {r["asset_id"] for r in out["results"]} == {asset_a, asset_b}
@@ -326,6 +325,18 @@ def test_absence_rest_endpoints(sessionmaker_) -> None:
     with sessionmaker_() as db:
         rule_id = _mk_rule(db)
         asset_id = _mk_asset(db)
+        # M4-56：环境范围不再查资产表，按“见过的对象”推出；先给该对象写一条指标样本
+        md = MetricDefinition(
+            name=f"TESTABS-M-{_suffix()}", unit="count", sample_period_s=60,
+            source_type="PROBE", aggregation="AVG", missing_policy="UNKNOWN",
+            created_by=OPERATOR)
+        db.add(md)
+        db.flush()
+        MetricService().ingest_samples(db, [{
+            "metric_id": int(md.metric_id), "asset_id": asset_id,
+            "ts": datetime.now(UTC), "value": 1.0,
+            "source_batch": f"TESTABS-{_suffix()}",
+        }])
         db.commit()
     api = _api_client()
     try:

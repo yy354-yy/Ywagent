@@ -12,12 +12,13 @@ export const router = createRouter({
     { path: '/system-admin/roles', name: 'system-admin-roles', component: () => import('@/views/RolesView.vue'), meta: { title: '角色与权限', group: '系统配置', capability: '角色、权限码和用户授权关系' } },
     { path: '/system-admin/audit-logs', name: 'system-admin-audit-logs', component: () => import('@/views/AuditLogsView.vue'), meta: { title: '操作日志', group: '系统配置', capability: '配置变更、发布、外部写操作与登录审计查询' } },
     { path: '/system-admin/menus', name: 'system-admin-menus', component: () => import('@/views/MenusView.vue'), meta: { title: '菜单管理', group: '系统配置', capability: '菜单树、路由、图标和角色可见范围' } },
-    { path: '/graph-config', name: 'graph-config', component: () => import('@/views/GraphConnectionsView.vue'), meta: { title: '图谱管理', group: '通用配置', capability: 'Neo4j 连接、连通性检查和运行期默认连接切换', backend: '已接入 GET/POST/PUT /graph-connections 与存前试连' } },
+    { path: '/graph-config', name: 'graph-config', component: () => import('@/views/GraphConnectionsView.vue'), meta: { title: '数据源管理', group: '通用配置', capability: 'Neo4j 连接、连通性检查和运行期默认连接切换', backend: '已接入 GET/POST/PUT /graph-connections 与存前试连' } },
     // SQL 模板菜单已撤：智能体改用「数据源 → 自主查询」工具；旧书签回到数据库管理。
     { path: '/sql-templates', redirect: '/datasources' },
     { path: '/risk', name: 'risk', component: () => import('@/views/RiskView.vue'), meta: { title: '风险预测', group: '通用配置', capability: '指标趋势外推、预计触线时间与命中回判' } },
-    { path: '/assets', name: 'assets', component: () => import('@/views/AssetsView.vue'), meta: { title: '资产管理', group: '通用配置', capability: '资产登记、跨源别名、映射解析与待人工绑定' } },
-    { path: '/service-authorization', name: 'service-authorization', component: () => import('@/views/ServiceAuthorizationView.vue'), meta: { title: '服务授权', group: '业务配置', capability: '按用户和角色分配知识集、资产范围、工具集与智能体' } },
+    // 资产域已下线（M4-56）；旧书签回到数据源管理。
+    { path: '/assets', redirect: '/datasources' },
+    { path: '/service-authorization', name: 'service-authorization', component: () => import('@/views/ServiceAuthorizationView.vue'), meta: { title: '服务授权', group: '业务配置', capability: '按用户和角色分配知识集、工具集与智能体' } },
     {
       path: '/incidents',
       name: 'incident-list',
@@ -28,11 +29,8 @@ export const router = createRouter({
       name: 'incident-detail',
       component: () => import('@/views/IncidentDetailView.vue'),
     },
-    {
-      path: '/tickets',
-      name: 'tickets',
-      component: () => import('@/views/TicketsView.vue'),
-    },
+    // 工单菜单已下线（M4-55）：旧书签回到事件中心。
+    { path: '/tickets', redirect: '/incidents' },
     {
       path: '/jobs',
       name: 'jobs',
@@ -42,6 +40,12 @@ export const router = createRouter({
       path: '/datasources',
       name: 'datasources',
       component: () => import('@/views/DatasourcesView.vue'),
+    },
+    {
+      path: '/datasources/ingest',
+      name: 'datasources-ingest',
+      component: () => import('@/views/IngestSourcesView.vue'),
+      meta: { title: '数据源管理', group: '通用配置' },
     },
     {
       path: '/rules',

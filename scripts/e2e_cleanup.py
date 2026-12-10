@@ -80,7 +80,7 @@ STEPS: list[tuple[str, str]] = [
             WHERE name LIKE 'TEST%')"""),
     ("助手配置", "DELETE FROM public.assistant_config WHERE name LIKE 'TEST%'"),
     ("工具集", "DELETE FROM public.tool_set WHERE name LIKE 'TEST%'"),
-    ("资产范围", "DELETE FROM public.asset_scope WHERE name LIKE 'TEST%'"),
+    # 资产范围表已于 m4_0018 移除、资产三表已于 m4_0023 删除（对象标识改稳定哈希），不再清理
     # ---- 知识库 ----
     ("分段词项", """
         DELETE FROM public.chunk_term WHERE chunk_id IN (
@@ -119,13 +119,7 @@ STEPS: list[tuple[str, str]] = [
     ("知识集", "DELETE FROM public.knowledge_set WHERE name LIKE 'TEST%'"),
     # ---- 图谱 ----
     ("Neo4j 连接配置", "DELETE FROM public.graph_connection WHERE name LIKE 'TEST%'"),
-    ("资产别名", """
-        DELETE FROM public.asset_alias WHERE asset_id IN (
-            SELECT asset_id FROM public.asset
-            WHERE source_type LIKE 'TEST%' OR name LIKE 'TEST%')"""),
-    ("资产", """
-        DELETE FROM public.asset
-        WHERE source_type LIKE 'TEST%' OR name LIKE 'TEST%'"""),
+    # 资产表已于 m4_0023 删除（对象标识改为稳定哈希），不再清理资产/别名
     # ---- 数据源 ----
     ("数据源同步状态", """
         DELETE FROM public.datasource_sync_state WHERE datasource_id IN (

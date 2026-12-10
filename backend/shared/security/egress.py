@@ -1,7 +1,7 @@
 """EgressGuard：平台主动出站连接统一收口（backend/shared/security/egress.py；02 §11）。
 
 覆盖：数据源连接、工单 HTTP 适配器（M4）、model_provider.base_url、
-Wiki 同步（M3）、通知通道。规则（02 §11，六条）：
+通知通道。规则（02 §11，六条）：
 1. 先 DNS 解析，再对解析出的每一个 IP 校验；建连用解析 IP（防 DNS rebinding），
    Host 头保留原域名。
 2. 默认拒绝：回环/链路本地（云元数据）/0.0.0.0/8/组播 + 平台内部组件地址端口
@@ -47,7 +47,7 @@ PUBLIC_ONLY_PURPOSES: frozenset[str] = frozenset({"DATASOURCE_PUBLIC"})
 def guard_from_settings() -> "EgressGuard":
     """按配置构造 EgressGuard（空配置 = 私网默认拒绝，保持 fail-closed）。
 
-    数据源、Wiki 同步等出站通道共用同一份配置解析（M3-04）。
+    数据源、模型网关、通知等出站通道共用同一份配置解析。
     """
     from backend.settings import get_settings
 

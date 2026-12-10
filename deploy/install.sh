@@ -391,7 +391,7 @@ install_services() {
   command -v systemctl >/dev/null 2>&1 || { warn "没有 systemctl，跳过"; return 0; }
 
   local unit_src unit_dest
-  for unit_src in ywops-api.service ywops-worker.service; do
+  for unit_src in ywops-api.service ywops-worker.service ywops-beat.service; do
     unit_dest="/etc/systemd/system/${unit_src}"
     if [ "${DRY_RUN}" = "1" ]; then
       printf '[dry-run] render %s -> %s\n' "${APP_DIR}/deploy/${unit_src}" "${unit_dest}"
@@ -413,8 +413,8 @@ install_services() {
     if [ -f "${APP_DIR}/.env" ]; then chmod 600 "${APP_DIR}/.env"; fi
     if [ -f "${APP_DIR}/.pg-password" ]; then chmod 600 "${APP_DIR}/.pg-password"; fi
     systemctl daemon-reload
-    systemctl enable ywops-api ywops-worker >/dev/null
-    systemctl restart ywops-api ywops-worker
+    systemctl enable ywops-api ywops-worker ywops-beat >/dev/null
+    systemctl restart ywops-api ywops-worker ywops-beat
   fi
 }
 
@@ -490,18 +490,18 @@ print_summary() {
 访问：      http://<本机IP>:${HTTP_PORT}/        （内网 HTTP；公网请自行加 TLS）
 管理员：    ${ADMIN_USER}（口令见上方输出；未打印则为传入值）
 配置：      ${APP_DIR}/.env
-日志：      ${APP_DIR}/logs/{api,worker}.log
-服务：      systemctl status ywops-api ywops-worker
+日志：      ${APP_DIR}/logs/{api,worker,beat}.log
+服务：      systemctl status ywops-api ywops-worker ywops-beat
 自检：      ${APP_DIR}/.venv/bin/python scripts/deploy.py check
-重启：      systemctl restart ywops-api ywops-worker
+重启：      systemctl restart ywops-api ywops-worker ywops-beat
 
 回滚：
   1) 数据库与 MinIO 先备份；
   2) git -C ${APP_DIR} checkout <上一个 tag> && ${APP_DIR}/.venv/bin/python -m pip install -e ${APP_DIR}；
-  3) systemctl restart ywops-api ywops-worker；
+  3) systemctl restart ywops-api ywops-worker ywops-beat；
   4) 仅在新迁移明确不兼容时才 alembic downgrade <revision>（必须先备份）。
-卸载：systemctl disable --now ywops-api ywops-worker &&
-      rm -f /etc/systemd/system/ywops-{api,worker}.service /etc/nginx/conf.d/ywops.conf &&
+卸载：systemctl disable --now ywops-api ywops-worker ywops-beat &&
+      rm -f /etc/systemd/system/ywops-{api,worker,beat}.service /etc/nginx/conf.d/ywops.conf &&
       systemctl daemon-reload && systemctl reload nginx（${APP_DIR} 与数据库按需保留）
 ==================================================
 EOF

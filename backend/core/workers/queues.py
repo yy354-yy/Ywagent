@@ -1,7 +1,8 @@
 """队列常量（01 §6 队列规划：Celery queue → 消费 worker 组）。
 
-v1.4：删除 q.notify。通知统一走 outbox(purpose=NOTIFY)，由 q.ticket 的
-dispatcher 发送；VECTOR_PURGE dispatcher 在 q.document（02 §9.4）。
+v1.4：删除 q.notify。通知统一走 outbox(purpose=NOTIFY)。
+M4-55：工单下线，q.ticket 改名 q.outbound（outbox dispatcher 的外部 IO 队列）；
+VECTOR_PURGE dispatcher 仍在 q.document（02 §9.4）。
 """
 
 from __future__ import annotations
@@ -13,16 +14,16 @@ QUEUE_DIAGNOSIS = "q.diagnosis"    # diagnosis.run / diagnosis.recompute：规�
 QUEUE_DOCUMENT = "q.document"      # document.parse/chunk/index；VECTOR_PURGE dispatcher
 QUEUE_GRAPH = "q.graph"            # graph.build / graph.purge：低并发长任务
 QUEUE_METRIC = "q.metric"          # metric.collect / metric.aggregate：按数据源分片
-QUEUE_TICKET = "q.ticket"          # outbox dispatcher(TICKET/NOTIFY) / reconcile_query：外部 IO
+QUEUE_OUTBOUND = "q.outbound"      # outbox dispatcher(NOTIFY)：外部 IO
 QUEUE_REPORT = "q.report"          # report.aggregate（M3）：低并发，结果写 Redis
 QUEUE_RISK = "q.risk"              # risk.forecast / risk.missed_scan（M4）
 QUEUE_MAINTENANCE = "q.maintenance"  # beat 扫描类：*.recover / *_scan / *.purge / *.archive
-QUEUE_TASK = "q.task"              # 默认队列：数据源同步、规则回放、Wiki 同步
+QUEUE_TASK = "q.task"              # 默认队列：数据源同步、规则回放
 QUEUE_TASK_LONG = "q.task.long"    # 探针部署、容器发布（断点任务，checkpoint 必填）
 
 ALL_QUEUES: list[str] = [
     QUEUE_INGEST, QUEUE_EPISODE, QUEUE_DIAGNOSIS, QUEUE_DOCUMENT, QUEUE_GRAPH,
-    QUEUE_METRIC, QUEUE_TICKET, QUEUE_REPORT, QUEUE_RISK, QUEUE_MAINTENANCE,
+    QUEUE_METRIC, QUEUE_OUTBOUND, QUEUE_REPORT, QUEUE_RISK, QUEUE_MAINTENANCE,
     QUEUE_TASK, QUEUE_TASK_LONG,
 ]
 
@@ -48,8 +49,7 @@ TASK_ROUTES: dict[str, dict[str, str]] = {
     "report.aggregate": {"queue": QUEUE_REPORT},
     "risk.forecast": {"queue": QUEUE_RISK},
     "risk.missed_scan": {"queue": QUEUE_RISK},
-    "outbox.dispatch": {"queue": QUEUE_TICKET},
-    "ticket.reconcile": {"queue": QUEUE_TICKET},
+    "outbox.dispatch": {"queue": QUEUE_OUTBOUND},
     "job.lease_recover": {"queue": QUEUE_MAINTENANCE},
     "job.pending_rescan": {"queue": QUEUE_MAINTENANCE},
     "job.retry_due": {"queue": QUEUE_MAINTENANCE},
@@ -66,7 +66,6 @@ TASK_ROUTES: dict[str, dict[str, str]] = {
     "document.index_consistency": {"queue": QUEUE_MAINTENANCE},
     "datasource.sync": {"queue": QUEUE_TASK},
     "rule.replay": {"queue": QUEUE_TASK},
-    "wiki.sync": {"queue": QUEUE_TASK},
     "probe.deploy": {"queue": QUEUE_TASK_LONG},
     "release.container": {"queue": QUEUE_TASK_LONG},
 }

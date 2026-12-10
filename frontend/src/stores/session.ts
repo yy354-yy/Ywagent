@@ -8,7 +8,6 @@ import type {
   MessagePart,
   RunNode,
   SseEvent,
-  ToolRun,
 } from '@/api/types'
 
 /** 常见运行失败码 → 值班可读文案（未知码保留原码） */
@@ -21,13 +20,13 @@ const RUN_ERROR_TEXT: Record<string, string> = {
 
 export const useSessionStore = defineStore('session', () => {
   const sessionId = ref<string | null>(null)
+  const conversationTitle = ref('')
   const runId = ref<string | null>(null)
   const runStatus = ref<'idle' | 'running' | 'completed' | 'failed' | 'canceled'>('idle')
   const connectionState = ref<'idle' | 'connecting' | 'open' | 'retrying' | 'offline' | 'done'>('idle')
   const lastSequence = ref(0)
   const messages = ref<ChatMessage[]>([])
   const candidateSet = ref<CandidateSet | null>(null)
-  const chosenCandidateIndex = ref<number | null>(null)
   const runNotice = ref('')
   const runNoticeTone = ref<'info' | 'warn' | 'error'>('info')
   const runNodes = ref<RunNode[]>([])
@@ -70,7 +69,6 @@ export const useSessionStore = defineStore('session', () => {
     runNodes.value = []
     factCard.value = null
     candidateSet.value = null
-    chosenCandidateIndex.value = null
     cancelRequested.value = false
   }
 
@@ -146,7 +144,6 @@ export const useSessionStore = defineStore('session', () => {
           expires_at: d.expires_at as string,
           options: d.options as CandidateSet['options'],
         }
-        chosenCandidateIndex.value = null
         pushPart({
           kind: 'candidates',
           set: candidateSet.value,
@@ -192,7 +189,6 @@ export const useSessionStore = defineStore('session', () => {
           // 只清除本轮生成内容（runMessageStart 之后），保留用户提问
           messages.value.splice(runMessageStart)
           candidateSet.value = null
-          chosenCandidateIndex.value = null
           runNodes.value = []
           factCard.value = null
           runNotice.value = '访问权限已撤销，本次运行已中断，已隐藏生成的回答'
@@ -214,13 +210,7 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
-  /** 直接灌入工具行（供本地补齐展示） */
-  function addTools(tools: ToolRun[]) {
-    for (const t of tools) pushPart({ kind: 'tool', tool: t })
-  }
-
   function chooseCandidate(setId: string, index: number) {
-    chosenCandidateIndex.value = index
     for (const message of messages.value) {
       for (const part of message.parts) {
         if (part.kind === 'candidates' && part.set.candidate_set_id === setId) part.chosenIndex = index
@@ -229,9 +219,14 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   /** 载入历史会话（只读渲染）：user 进气泡，assistant 进正文 + 引用 */
-  function loadHistory(id: string, rows: Array<{ role: string; content: string; citations?: Citation[] }>) {
+  function loadHistory(
+    id: string,
+    rows: Array<{ role: string; content: string; citations?: Citation[] }>,
+    title = '',
+  ) {
     reset()
     sessionId.value = id
+    conversationTitle.value = title
     for (const row of rows) {
       if (row.role === 'user') pushPart({ kind: 'user', who: '我', text: row.content })
       else if (row.content) pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] })
@@ -241,7 +236,6 @@ export const useSessionStore = defineStore('session', () => {
   function reset() {
     messages.value = []
     candidateSet.value = null
-    chosenCandidateIndex.value = null
     runMessageStart = 0
     runNotice.value = ''
     runNoticeTone.value = 'info'
@@ -252,11 +246,13 @@ export const useSessionStore = defineStore('session', () => {
     lastSequence.value = 0
     runStatus.value = 'idle'
     sessionId.value = null
+    conversationTitle.value = ''
     runId.value = null
   }
 
   return {
     sessionId,
+    conversationTitle,
     runId,
     runStatus,
     connectionState,
@@ -268,12 +264,10 @@ export const useSessionStore = defineStore('session', () => {
     cancelRequested,
     messages,
     candidateSet,
-    chosenCandidateIndex,
     sendUser,
     beginRun,
     setConnection,
     applySseEvent,
-    addTools,
     chooseCandidate,
     loadHistory,
     reset,

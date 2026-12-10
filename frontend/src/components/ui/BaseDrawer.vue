@@ -1,22 +1,37 @@
 <script setup lang="ts">
-/* 表单弹窗：居中浮层（原右抽屉统一改为居中），ESC 关闭、遮罩点击关闭 */
+/* 表单弹窗：居中浮层（原右抽屉统一改为居中）。
+ * 关闭规则（2026-12-09）：默认只有右上角「关闭」按钮能关闭，
+ * 点遮罩 / Esc 都不关闭，避免误触后丢失已填表单；需要时显式传
+ * close-on-backdrop / close-on-esc。 */
 const open = defineModel<boolean>('open', { default: false })
 
-withDefaults(defineProps<{ title?: string; width?: number }>(), { title: '', width: 480 })
+const props = withDefaults(
+  defineProps<{
+    title?: string
+    width?: number
+    closeOnBackdrop?: boolean
+    closeOnEsc?: boolean
+  }>(),
+  { title: '', width: 480, closeOnBackdrop: false, closeOnEsc: false },
+)
 
 function close(): void {
   open.value = false
 }
 
+function onBackdrop(): void {
+  if (props.closeOnBackdrop) close()
+}
+
 function onKeydown(e: KeyboardEvent): void {
-  if (e.key === 'Escape') close()
+  if (e.key === 'Escape' && props.closeOnEsc) close()
 }
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="ui-drawer">
-      <div v-if="open" class="ui-drawer-mask" @keydown="onKeydown" @click.self="close">
+      <div v-if="open" class="ui-drawer-mask" @keydown="onKeydown" @click.self="onBackdrop">
         <aside
           class="ui-drawer"
           :style="{ width: `${width}px` }"
@@ -53,8 +68,9 @@ function onKeydown(e: KeyboardEvent): void {
   display: grid;
   place-items: center;
   padding: 32px;
-  /* 同 BaseModal：全屏遮罩去掉 backdrop-filter，避免合成层整屏闪屏 */
-  background: rgba(4, 7, 13, 0.72);
+  background: rgba(4, 7, 13, 0.62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 .ui-drawer {
   position: relative;

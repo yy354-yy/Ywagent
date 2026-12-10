@@ -161,9 +161,17 @@ def test_upload_persists_config_and_update_rechunks(sessionmaker_) -> None:
         assert s.execute(text(
             "SELECT count(*) FROM chunk WHERE document_version_id = :i"),
             {"i": vid}).scalar_one() == 0
+        # 单活（INC-P1）：同一版本只允许一个在途 job，改配置复用该 job 并覆盖 payload
         assert s.execute(text(
-            "SELECT count(*) FROM job WHERE business_key = :k"),
-            {"k": f"knowledge:{vid}"}).scalar_one() >= 2
+            "SELECT count(*) FROM job WHERE business_key = :k "
+            "AND status IN ('PENDING', 'RETRYING', 'RUNNING', 'UNKNOWN')"),
+            {"k": f"knowledge:{vid}"}).scalar_one() == 1
+        active = s.execute(text(
+            "SELECT payload_json FROM job WHERE business_key = :k "
+            "AND status IN ('PENDING', 'RETRYING', 'RUNNING', 'UNKNOWN')"),
+            {"k": f"knowledge:{vid}"}).scalar_one()
+        assert isinstance(active, dict)
+        assert "mode" not in active, "改分段配置后必须走全量管道（而非只重建向量）"
     finally:
         _cleanup(s)
         s.close()

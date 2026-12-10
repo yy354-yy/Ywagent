@@ -30,12 +30,11 @@ const props = withDefaults(defineProps<{
 }>(), { editing: null })
 const emit = defineEmits<{ (e: 'done', name: string): void }>()
 
-/* 预览图（ECharts 力导向）：资产=节点（标 新建/复用），关系=边（标关系类型） */
+/* 预览图（ECharts 力导向）：节点=对象标识，关系=边（标关系类型） */
 const previewNodes = computed(() => (preview.value?.assets ?? []).map((a) => ({
   id: a.externalKey,
   name: a.name || a.externalKey,
   group: ASSET_TYPE_LABELS[a.assetType] ?? a.assetType,
-  badge: a.action === 'NEW' ? '新建' : (a.action === 'REUSE' ? '复用' : undefined),
 })))
 const previewLinks = computed(() => (preview.value?.relations ?? []).map((r) => ({
   source: r.from,
@@ -382,7 +381,7 @@ async function saveAndBuild(): Promise<void> {
           </select>
         </label>
         <BaseInput v-model="form.environment" label="环境" placeholder="production" />
-        <BaseInput v-model="form.sourceType" label="资产来源标识" placeholder="cmdb" />
+        <BaseInput v-model="form.sourceType" label="对象来源标识" placeholder="cmdb" />
       </div>
       <label class="check">
         <input v-model="form.useTypeField" type="checkbox" />
@@ -430,8 +429,6 @@ async function saveAndBuild(): Promise<void> {
           <span>读取 {{ preview.summary.rowsRead }} 行</span>
           <span>节点 {{ preview.summary.assetCount }}</span>
           <span>关系 {{ preview.summary.relationCount }}</span>
-          <span>复用资产 {{ preview.summary.matchedCount }}</span>
-          <span>新建资产 {{ preview.summary.newCount }}</span>
           <span>跳过 {{ preview.summary.skippedRows }}</span>
           <StatusTag :tone="preview.readyToBuild ? 'ok' : 'critical'"
                      :text="preview.readyToBuild ? '可构建' : '需要修正'" />

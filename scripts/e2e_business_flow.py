@@ -133,7 +133,7 @@ def phase_system(ctx: Ctx) -> None:
         catalog = ctx.call("GET", "/api/v1/permissions")
         rows = catalog.get("items") if isinstance(catalog, dict) else catalog
         all_codes = {r["code"] for r in rows if r.get("code")}
-        wanted = [c for c in ("incident:read", "ticket:read", "knowledge:read")
+        wanted = [c for c in ("incident:read", "notify:read", "knowledge:read")
                   if c in all_codes]
         codes = wanted or sorted(all_codes)[:3]
         assert codes, f"权限目录为空: {str(catalog)[:200]}"
@@ -511,9 +511,8 @@ def phase_knowledge(ctx: Ctx) -> None:
 
 # ---------------------------------------------------------------- 5. 智能体配置
 def phase_agent(ctx: Ctx) -> None:
-    print("\n== 智能体（工具集 / 资产范围 / 草稿 / 发布 / 回滚）==")
+    print("\n== 智能体（工具集 / 草稿 / 发布 / 回滚）==")
     tool_set_id: int = 0
-    scope_id: int = 0
     config_id: int = 0
     releases: list[dict] = []
 
@@ -535,20 +534,11 @@ def phase_agent(ctx: Ctx) -> None:
         assert "metric.query" in got["tools"] and int(got["revision"]) == 2, got
         return f"revision={got['revision']} tools={got['tools']}"
 
-    def _scope():
-        nonlocal scope_id
-        got = ctx.call("POST", "/api/v1/assistant/asset-scopes", json={
-            "name": f"{RUN}-资产范围", "environments": ["production"],
-            "asset_ids": [7]})
-        scope_id = int(got["scope_id"])
-        assert got["status"] == "ACTIVE" and got["asset_ids"] == [7], got
-        return f"scope_id={scope_id}"
-
     def _draft():
         nonlocal config_id
         got = ctx.call("PUT", "/api/v1/assistant/config", json={
             "name": f"{RUN}-助手", "capability_routes": {},
-            "knowledge_set_ids": [], "asset_scope_id": scope_id,
+            "knowledge_set_ids": [],
             "tool_set_id": tool_set_id,
             "tool_enabled": {"knowledge.search": True},
             "conversation_policy": {}})
@@ -570,7 +560,7 @@ def phase_agent(ctx: Ctx) -> None:
                     if int(c["config_id"]) == config_id)
         ctx.call("PUT", "/api/v1/assistant/config", json={
             "config_id": config_id, "name": f"{RUN}-助手", "capability_routes": {},
-            "knowledge_set_ids": [], "asset_scope_id": scope_id,
+            "knowledge_set_ids": [],
             "tool_set_id": tool_set_id,
             "tool_enabled": {"knowledge.search": True, "metric.query": True},
             "conversation_policy": {}, "expected_revision": int(view["revision"])})
@@ -598,7 +588,6 @@ def phase_agent(ctx: Ctx) -> None:
 
     ctx.step("工具集：创建 + 列表回读", _tool_set)
     ctx.step("工具集：更新（CAS）", _tool_set_update)
-    ctx.step("资产范围：创建", _scope)
     ctx.step("助手配置：保存草稿", _draft)
     ctx.step("助手配置：发布 + 活动快照", _publish_v1)
     ctx.step("助手配置：二次发布 + 回滚", _publish_v2_and_rollback)
@@ -645,8 +634,7 @@ def phase_authz(ctx: Ctx) -> None:
             "knowledge_set_ids": [ks_id],
             "tool_set_ids": [int(ctx.ids["tool_set_id"])] if ctx.ids.get("tool_set_id") else [],
             "assistant_ids": [int(ctx.ids["assistant_config_id"])]
-            if ctx.ids.get("assistant_config_id") else [],
-            "asset_scope_ids": []})
+            if ctx.ids.get("assistant_config_id") else []})
         detail = got["authorization"]
         assert [int(k["ks_id"]) for k in detail["knowledge_sets"]] == [ks_id], detail
         assert detail["tool_sets"] and detail["assistants"], detail
@@ -655,7 +643,7 @@ def phase_authz(ctx: Ctx) -> None:
     def _revoke_all():
         got = ctx.call("PUT", f"/api/v1/service-authorizations/ROLE/{role_id}", json={
             "knowledge_set_ids": [], "tool_set_ids": [],
-            "assistant_ids": [], "asset_scope_ids": []})
+            "assistant_ids": []})
         detail = got["authorization"]
         assert not detail["knowledge_sets"] and not detail["tool_sets"], detail
         subjects = ctx.call("GET", "/api/v1/service-authorizations")
@@ -1082,7 +1070,6 @@ def phase_chat(ctx: Ctx) -> None:
             ctx.call("PUT", "/api/v1/assistant/config", json={
                 "config_id": config_id, "name": view["name"],
                 "capability_routes": {}, "knowledge_set_ids": [ks_id],
-                "asset_scope_id": view.get("asset_scope_id"),
                 "tool_set_id": view.get("tool_set_id"),
                 "tool_enabled": view.get("tool_enabled") or {},
                 "conversation_policy": {},
@@ -1156,7 +1143,7 @@ def phase_chat(ctx: Ctx) -> None:
             view = next(c for c in configs if int(c["config_id"]) == cfg_id)
             ctx.call("PUT", "/api/v1/assistant/config", json={
                 "config_id": cfg_id, "name": "默认智能体", "capability_routes": {},
-                "knowledge_set_ids": [], "asset_scope_id": view.get("asset_scope_id"),
+                "knowledge_set_ids": [],
                 "tool_set_id": view.get("tool_set_id"),
                 "tool_enabled": view.get("tool_enabled") or {},
                 "conversation_policy": {}, "expected_revision": int(view["revision"])})
@@ -1173,7 +1160,7 @@ def phase_chat(ctx: Ctx) -> None:
     ctx.step("问答：恢复默认智能体（清空知识集）", _restore)
 
 
-# ---------------------------------------------------------------- 11. 审计 / 任务 / 工单
+# ---------------------------------------------------------------- 11. 审计 / 任务 / 通知
 def phase_audit(ctx: Ctx) -> None:
     print("\n== 审计 ==")
 
@@ -1231,21 +1218,21 @@ def phase_jobs(ctx: Ctx) -> None:
     ctx.step("任务：取消 PENDING", _cancel_pending)
 
 
-def phase_ticket(ctx: Ctx) -> None:
-    print("\n== 工单（只读 + 契约）==")
+def phase_notify(ctx: Ctx) -> None:
+    print("\n== 通知渠道 / 工单下线（契约）==")
 
-    def _list():
-        got = ctx.call("GET", "/api/v1/tickets?page_size=10")
+    def _channels():
+        got = ctx.call("GET", "/api/v1/notify-channels")
         rows = got.get("data") or []
-        return f"{len(rows)} 条工单"
+        return f"{len(rows)} 个通知渠道"
 
-    def _missing():
-        resp = ctx.client.get("/api/v1/tickets/TESTE2E-NOT-EXIST", headers=ctx.hdr())
+    def _tickets_retired():
+        resp = ctx.client.get("/api/v1/tickets?page_size=10", headers=ctx.hdr())
         assert resp.status_code == 404, f"{resp.status_code} {resp.text[:200]}"
-        return f"404 {resp.json().get('code')}"
+        return "GET /tickets -> 404（工单域已下线）"
 
-    ctx.step("工单：列表", _list)
-    ctx.step("工单：不存在返回 404", _missing)
+    ctx.step("通知渠道：列表", _channels)
+    ctx.step("工单：已下线返回 404", _tickets_retired)
 
 
 PHASES = {
@@ -1261,7 +1248,7 @@ PHASES = {
     "chat": phase_chat,
     "audit": phase_audit,
     "jobs": phase_jobs,
-    "ticket": phase_ticket,
+    "notify": phase_notify,
 }
 
 

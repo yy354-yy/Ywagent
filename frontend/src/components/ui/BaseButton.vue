@@ -71,22 +71,14 @@ const isDisabled = computed(() => props.disabled || props.loading)
   opacity: 0.5;
 }
 .ui-btn--primary {
-  background: var(--acc-grad);
-  border: none;
-  color: #0e1626;
+  background: #245de3;
+  border: 1px solid #3975f5;
+  color: white;
   font-weight: 600;
-  box-shadow:
-    0 4px 16px rgba(106, 166, 255, 0.35),
-    inset 0 1px 0 rgba(255, 255, 255, 0.30);
 }
 .ui-btn--primary:hover:not(:disabled) {
-  filter: brightness(1.08);
-  background: var(--acc-grad);
-  border: none;
-  color: #0e1626;
-  box-shadow:
-    0 6px 22px rgba(106, 166, 255, 0.45),
-    inset 0 1px 0 rgba(255, 255, 255, 0.30);
+  background: #2054cd;
+  color: white;
 }
 .ui-btn--danger {
   border-color: var(--sev);

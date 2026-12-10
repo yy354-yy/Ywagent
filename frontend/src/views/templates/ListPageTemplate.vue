@@ -82,11 +82,12 @@ function go(p: number): void {
   align-items: center;
   gap: 9px;
   flex-wrap: wrap;
-  padding: 9px 12px;
-  border-radius: 13px;
-  border: 1px solid var(--glass-line-soft);
-  background: rgba(255, 255, 255, 0.024);
-  box-shadow: var(--edge);
+  padding: 0 0 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 .list-page__body {
   flex: 1;

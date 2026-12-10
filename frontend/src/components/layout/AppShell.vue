@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /* 黑珍珠外壳：舞台 → 深色外框 → 悬浮导航轨 + 工作区
- * 导航分两域：工作空间（对话/事件/工单/任务）与管理中心（系统/通用/业务配置）
+ * 导航分两域：工作空间（对话）与管理中心（事件/任务/配置）；工单已下线。
  * 菜单可见性仍由后端 /menus/nav 按权限码下发，失败回退全量静态导航。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { fetchMenuNav } from '@/api/endpoints'
+import { fetchConversations, fetchConversationMessages, fetchMenuNav } from '@/api/endpoints'
+import type { ConversationSummaryDto } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { useSessionStore } from '@/stores/session'
 import GlobalToast from '@/components/ui/GlobalToast.vue'
@@ -52,7 +53,6 @@ const workspace: NavItem[] = [
 
 const runtimeItems: NavItem[] = [
   { label: '事件中心', to: '/incidents', icon: 'alert', routes: ['incident-list', 'incident-detail'] },
-  { label: '工单列表', to: '/tickets', icon: 'send', routes: ['tickets'] },
   { label: '任务中心', to: '/jobs', icon: 'git', routes: ['jobs'] },
   { label: '风险预测', to: '/risk', icon: 'activity', routes: ['risk'] },
 ]
@@ -63,10 +63,8 @@ const knowledgeItems: NavItem[] = [
   { label: '智能体配置', to: '/assistant-config', icon: 'send', routes: ['assistant-config'] },
 ]
 const dataItems: NavItem[] = [
-  { label: '数据库管理', to: '/datasources', icon: 'server', routes: ['datasources'] },
+  { label: '数据源管理', to: '/datasources', icon: 'server', routes: ['datasources', 'datasources-ingest', 'graph-config'] },
   { label: '探针管理', to: '/probes', icon: 'probe', routes: ['probes'] },
-  { label: '资产管理', to: '/assets', icon: 'node', routes: ['assets'] },
-  { label: '图谱管理', to: '/graph-config', icon: 'topo', routes: ['graph-config'] },
   { label: '容器管理', to: '/containers', icon: 'box', routes: ['containers'] },
   { label: '接口管理', to: '/interfaces', icon: 'key', routes: ['interfaces'] },
 ]
@@ -106,7 +104,7 @@ const groups = computed(() => {
   return [
     { key: 'runtime', label: '运行与处置', items: visible(runtimeItems) },
     { key: 'knowledge', label: '知识与智能', items: visible(knowledgeItems) },
-    { key: 'data', label: '数据与资产', items: visible(dataItems) },
+    { key: 'data', label: '数据与接入', items: visible(dataItems) },
     { key: 'business', label: '业务配置', items: visible(businessItems) },
     { key: 'system', label: '系统管理', items: visible(systemItems) },
   ].filter((g) => g.items.length > 0)
@@ -206,20 +204,111 @@ async function logout() {
   await auth.logout()
   await router.push('/login')
 }
+function onNavItem(item: NavItem) {
+  mobileOpen.value = false
+  if (item.to !== '/') return
+  /* 点「新建对话」即清空当前会话；运行中不打断，等用户取消或完成 */
+  if (session.runStatus === 'running') return
+  session.reset()
+}
+
 async function newConversation() {
-  /* 已在对话页时 router.push('/') 会被去重，必须显式清空当前会话；
-   * 不在对话页则由路由重新挂载 ChatView（本身就是新会话）。 */
+  if (session.runStatus === 'running') return
+  session.reset()
   go('/')
-  if (isWorkspaceRoute.value) {
-    window.dispatchEvent(new CustomEvent('ywagent:new-session'))
+  void refreshConversations()
+}
+
+/* ---- 历史对话（当前用户，DeepSeek 式侧栏） ------------------------------- */
+const conversations = ref<ConversationSummaryDto[]>([])
+const convLoading = ref(false)
+const convError = ref('')
+const convTotal = ref(0)
+const CONV_PAGE_SIZE = 30
+let convEpoch = 0
+
+async function loadConversations(reset = true) {
+  const epoch = ++convEpoch
+  convLoading.value = true
+  convError.value = ''
+  const pageNo = reset ? 1 : Math.floor(conversations.value.length / CONV_PAGE_SIZE) + 1
+  try {
+    const page = await fetchConversations(pageNo, CONV_PAGE_SIZE)
+    if (epoch !== convEpoch) return
+    convTotal.value = page.total
+    conversations.value = reset ? page.items : [...conversations.value, ...page.items]
+  } catch (err) {
+    if (epoch === convEpoch) convError.value = err instanceof Error ? err.message : '会话列表加载失败'
+  } finally {
+    if (epoch === convEpoch) convLoading.value = false
   }
 }
 
-/** 导航点击：工作空间的“新建对话”需要额外触发新会话。 */
-function onNavClick(item: NavItem) {
-  mobileOpen.value = false
-  if (item.to === '/') newConversation()
+function refreshConversations() {
+  void loadConversations(true)
 }
+
+function loadMoreConversations() {
+  if (convLoading.value || conversations.value.length >= convTotal.value) return
+  void loadConversations(false)
+}
+
+function convStamp(item: ConversationSummaryDto): number {
+  const raw = item.lastActiveAt || item.createdAt
+  const value = raw ? new Date(raw).getTime() : 0
+  return Number.isFinite(value) ? value : 0
+}
+
+const convGroups = computed(() => {
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const week = today - 6 * 86_400_000
+  const buckets = [
+    { key: 'today', label: '今天', items: [] as ConversationSummaryDto[] },
+    { key: 'week', label: '最近 7 天', items: [] as ConversationSummaryDto[] },
+    { key: 'older', label: '更早', items: [] as ConversationSummaryDto[] },
+  ]
+  for (const item of conversations.value) {
+    const stamp = convStamp(item)
+    buckets[stamp >= today ? 0 : stamp >= week ? 1 : 2].items.push(item)
+  }
+  return buckets.filter((bucket) => bucket.items.length > 0)
+})
+
+async function openConversation(item: ConversationSummaryDto) {
+  if (session.runStatus === 'running') return
+  convError.value = ''
+  try {
+    const rows = await fetchConversationMessages(item.conversationId, 100)
+    session.loadHistory(item.conversationId, [...rows].reverse(), item.title)
+    mobileOpen.value = false
+    if (route.path !== '/') go('/')
+  } catch (err) {
+    convError.value = err instanceof Error ? err.message : '会话加载失败'
+  }
+}
+
+watch(
+  [zone, routePath],
+  () => {
+    if (zone.value === 'workspace' && isWorkspaceRoute.value) void refreshConversations()
+  },
+  { immediate: true },
+)
+watch(
+  () => session.runStatus,
+  (status) => {
+    if (zone.value === 'workspace' && ['completed', 'failed', 'canceled'].includes(status)) {
+      void refreshConversations()
+    }
+  },
+)
+watch(
+  () => session.sessionId,
+  (id) => {
+    if (id && zone.value === 'workspace') void refreshConversations()
+  },
+)
 
 const mq = window.matchMedia('(max-width: 860px)')
 const syncMobile = () => { mobile.value = mq.matches; if (!mq.matches) mobileOpen.value = false }
@@ -302,12 +391,48 @@ onBeforeUnmount(() => {
                 class="nav-item"
                 :class="{ 'is-active': isActive(item) }"
                 :aria-current="isActive(item) ? 'page' : undefined"
-                @click="onNavClick(item)"
+                @click="onNavItem(item)"
               >
                 <AppIcon class="nav-ico" :name="item.icon" :size="16" />
                 <span class="nav-label">{{ item.label }}</span>
               </router-link>
             </div>
+          </div>
+
+          <!-- 工作空间：新建对话下面列出当前用户的历史对话（DeepSeek 式） -->
+          <div v-if="zone === 'workspace'" class="conv-block">
+            <div class="conv-head">
+              <span>历史对话</span>
+              <button class="conv-refresh" type="button" title="刷新" :disabled="convLoading" @click="refreshConversations">
+                <AppIcon name="refresh" :size="12" />
+              </button>
+            </div>
+            <template v-for="bucket in convGroups" :key="bucket.key">
+              <div class="conv-group">{{ bucket.label }}</div>
+              <button
+                v-for="item in bucket.items"
+                :key="item.conversationId"
+                type="button"
+                class="conv-item"
+                :class="{ 'is-active': item.conversationId === session.sessionId }"
+                :title="item.title || '新会话'"
+                @click="openConversation(item)"
+              >
+                <span class="conv-title">{{ item.title || '新会话' }}</span>
+              </button>
+            </template>
+            <p v-if="convError" class="conv-note is-error">{{ convError }}</p>
+            <p v-else-if="convLoading && !conversations.length" class="conv-note">正在加载…</p>
+            <p v-else-if="!conversations.length" class="conv-note">还没有历史对话</p>
+            <button
+              v-if="conversations.length < convTotal"
+              class="conv-more"
+              type="button"
+              :disabled="convLoading"
+              @click="loadMoreConversations"
+            >
+              {{ convLoading ? '加载中…' : `加载更多（还有 ${convTotal - conversations.length} 条）` }}
+            </button>
           </div>
         </nav>
 
@@ -455,7 +580,102 @@ onBeforeUnmount(() => {
   position: fixed;
   inset: 0;
   z-index: 125;
-  /* 移动端导航遮罩同样不用 backdrop-filter，避免整屏闪屏 */
-  background: rgba(3, 5, 8, 0.64);
+  background: rgba(3, 5, 8, 0.58);
+  backdrop-filter: blur(3px);
 }
+
+/* ---- 历史对话侧栏（DeepSeek 式） ---- */
+.conv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 10px 6px 6px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(187, 188, 203, 0.08);
+}
+.conv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 4px;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--txt-3);
+}
+.conv-refresh {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt-3);
+}
+.conv-refresh:hover:not(:disabled) {
+  color: var(--txt-2);
+  border-color: rgba(187, 188, 203, 0.16);
+  background: rgba(255, 255, 255, 0.04);
+}
+.conv-refresh:disabled { opacity: 0.5; }
+.conv-group {
+  padding: 9px 8px 3px;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  color: var(--txt-3);
+  opacity: 0.85;
+}
+.conv-item {
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.conv-title {
+  display: block;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--txt-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conv-item:hover {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(187, 188, 203, 0.1);
+}
+.conv-item:hover .conv-title { color: var(--txt); }
+.conv-item.is-active {
+  background: rgba(145, 168, 204, 0.1);
+  border-color: rgba(145, 168, 204, 0.2);
+}
+.conv-item.is-active .conv-title { color: var(--txt); }
+.conv-note {
+  margin: 4px 8px 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--txt-3);
+}
+.conv-note.is-error { color: var(--sev); }
+.conv-more {
+  margin: 6px 6px 2px;
+  padding: 6px 8px;
+  border: 1px solid rgba(187, 188, 203, 0.1);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--txt-3);
+  font-size: 10.5px;
+  transition: color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+.conv-more:hover:not(:disabled) {
+  color: var(--txt-2);
+  border-color: rgba(187, 188, 203, 0.2);
+  background: rgba(255, 255, 255, 0.04);
+}
+.conv-more:disabled { opacity: 0.6; }
+/* 折叠后只留图标，历史对话隐藏 */
+.app-frame.is-collapsed .conv-block { display: none; }
 </style>

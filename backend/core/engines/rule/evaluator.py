@@ -12,9 +12,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import Enum
-from typing import Any
 
 from backend.core.engines.rule.ports import EvidenceSourcePort, missing_evidence_entry
 
@@ -99,29 +98,6 @@ class DurationJudge:
             if (b["ts"] - a["ts"]).total_seconds() > max_sample_gap_s:
                 return Verdict.UNKNOWN  # 相邻样本间隔超限
         return Verdict.TRUE
-
-
-# ── 条件叶子求值 ────────────────────────────────────────────────────────
-def _cmp(value: float, op: str, target: Any) -> Verdict:
-    if value is None:
-        return Verdict.UNKNOWN
-    if op == "gte":
-        ok = value >= target
-    elif op == "gt":
-        ok = value > target
-    elif op == "lte":
-        ok = value <= target
-    elif op == "lt":
-        ok = value < target
-    elif op == "eq":
-        ok = value == target
-    elif op == "neq":
-        ok = value != target
-    elif op == "between":
-        ok = target[0] <= value <= target[1]
-    else:  # pragma: no cover — 发布校验已拦截未登记操作符
-        raise ValueError(f"操作符未登记: {op}")
-    return Verdict.TRUE if ok else Verdict.FALSE
 
 
 class Evaluator:
@@ -276,8 +252,3 @@ class _CompiledTree:
         self.root = RuleValidator().compile(conditions)
 
 
-def window_covers(window: dict, seconds: int) -> bool:
-    """时间窗是否覆盖指定秒数（持续时间判断前置）。"""
-    start: datetime = window["start"]
-    end: datetime = window["end"]
-    return (end - start) >= timedelta(seconds=seconds)

@@ -20,10 +20,8 @@ from sqlalchemy import inspect, text
 from backend.core.api.v1.datasources import router as datasources_router
 from backend.core.modules.datasource.models import Datasource
 from backend.core.modules.datasource.service import (
-    OBJECT_CURSOR_FIELDS,
     DataSourceService,
     _build_table_sync_sql,
-    _filter_object_rows,
 )
 from backend.shared.common.errors import ApiError
 from backend.shared.persistence.base import transactional
@@ -207,16 +205,6 @@ def test_table_sync_sql_and_driver_guard(sessionmaker_, monkeypatch):
     assert 'WHERE ("updated_at", "id") > (%s, %s)' in sql
     assert sql.endswith('ORDER BY "updated_at", "id" LIMIT %s')
     assert bound == ["2026-12-02T10:00:00", 2, 100]
-    # MySQL 不认双引号（ERROR 1064），必须用反引号
-    my_sql, my_bound = _build_table_sync_sql(
-        "orders", ["updated_at", "id"],
-        {"updated_at": "2026-12-02T10:00:00", "id": 2}, 100, "mysql",
-    )
-    assert my_sql.startswith("SELECT * FROM `orders`")
-    assert "WHERE (`updated_at`, `id`) > (%s, %s)" in my_sql
-    assert 'ORDER BY `updated_at`, `id` LIMIT %s' in my_sql
-    assert '"' not in my_sql
-    assert my_bound == ["2026-12-02T10:00:00", 2, 100]
     with pytest.raises(ApiError) as bad:
         _build_table_sync_sql('public.orders"; DROP TABLE x', [], {}, 10)
     assert bad.value.code == "COMMON-0422"
@@ -230,23 +218,6 @@ def test_table_sync_sql_and_driver_guard(sessionmaker_, monkeypatch):
         _sync(ds_id)
     assert exc.value.code == "COMMON-0501"
     assert exc.value.details["reason"] == "sync_driver_not_supported"
-
-
-def test_object_sync_rows_filter():
-    """对象存储按 (last_modified, name) 排序 + keyset 过滤（MinIO 不参与真实调用）。"""
-    rows = [
-        {"name": "b.csv", "last_modified": "2026-12-09T06:20:18+00:00"},
-        {"name": "a.csv", "last_modified": "2026-12-09T06:20:18+00:00"},
-        {"name": "c.csv", "last_modified": "2026-12-10T01:00:00+00:00"},
-    ]
-    fields = list(OBJECT_CURSOR_FIELDS)
-    assert [r["name"] for r in _filter_object_rows(rows, fields, {})] == [
-        "a.csv", "b.csv", "c.csv"]
-    assert [r["name"] for r in _filter_object_rows(
-        rows, fields, {"last_modified": "2026-12-09T06:20:18+00:00", "name": "b.csv"})] == [
-        "c.csv"]
-    assert _filter_object_rows(
-        rows, fields, {"last_modified": "2026-12-10T01:00:00+00:00", "name": "c.csv"}) == []
 
 
 def _admin_token() -> str:

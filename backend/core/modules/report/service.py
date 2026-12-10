@@ -444,9 +444,10 @@ class ReportService:
                                  business: str | None, environment: str | None) -> dict:
         clauses: list[str] = []
         params: dict[str, Any] = {}
+        notes: list[str] = []
         if business:
-            clauses.append("a.business = :business")
-            params["business"] = business
+            # M4-56：资产表已下线，发作上没有业务字段，业务维度不再参与本口径过滤
+            notes.append("business_scope_unsupported")
         if environment:
             clauses.append("ae.environment = :environment")
             params["environment"] = environment
@@ -455,7 +456,6 @@ class ReportService:
             "SELECT count(*) AS episodes, "
             "       COALESCE(sum(ae.trigger_count), 0) AS triggers "
             "FROM public.alert_episode ae "
-            "LEFT JOIN public.asset a ON a.asset_id = ae.asset_id "
             "WHERE ae.first_triggered_at >= :start AND ae.first_triggered_at < :end" + scope
         ), {"start": start, "end": end, **params}).mappings().first()
 
@@ -463,7 +463,8 @@ class ReportService:
         triggers = int(row["triggers"] or 0)
         suppressed = max(0, triggers - episodes)
         rate = round(suppressed / triggers, 4) if triggers else None
-        notes = [] if triggers else ["no_samples"]
+        if not triggers:
+            notes.append("no_samples")
         return {
             "value": rate,
             "samples": episodes,

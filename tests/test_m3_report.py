@@ -23,6 +23,7 @@ from backend.core.api.v1.report import router as report_router
 from backend.core.modules.report import cache as report_cache
 from backend.core.modules.report.service import REPORT_CODES, ReportService
 from backend.shared.common.errors import ApiError
+from backend.shared.identity.object_key import object_id
 from backend.shared.persistence.base import transactional
 from backend.shared.security import perm_cache
 from backend.shared.security.deps import set_authorization_resolver
@@ -114,14 +115,8 @@ def _mk_run(session, *, incident_id: int, rule_version_id: int, version: int,
 
 def _mk_episode(session, *, first: datetime, triggers: int, business: str = BIZ,
                 environment: str = ENV) -> int:
-    asset_id = session.execute(text(
-        "INSERT INTO asset (public_id, asset_type, name, environment, business, "
-        "source_type, external_key, status, created_by, updated_by) "
-        "VALUES (:p, 'Host', :n, :e, :b, 'TESTRPT', :k, 'ACTIVE', :by, :by) "
-        "RETURNING asset_id"
-    ), {"p": f"TESTRPT{uuid.uuid4().hex[:16]}", "n": f"TESTRPT-host-{_suffix()}",
-        "e": environment, "b": business, "k": f"TESTRPT-{_suffix()}",
-        "by": OPERATOR}).scalar_one()
+    # M4-56：资产表已下线，对象标识按外部键哈希生成
+    asset_id = object_id(f"TESTRPT-{_suffix()}", source_type="TESTRPT")
     return int(session.execute(text(
         "INSERT INTO alert_episode (public_id, source_id, fingerprint, asset_id, alert_type, "
         "environment, first_triggered_at, last_triggered_at, trigger_count, created_by, updated_by) "
@@ -285,10 +280,12 @@ def test_mttr_and_dedup_rate(seeded) -> None:
     assert "unresolved_incidents" in mttr["notes"]
 
     dedup = _compute("notification_dedup_rate", t0=seeded["t0"])
-    assert dedup["samples"] == 3
-    assert dedup["denominator"] == 7         # 5+1+1
-    assert dedup["suppressed"] == 4
-    assert dedup["value"] == pytest.approx(0.5714, abs=1e-4)
+    # M4-56：资产表下线后，发作无业务字段，业务过滤不再参与本口径
+    assert "business_scope_unsupported" in dedup["notes"]
+    assert dedup["samples"] == 4             # 3 条本业务 + 1 条其它业务
+    assert dedup["denominator"] == 11        # 5+1+1+4
+    assert dedup["suppressed"] == 7
+    assert dedup["value"] == pytest.approx(0.6364, abs=1e-4)
 
 
 # ---- 6. 空样本 / 非法窗口 / 未知 / 停用口径 -------------------------------------

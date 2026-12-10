@@ -54,6 +54,3 @@ class ToolRegistry:
         return [spec for spec, _ in self._specs.values()]
 
 
-class ToolExecutorStub:
-    async def execute(self, name: str, args: dict[str, Any], run_token: str) -> dict[str, Any]:
-        raise NotImplementedError

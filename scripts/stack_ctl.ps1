@@ -29,12 +29,17 @@ function Get-PortOwnerId([int[]]$Ports) {
 
 function Get-WorkerProcess {
     Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -like '*backend.worker*' }
+        Where-Object { $_.CommandLine -and $_.CommandLine -like '*backend.worker*' -and $_.CommandLine -like '*worker*' -and $_.CommandLine -notmatch 'beat' }
+}
+
+function Get-BeatProcess {
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like '*backend.worker*' -and $_.CommandLine -match 'beat' }
 }
 
 function Get-WrapperProcess {
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -match 'run_(api|web|worker)_local\.ps1' }
+        Where-Object { $_.CommandLine -and $_.CommandLine -match 'run_(api|web|worker|beat)_local\.ps1' }
 }
 
 function Stop-Stack {
@@ -43,6 +48,7 @@ function Stop-Stack {
         if ($ownerId) { Stop-Process -Id $ownerId -Force -ErrorAction SilentlyContinue }
     }
     Get-WorkerProcess | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-BeatProcess | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Get-WrapperProcess | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
@@ -50,6 +56,7 @@ function Show-Status {
     $api = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
     $web = Get-NetTCPConnection -LocalPort 5173 -State Listen -ErrorAction SilentlyContinue
     $worker = Get-WorkerProcess
+    $beat = Get-BeatProcess
 
     if ($api) { Write-Output ("api    : listening pid={0}" -f $api[0].OwningProcess) }
     else { Write-Output "api    : down" }
@@ -59,6 +66,9 @@ function Show-Status {
 
     if ($worker) { Write-Output ("worker : running pid={0}" -f (($worker | ForEach-Object { $_.ProcessId }) -join ',')) }
     else { Write-Output "worker : down" }
+
+    if ($beat) { Write-Output ("beat   : running pid={0}" -f (($beat | ForEach-Object { $_.ProcessId }) -join ',')) }
+    else { Write-Output "beat   : down" }
 
     if ($api) {
         try {
@@ -143,6 +153,7 @@ switch ($Action) {
 
         Start-Component 'web' 'run_web_local.ps1'
         Start-Component 'worker' 'run_worker_local.ps1'
+        Start-Component 'beat' 'run_beat_local.ps1'
 
         $webOk = Wait-Port 5173 60
 
@@ -153,7 +164,7 @@ switch ($Action) {
         else { Write-Output "Web:   NOT READY - check _web.log" }
         Write-Output "Login: admin / Admin@12345"
         Write-Output ""
-        Write-Output "Logs:  _api.log / _web.log / _worker.log (repo root)"
+        Write-Output "Logs:  _api.log / _web.log / _worker.log / _beat.log (repo root)"
         Write-Output "Mode:  $(if ($Visible) { 'visible windows, each closes when its service exits' } else { 'hidden background, no window left behind' })"
         Write-Output "Stop:  cmd /c scripts\stop_stack.bat"
         if (-not $apiOk -or -not $webOk) { exit 1 }

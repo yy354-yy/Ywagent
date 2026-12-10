@@ -22,13 +22,16 @@ class Decision:
     """单格判定结果。"""
 
     conclusion: str            # SUSPECTED / INSUFFICIENT / NORMAL / MANUAL_REQUIRED
-    create_ticket_intent: bool  # 是否生成处置意图（create_ticket+policy）
+    create_ticket_intent: bool  # 历史字段：命中即"需要处置动作"（工单已下线，仅兼容）
     review_required: bool       # 是否要求人工复核标记
     note: str = ""
+    notify_intent: bool = False    # 规则动作 notify：发通知
+    analysis_intent: bool = False  # 规则动作 analysis_task：生成分析任务
 
 
 def _d(conclusion: str, ticket: bool, review: bool = False, note: str = "") -> Decision:
-    return Decision(conclusion, ticket, review, note)
+    # ticket 参数现在表示"是否执行规则动作"；三个动作共用同一触发时机
+    return Decision(conclusion, ticket, review, note, ticket, ticket)
 
 
 # 判定表（v1.4 表，02 §5.3；引擎不输出 CONFIRMED）
@@ -94,6 +97,8 @@ def conclusion_from_rule(rule_conclusion: str, decision: Decision) -> dict[str, 
         "conclusion": decision.conclusion,
         "conclusion_code": rule_conclusion if decision.conclusion in ("SUSPECTED", "MANUAL_REQUIRED") else None,
         "create_intent": intent,
+        "notify_intent": decision.notify_intent,
+        "analysis_intent": decision.analysis_intent,
         "review_required": decision.review_required,
         "note": decision.note,
     }

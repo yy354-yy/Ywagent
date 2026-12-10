@@ -23,7 +23,6 @@ const error = ref('')
 const submitting = ref(false)
 const resuming = ref(false)
 const disconnected = ref(false)
-const activeConversation = ref<string | null>(null)
 const workHidden = ref(false)
 const workDock = ref<HTMLElement | null>(null)
 let handle: SseHandle | null = null
@@ -46,13 +45,19 @@ const runText = computed(() => ({
 function newSession() {
   if (session.runStatus === 'running') return
   session.reset()
-  activeConversation.value = null
   error.value = ''
 }
 
 function shortId(id: string): string {
   return id.length > 12 ? `${id.slice(-10)}` : id
 }
+
+/* 顶部会话名：优先显示首问摘要，其次退回会话号 */
+const conversationLabel = computed(() =>
+  session.sessionId
+    ? session.conversationTitle || `会话 ${shortId(session.sessionId)}`
+    : '新会话',
+)
 
 /* 工作区宽度跟视口走：宽屏 380，窄屏 320，收起为 0 */
 function dockTargetWidth(): number {
@@ -68,7 +73,6 @@ function onResize() {
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
-  window.addEventListener('ywagent:new-session', newSession)
   void nextTick(() => syncDock(false))
   if (!useMock) return
   incident.loadMock('INC-20261130-000143')
@@ -84,7 +88,6 @@ onMounted(() => {
 onUnmounted(() => {
   handle?.close()
   window.removeEventListener('resize', onResize)
-  window.removeEventListener('ywagent:new-session', newSession)
 })
 
 watch([hasWork, workHidden], () => nextTick(() => syncDock(true)))
@@ -95,6 +98,7 @@ async function onSend(text: string) {
     if (submitting.value || session.runStatus === 'running') return
     error.value = ''
     submitting.value = true
+    const fresh = !session.sessionId
     try {
       const result = await request<{ runId: string; conversationId: string }>('/api/v1/assistants/default/messages', {
         method: 'POST',
@@ -102,7 +106,7 @@ async function onSend(text: string) {
       })
       if (!result.runId) throw new Error('无法读取运行标识')
       session.sessionId = result.conversationId
-      activeConversation.value = result.conversationId
+      if (fresh && !session.conversationTitle) session.conversationTitle = text.trim().slice(0, 40)
       session.sendUser(text)
       subscribeRun(result.runId)
     } catch (err) {
@@ -219,14 +223,14 @@ async function cancelRun() {
       <!-- 轻量状态栏：会话 / 运行状态 / 运行入口各出现一次 -->
       <header class="chat-top">
         <div class="ct-title">
-          <span class="ct-name">{{ activeConversation ? `会话 ${shortId(activeConversation)}` : '新会话' }}</span>
+          <span class="ct-name" :title="conversationLabel">{{ conversationLabel }}</span>
           <span class="ct-sep" aria-hidden="true" />
           <span class="ct-run" :class="`is-${session.runStatus}`"><i />{{ runText }}</span>
           <span v-if="session.connectionState === 'retrying'" class="ct-conn">连接中断，正在续传…</span>
           <span v-else-if="disconnected" class="ct-conn warn">连接已断开</span>
         </div>
         <div class="ct-actions">
-          <button v-if="activeConversation || session.messages.length" class="ghost-btn" type="button" :disabled="session.runStatus === 'running'" @click="newSession">新会话</button>
+          <button v-if="session.sessionId || session.messages.length" class="ghost-btn" type="button" :disabled="session.runStatus === 'running'" @click="newSession">新会话</button>
           <button v-if="disconnected && session.runStatus === 'running'" class="ghost-btn" :disabled="resuming" @click="resumeRun">
             {{ resuming ? '连接中…' : '继续接收' }}
           </button>
@@ -272,6 +276,7 @@ async function cancelRun() {
 }
 
 .chat-main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.chat-main.is-empty { overflow-y: auto; }
 .chat-top {
   flex: none; height: 46px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 0 18px; border-bottom: 1px solid rgba(187, 188, 203, 0.08);

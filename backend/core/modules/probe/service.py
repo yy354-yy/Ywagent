@@ -29,7 +29,6 @@ from typing import Any
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.audit.service import record, record_standalone
 from backend.core.modules.identity.service import IdentityService, decrypt_secret, encrypt_secret
 from backend.core.modules.probe.models import (
@@ -615,7 +614,7 @@ class ProbeService:
         """一次查出这批探针是否已保存 SSH 部署凭据（避免列表 N+1）。"""
         if not probe_ids:
             return set()
-        from backend.core.modules.identity.models import Credential
+        from backend.core.modules.identity.service import Credential
 
         refs = [_deploy_ref(pid) for pid in probe_ids]
         rows = session.execute(
@@ -628,7 +627,7 @@ class ProbeService:
         session: Any, probe_id: int, payload: dict, operator: str,
     ) -> None:
         """SSH 部署凭据加密落 credential 表；同一探针只保留一份（轮换密文）。"""
-        from backend.core.modules.identity.models import Credential
+        from backend.core.modules.identity.service import Credential
 
         ref = _deploy_ref(probe_id)
         secret = json.dumps(payload, ensure_ascii=False)
@@ -658,7 +657,7 @@ class ProbeService:
     @transactional()
     def _load_deploy_credential(self, probe_id: int) -> dict | None:
         """解密已保存的部署凭据（仅在内存使用，不写日志）。"""
-        from backend.core.modules.identity.models import Credential
+        from backend.core.modules.identity.service import Credential
 
         session = _current()
         row = session.execute(
@@ -674,7 +673,7 @@ class ProbeService:
 
     @transactional()
     def _delete_deploy_credential(self, probe_id: int) -> None:
-        from backend.core.modules.identity.models import Credential
+        from backend.core.modules.identity.service import Credential
 
         session = _current()
         row = session.execute(
@@ -981,19 +980,44 @@ class ProbeService:
 
     @staticmethod
     def _credential_view(session: Any, probe_id: int) -> dict | None:
-        """最近一条凭证的元数据（register_token 永不回显；identity_secret 只回是否已下发）。"""
-        cred = probe_credential_row(session, probe_id)
+        """当前生效凭证 + 未使用的令牌（register_token 永不回显；identity_secret 只回是否已下发）。
+
+        重装/重签会签发新令牌，探针真正 register 成功后才消费。只按「最新一条」展示会把
+        「重装未跑通留下的待使用令牌」误报成当前凭证，而探针实际仍在上一条已消费凭证上
+        上报（表现为：状态待使用、身份凭证未下发，但心跳正常）。这里以 probe.credential_id
+        指向的生效凭证为准，另附最新未消费令牌，供页面区分「当前在用」与「待使用」。
+        """
+        probe = session.get(Probe, probe_id)
+        active = None
+        if probe is not None and probe.credential_id:
+            active = session.get(ProbeCredential, int(probe.credential_id))
+        latest = probe_credential_row(session, probe_id)
+        cred = active or latest
         if cred is None:
             return None
-        return {
+        pending = latest
+        if pending is not None and (
+                pending.consumed_at is not None or pending.revoked_at is not None):
+            pending = None
+        view = {
             "credential_id": int(cred.credential_id),
-            "has_pending_token": cred.register_token is not None and cred.revoked_at is None,
+            "active": cred.consumed_at is not None and cred.revoked_at is None,
+            "has_pending_token": pending is not None,
             "issued_at": cred.issued_at.isoformat() if cred.issued_at else None,
             "expires_at": cred.expires_at.isoformat() if cred.expires_at else None,
             "consumed_at": cred.consumed_at.isoformat() if cred.consumed_at else None,
             "revoked_at": cred.revoked_at.isoformat() if cred.revoked_at else None,
             "identity_issued": cred.identity_secret_cipher is not None,
         }
+        if pending is not None:
+            expires = pending.expires_at
+            view["pending_token"] = {
+                "credential_id": int(pending.credential_id),
+                "issued_at": pending.issued_at.isoformat() if pending.issued_at else None,
+                "expires_at": expires.isoformat() if expires else None,
+                "expired": bool(expires is not None and expires <= utcnow()),
+            }
+        return view
 
     @transactional()
     def list_reports(
@@ -1160,8 +1184,6 @@ class ProbeService:
             detail={"host_identifier": probe.host_identifier, "arch": probe.arch},
             created_by="probe.register",
         )
-        # M4-27：注册即自动登记/更新主机资产（人工修正过的字段不会被覆盖）
-        self._sync_host_asset(session, probe, operator="probe.register")
         return {
             "probe_id": int(probe.probe_id),
             "public_id": probe.public_id,
@@ -1252,10 +1274,6 @@ class ProbeService:
                 self._transition_active(session, probe, now, "heartbeat_recovered")
         elif probe.status == ST_ACTIVE:
             probe.consecutive_ok = 1
-        # M4-27：心跳携带采集快照时同步主机资产（名称/IP/架构/在线时间）
-        if cleaned is not None:
-            self._sync_host_asset(session, probe, snapshot=cleaned,
-                                  seen_at=now, operator="probe.heartbeat")
         _ = seq
         return {
             "accepted": True,
@@ -1268,34 +1286,6 @@ class ProbeService:
                 "heartbeat_interval_s": int(probe.heartbeat_period_s or 30),
             },
         }
-
-    @staticmethod
-    def _sync_host_asset(
-        session: Any, probe: Probe, *, snapshot: dict | None = None,
-        seen_at: Any = None, operator: str = "probe.sync",
-    ) -> dict | None:
-        """M4-27：把探针所在服务器同步为 Host 资产（同一主机不重复建）。"""
-        key = str(probe.host_identifier or probe.host_ip or "").strip()
-        if not key:
-            return None
-        snap = snapshot if isinstance(snapshot, dict) else (
-            probe.latest_snapshot_json or {})
-        env = str(snap.get("environment") or "default")
-        name = str(snap.get("host") or probe.name or key)
-        attrs = {
-            "probe_id": int(probe.probe_id),
-            "probe_public_id": probe.public_id,
-            "ip": probe.host_ip,
-            "arch": probe.arch,
-            "agent_version": probe.agent_version,
-        }
-        if probe.install_dir:
-            attrs["install_dir"] = probe.install_dir
-        return AssetService().ingest_discovered(
-            asset_type="Host", name=name, source_type="PROBE",
-            external_key=key, environment=env, origin="PROBE",
-            attrs=attrs, seen_at=seen_at, operator=operator,
-        )
 
     def _transition_active(self, session: Any, probe: Probe, now: datetime, reason: str) -> None:
         probe.status = ST_ACTIVE

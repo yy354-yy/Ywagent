@@ -5,6 +5,7 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import { labelOf, USER_STATUS_LABELS } from '@/utils/labels'
@@ -28,7 +29,7 @@ const orgs = ref<AdminRow[]>([])
 const roles = ref<AdminRow[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = 10
 const keyword = ref('')
 const statusFilter = ref('')
 const loading = ref(false)
@@ -216,7 +217,6 @@ async function save(): Promise<void> {
       <div>
         <p class="page-kicker">系统配置 · 账号与授权</p>
         <h1 class="page-title">用户管理</h1>
-        <p class="page-desc">维护平台账号、组织归属、角色和登录状态；口令只写入不回显。</p>
       </div>
       <div class="head-actions">
         <BaseButton @click="load">刷新</BaseButton>
@@ -254,7 +254,11 @@ async function save(): Promise<void> {
       <template #cell-actions="{ row }">
         <div class="row-actions">
           <BaseButton @click.stop="beginEdit(row as AdminRow)">编辑</BaseButton>
-          <BaseButton type="danger" @click.stop="remove(row as AdminRow)">删除</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '删除', danger: true, onClick: () => remove(row as AdminRow) },
+            ]"
+          />
         </div>
       </template>
     </BaseTable>
@@ -334,7 +338,7 @@ async function save(): Promise<void> {
           </div>
         </section>
 
-        <p class="hint">修改组织会递增该用户的权限版本，使其旧令牌立即失效并按新组织重算权限。</p>
+        <p class="hint">修改组织后，该用户需重新登录生效。</p>
       </div>
       <template #footer>
         <BaseButton @click="open = false">取消</BaseButton>
@@ -353,11 +357,8 @@ async function save(): Promise<void> {
   align-items: flex-end;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 9px 12px;
-  border-radius: 13px;
-  border: 1px solid var(--glass-line-soft);
-  background: rgba(255, 255, 255, 0.024);
-  box-shadow: var(--edge);
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .toolbar :deep(.ui-field) { width: 240px; }
 .total { margin-left: auto; color: var(--txt-3); font-size: 11.5px; font-family: var(--font-mono); }

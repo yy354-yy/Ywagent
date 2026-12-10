@@ -1,11 +1,11 @@
 """Outbox 外部可靠投递（02 §9.4、04 §2）：enqueue → dispatch → 对账。
 
 - enqueue：业务事务内写 outbox 行（operation_key 唯一幂等，同键重复写是空操作），
-  提交后按 purpose 投递唤醒消息（TICKET/NOTIFY → q.ticket；VECTOR_PURGE → q.document）。
+  提交后按 purpose 投递唤醒消息（NOTIFY → q.outbound；VECTOR_PURGE → q.document）。
 - dispatch：CAS 领取 PENDING→DISPATCHING（写租约）→ 调 purpose 对应 OutboxPort →
   CONFIRMED（同步确认）/ SENT（异步受理）/ PENDING（明确未受理，退避重试）/
-  FAILED（预算耗尽）/ NEED_RECONCILIATION（结果不明）。
-- 外呼适配器经 OutboxPort 接口注入（M1 内置工单 BUILTIN：直接 CONFIRMED，不外呼）。
+  FAILED（预算耗尽或确定性失败）/ NEED_RECONCILIATION（结果不明）。
+- 外呼适配器经 OutboxPort 接口注入（NOTIFY = Webhook；VECTOR_PURGE = 向量清理）。
 """
 
 from __future__ import annotations
@@ -21,16 +21,12 @@ from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
 
 OUTBOX_PENDING = "PENDING"
-OUTBOX_DISPATCHING = "DISPATCHING"
 OUTBOX_SENT = "SENT"
 OUTBOX_CONFIRMED = "CONFIRMED"
 OUTBOX_FAILED = "FAILED"
 OUTBOX_NEED_RECONCILIATION = "NEED_RECONCILIATION"
-OUTBOX_ABANDONED = "ABANDONED"
-
 PURPOSE_QUEUES = {
-    "TICKET": "q.ticket",
-    "NOTIFY": "q.ticket",
+    "NOTIFY": "q.outbound",
     "VECTOR_PURGE": "q.document",
 }
 
@@ -87,7 +83,7 @@ def _wake_dispatch(outbox_id: int, purpose: str) -> None:
         from backend.core.workers.celery_app import celery_app
 
         celery_app.send_task(
-            "outbox.dispatch", args=[outbox_id], queue=PURPOSE_QUEUES.get(purpose, "q.ticket")
+            "outbox.dispatch", args=[outbox_id], queue=PURPOSE_QUEUES.get(purpose, "q.outbound")
         )
     except Exception:  # noqa: BLE001
         pass
@@ -211,6 +207,18 @@ class OutboxEngine:
             )
             self.session.commit()
             return OUTBOX_SENT
+        if outcome.status == "FAILED":
+            # 确定性失败（4xx/出站拒绝/目标缺失）：重试无意义，直接终态
+            self.session.execute(
+                text(
+                    "UPDATE outbox SET status='FAILED', lease_owner=NULL, lease_until=NULL, "
+                    "last_error=:e, revision=revision+1, updated_at=now() "
+                    "WHERE outbox_id=:oid AND status='DISPATCHING'"
+                ),
+                {"e": (outcome.error or "failed")[:500], "oid": outbox_id},
+            )
+            self.session.commit()
+            return OUTBOX_FAILED
         if outcome.status == "RETRYABLE" and budget_left:
             backoff = min(30 * (2 ** max(row["attempts"] - 1, 0)), 1800)
             self.session.execute(

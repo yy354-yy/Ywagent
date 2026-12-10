@@ -19,6 +19,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,6 +30,11 @@ from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
 
 logger = logging.getLogger(__name__)
+
+# LLM 实际调用计数：按执行上下文隔离（入库与「试运行」可能并发，模块级全局会互相
+# 覆盖）。注意原实现只有 `global _llm_call_count`、从未在模块层定义该名字，
+# 首次真正调用大模型就抛 NameError，被清洗兜底策略吞成「该段保留规则清洗结果」。
+_llm_calls: ContextVar[int] = ContextVar("knowledge_llm_calls", default=0)
 
 # ---- 错误码（contracts/schemas/errors.yaml 已登记） --------------------------
 ERR_EMBED_NOT_CONFIGURED = "KN-1001"  # embedding 模型未配置 → INDEXING 前置等待
@@ -42,7 +48,6 @@ EMBED_NOT_CONFIGURED = "MODEL-1003"   # 网关路由未配置（触发 KN-1001 �
 # 切分参数（M1 简版：CJK 字符 ≈ 1 token 估算，确定性切分）
 PARENT_MAX_TOKENS = 512
 CHILD_MAX_TOKENS = 128
-PARAGRAPH_RE = re.compile(r"\n\s*\n")
 MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 
 # ---- 分段配置（M3-04 增强：通用分段 / 父子分段） -------------------------------
@@ -717,6 +722,7 @@ def _strip_code_fence(text: str) -> str:
 
 def _llm_complete(route_key: str | None, messages: list[dict[str, str]]) -> str:
     """调用对话模型（route_key=None 走平台默认 CHAT 路由）；失败抛 ApiError。"""
+    _llm_calls.set(_llm_calls.get() + 1)
     from backend.core.engines.model_gateway.engine import ModelGateway
 
     result = ModelGateway().chat(
@@ -888,8 +894,12 @@ def apply_clean_strategy(
     sections: list[Section], steps: Any, *,
     llm_failure_policy: str = LLM_FAILURE_FALLBACK,
     doc_type: str | None = None,
+    trace: list[str] | None = None,
 ) -> tuple[list[Section], list[str]]:
     """按有序步骤执行清洗/语义分段；返回（章节列表, 警告列表）。
+
+    trace：过程留痕（每步执行结果，含 LLM 实际调用次数），随清洗快照保存，
+    供任务中心/清洗回看展示"到底做了什么"。
 
     OCR 步骤在解析阶段执行（见 parse_document），这里只做状态说明，
     避免对已识别文本重复调用 OCR 服务。
@@ -900,6 +910,11 @@ def apply_clean_strategy(
     warnings: list[str] = []
     current = list(sections)
     ocr_done = _ocr_applied(current)
+
+    def _mark(msg: str) -> None:
+        if trace is not None:
+            trace.append(msg)
+
     for step in normalized:
         stype = step["type"]
         if stype == CLEAN_STEP_OCR:
@@ -907,23 +922,31 @@ def apply_clean_strategy(
                 pages = sum(1 for sec in current if sec.section_path.startswith("OCR"))
                 warnings.append(
                     f"OCR 已在解析阶段执行（识别 {pages or 1} 段），此处不重复调用")
+                _mark(f"OCR 识别：已在解析阶段完成（{pages or 1} 段），跳过重复调用")
             elif doc_type == "IMAGE":
                 warnings.append("OCR 未执行：未配置 OCR 模型路由，图片无法解析")
+                _mark("OCR 识别：未执行（未配置 OCR 模型路由）")
             elif doc_type == "PDF":
                 warnings.append("OCR 未触发：文档已有可用文本（自动模式）；如需强制识别请选「强制识别」")
+                _mark("OCR 识别：未触发（PDF 已有文本层，自动模式）")
             else:
                 warnings.append(
                     f"OCR 步骤仅对扫描件/图片生效，当前文档类型 {doc_type or '未知'} 已跳过")
+                _mark(f"OCR 识别：跳过（文档类型 {doc_type or '未知'} 不适用）")
             continue
         if stype == CLEAN_STEP_SPLIT_SEPARATOR:
+            before_n = len(current)
             nxt: list[Section] = []
             for sec in current:
                 nxt.extend(_split_sections_by_separator(
                     sec, str(step.get("separator") or ""),
                     bool(step.get("keep_separator"))))
             current = nxt
+            _mark(f"分隔符分段：{before_n} 段 → {len(current)} 段")
             continue
         if stype == CLEAN_STEP_LLM_SPLIT:
+            _llm_calls.set(0)
+            label = STEP_LABELS.get(stype, stype)
             nxt: list[Section] = []
             for sec in current:
                 try:
@@ -941,7 +964,14 @@ def apply_clean_strategy(
                     warnings.append(f"大模型语义分段异常，该章节保留原切分：{str(exc)[:120]}")
                     nxt.append(sec)
             current = nxt
+            calls = _llm_calls.get()
+            _mark(f"{label}：实际调用大模型 {calls} 次，"
+                  f"切分为 {len(current)} 段" + ("" if calls else "（内容过短，未触发调用）"))
             continue
+        label_g = STEP_LABELS.get(stype, stype)
+        if stype == CLEAN_STEP_LLM_CLEAN:
+            _llm_calls.set(0)
+        before_n = len(current)
         nxt = []
         for sec in current:
             cleaned = _apply_text_step(sec.text, step, warnings, policy)
@@ -949,6 +979,13 @@ def apply_clean_strategy(
                 nxt.append(Section(section_path=sec.section_path, text=cleaned,
                                    page_no=sec.page_no))
         current = nxt
+        if stype == CLEAN_STEP_LLM_CLEAN:
+            calls = _llm_calls.get()
+            _mark(f"{label_g}：实际调用大模型 {calls} 次，处理 {before_n} 段"
+                  if calls else
+                  f"{label_g}：所有片段均过短，未触发大模型调用（处理 {before_n} 段）")
+        else:
+            _mark(f"{label_g}：处理 {before_n} 段 → 保留 {len(current)} 段")
     if not current:
         raise ApiError(ERR_PARSE_FAILED, details={"reason": "清洗后无有效内容"})
     return current, warnings
@@ -1349,12 +1386,40 @@ def process_document(
     - embed_fn/collection 可注入（测试用确定性 TestEmbeddingPort）；缺省走
       ModelGateway EMBEDDING 路由。
     - 各阶段短事务推进状态（04 §8）；Milvus/embed 为阶段间阶段外 IO。
+    - 全程留痕：start/stage/end 各一行日志（stage 由 `_stage` 打），
+      便于现场定位「卡在哪一步」。
     """
+    from time import perf_counter
+
+    started = perf_counter()
+    logger.info("knowledge.process start doc_version=%s rebuild_collection=%s",
+                doc_version_id, rebuild_collection)
+    try:
+        final = _process_document(
+            doc_version_id, embed_fn=embed_fn, collection=collection,
+            rebuild_collection=rebuild_collection)
+    except Exception:
+        logger.exception("knowledge.process error doc_version=%s elapsed=%.1fs",
+                         doc_version_id, perf_counter() - started)
+        raise
+    logger.info("knowledge.process end doc_version=%s result=%s elapsed=%.1fs",
+                doc_version_id, final, perf_counter() - started)
+    return final
+
+
+def _process_document(
+    doc_version_id: int, *,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    collection: str | None = None,
+    rebuild_collection: str | None = None,
+) -> str:
+    """`process_document` 的实现体（保持原有阶段顺序与终态语义）。"""
     if not _stage(doc_version_id, "PARSE", "PARSING"):
         return "PUBLISHED"
     meta = _load_for_parse(doc_version_id)  # (doc_id, doc_type, minio_key)
 
     # ---- parse + 清洗（按上传时选定的策略） ----
+    clean_warnings: list[str] = []
     try:
         raw = _load_object(meta[2])
         parse_meta = _load_parse_meta(doc_version_id)
@@ -1365,12 +1430,14 @@ def process_document(
             ocr_cfg = ocr_request_from_steps(clean_cfg.get("steps"))
         filename = "document.pdf" if meta[1] == "PDF" else "image.png"
         sections = parse_document(meta[1], raw, ocr=ocr_cfg, filename=filename)
+        raw_chars = sum(len(sec.text or "") for sec in sections)
+        clean_trace: list[str] = []
         if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
             sections, clean_warnings = apply_clean_strategy(
                 sections, clean_cfg.get("steps"),
                 llm_failure_policy=clean_cfg.get("llm_failure_policy")
                 or LLM_FAILURE_FALLBACK,
-                doc_type=meta[1])
+                doc_type=meta[1], trace=clean_trace)
             for warning in clean_warnings:
                 logger.warning("knowledge clean warning doc_version=%s: %s",
                                doc_version_id, warning)
@@ -1381,12 +1448,19 @@ def process_document(
                 exclude_patterns=clean_cfg["exclude_patterns"])
         if not sections:
             raise ApiError(ERR_PARSE_FAILED, details={"reason": "清洗后无有效内容"})
+        # 清洗结果快照：给运维/知识管理员回看“清洗成什么样”，不参与检索。
+        _save_clean_result(doc_version_id, sections, raw_chars=raw_chars,
+                           clean_cfg=clean_cfg, warnings=clean_warnings,
+                           trace=clean_trace)
     except ApiError as exc:
         _mark_failed(doc_version_id, "PARSE", exc.code, str(exc.details or exc.message))
         return "FAILED"
     except Exception as exc:  # noqa: BLE001 — 对象存储缺失/不可达等 → FAILED 可重跑 PARSE
         _mark_failed(doc_version_id, "PARSE", ERR_PARSE_FAILED, str(exc)[:500])
         return "FAILED"
+    logger.info("knowledge.parse done doc_version=%s sections=%s raw_chars=%s clean_chars=%s",
+                doc_version_id, len(sections), raw_chars,
+                sum(len(sec.text or "") for sec in sections))
     _stage(doc_version_id, "CHUNK", "CHUNKING")
 
     # ---- chunk ----
@@ -1399,6 +1473,7 @@ def process_document(
     except Exception as exc:  # noqa: BLE001
         _mark_failed(doc_version_id, "CHUNK", ERR_PARSE_FAILED, str(exc)[:500])
         return "FAILED"
+    logger.info("knowledge.chunk done doc_version=%s chunks=%s", doc_version_id, len(drafts))
     _stage(doc_version_id, "INDEX", "INDEXING")
 
     # ---- embed（未配置 → 停 INDEXING 前置，标 KN-1001 等待配置） ----
@@ -1407,10 +1482,14 @@ def process_document(
             embed_fn, collection = resolve_embed_route()
         elif collection is None:
             collection = "embed_local_test"
+        logger.info("knowledge.embed start doc_version=%s chunks=%s collection=%s",
+                    doc_version_id, len(drafts), collection)
         vectors = embed_fn([d.content for d in drafts])
         if not vectors or len(vectors) != len(drafts):
             raise RuntimeError(
                 f"embed 返回 {len(vectors)} 向量 != {len(drafts)} 段")
+        logger.info("knowledge.embed done doc_version=%s vectors=%s",
+                    doc_version_id, len(vectors))
     except ApiError as exc:
         if exc.code == ERR_EMBED_NOT_CONFIGURED:
             _mark_awaiting_config(doc_version_id, str(exc.details or exc.message))
@@ -1467,6 +1546,9 @@ def _stage(doc_version_id: int, step: str, status: str) -> bool:
                  "updated_by = 'pipeline' WHERE doc_version_id = :i"),
             {"s": status, "p": step, "i": doc_version_id},
         )
+        # 阶段留痕：现场排查「入库卡在哪一步」的唯一依据（每次提交一行）
+        logger.info("knowledge.pipeline stage=%s status=%s doc_version=%s from=%s",
+                    step, status, doc_version_id, row[0])
         return True
 
     return _run()
@@ -1525,6 +1607,85 @@ def _load_object(minio_key: str) -> bytes:
     return read_original(minio_key)
 
 
+# ---- 清洗结果快照（M4-47：看清“清洗成什么样”） ---------------------------------
+_CLEAN_RESULT_MAX_CHARS = 1_200_000  # 单版本快照正文上限，超出截断并标记
+
+
+def _save_clean_result(
+    doc_version_id: int,
+    sections: list[Section],
+    *,
+    raw_chars: int,
+    clean_cfg: dict[str, Any],
+    warnings: list[str],
+    trace: list[str] | None = None,
+) -> None:
+    """把清洗后的章节文本写进 parse_meta_json.clean_result（best-effort，不影响入库）。
+
+    只做回看，不参与检索；超过上限时按章节顺序截断并置 truncated=true。
+    """
+    try:
+        budget = _CLEAN_RESULT_MAX_CHARS
+        truncated = False
+        items: list[dict[str, Any]] = []
+        clean_chars = 0
+        for sec in sections:
+            body = sec.text or ""
+            clean_chars += len(body)
+            if budget <= 0:
+                truncated = True
+                break
+            if len(body) > budget:
+                body = body[:budget]
+                truncated = True
+            budget -= len(body)
+            items.append({
+                "section_path": sec.section_path,
+                "page_no": sec.page_no,
+                "chars": len(sec.text or ""),
+                "text": body,
+            })
+        strategy = str(clean_cfg.get("strategy") or "")
+        snapshot = {
+            "strategy": strategy,
+            "strategy_id": clean_cfg.get("strategy_id"),
+            "step_trace": trace or [],
+            "step_summary": (clean_steps_summary(clean_cfg.get("steps"))
+                             if strategy == CLEAN_STRATEGY_STRATEGY else ""),
+            "raw_chars": int(raw_chars),
+            "clean_chars": int(clean_chars),
+            "section_count": len(sections),
+            "warnings": warnings[:20],
+            "truncated": truncated,
+            "saved_at": utcnow().isoformat(),
+            "sections": items,
+        }
+        _write_parse_meta_key(doc_version_id, "clean_result", snapshot)
+    except Exception as exc:  # noqa: BLE001 — 快照失败不得影响文档入库
+        logger.warning("knowledge clean_result snapshot failed doc_version=%s: %s",
+                       doc_version_id, exc)
+
+
+def _write_parse_meta_key(doc_version_id: int, key: str, value: Any) -> None:
+    """在短事务内合并写 parse_meta_json 的一个键（保留 chunk_config/clean_config）。"""
+    from backend.core.modules.knowledge.models import DocumentVersion
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> None:
+        from backend.shared.persistence.base import current_session
+
+        session = current_session()
+        version = session.get(DocumentVersion, doc_version_id, with_for_update=True)
+        if version is None:
+            raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
+        meta = dict(version.parse_meta_json or {})
+        meta[key] = value
+        version.parse_meta_json = meta
+
+    _run()
+
+
 def _write_chunks(doc_version_id: int, drafts: list[ChunkDraft]) -> None:
     """chunk + chunk_term 落库（短事务；seq 全版本连续，父段先于子段）。"""
     from backend.core.modules.knowledge.models import Chunk, ChunkTerm
@@ -1569,6 +1730,84 @@ def _write_chunks(doc_version_id: int, drafts: list[ChunkDraft]) -> None:
     _run()
 
 
+def reindex_vectors(
+    doc_version_id: int, *,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    collection: str | None = None,
+    rebuild_collection: str | None = None,
+) -> str:
+    """只重建向量与 BM25 索引：复用已落库分段，不重跑解析/清洗/分段。
+
+    适用场景：Milvus 集合丢失、BM25 升级、索引巡检发现行数漂移。
+    重跑解析会再次调用 LLM 清洗（结果不确定），导致分段内容变化并触发
+    KN-1003 chunk_layout_changed；向量修复不应有这种副作用。
+    """
+    meta = _load_for_parse(doc_version_id)  # (doc_id, doc_type, minio_key)
+    if not _stage(doc_version_id, "INDEX", "INDEXING"):
+        return "PUBLISHED"
+    rows = _load_chunks_for_reindex(doc_version_id)
+    if not rows:
+        logger.warning("knowledge.reindex no chunks doc_version=%s → FAILED", doc_version_id)
+        _mark_failed(doc_version_id, "INDEX", ERR_DOC_STATE, "no_chunks_to_reindex")
+        return "FAILED"
+    logger.info("knowledge.reindex start doc_version=%s chunks=%s collection=%s",
+                doc_version_id, len(rows), collection or "embed_route")
+
+    try:
+        if embed_fn is None:
+            embed_fn, collection = resolve_embed_route()
+        elif collection is None:
+            collection = "embed_local_test"
+        vectors = embed_fn([content for _, _, content in rows])
+        if not vectors or len(vectors) != len(rows):
+            raise RuntimeError(f"embed 返回 {len(vectors)} 向量 != {len(rows)} 段")
+    except ApiError as exc:
+        if exc.code == ERR_EMBED_NOT_CONFIGURED:
+            _mark_awaiting_config(doc_version_id, str(exc.details or exc.message))
+            return "INDEXING"
+        _mark_failed(doc_version_id, "INDEX", exc.code, str(exc.details or exc.message))
+        return "FAILED"
+    except Exception as exc:  # noqa: BLE001
+        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE, str(exc)[:500])
+        return "FAILED"
+
+    try:
+        if rebuild_collection:
+            from backend.core.infrastructure.milvus import MilvusVectorStore
+
+            MilvusVectorStore(rebuild_collection).delete_by_version(doc_version_id)
+        from types import SimpleNamespace
+
+        drafts = [SimpleNamespace(db_id=cid, seq_no=seq, content=content)
+                  for cid, seq, content in rows]
+        _index_vectors(collection, doc_version_id, meta[0], drafts, vectors)
+    except Exception as exc:  # noqa: BLE001
+        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE, str(exc)[:500])
+        return "FAILED"
+    _publish(meta[0], doc_version_id, collection)
+    logger.info("knowledge.reindex done doc_version=%s chunks=%s collection=%s",
+                doc_version_id, len(rows), collection)
+    return "PUBLISHED"
+
+
+def _load_chunks_for_reindex(doc_version_id: int) -> list[tuple[int, int, str]]:
+    """读已落库分段 (chunk_id, seq, content)；父段/子段全部参与索引。"""
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> list[tuple[int, int, str]]:
+        from backend.shared.persistence.base import current_session
+
+        rows = current_session().execute(
+            text("SELECT chunk_id, seq, content FROM chunk "
+                 "WHERE document_version_id = :i ORDER BY seq"),
+            {"i": doc_version_id},
+        ).all()
+        return [(int(r[0]), int(r[1]), str(r[2] or "")) for r in rows]
+
+    return _run()
+
+
 def _index_vectors(collection: str, doc_version_id: int, doc_id: int,
                    drafts: list[ChunkDraft], vectors: list[list[float]]) -> None:
     """写 Milvus + chunk.vector_state=DONE/embedding_collection（索引短事务）。"""
@@ -1579,7 +1818,7 @@ def _index_vectors(collection: str, doc_version_id: int, doc_id: int,
     store.upsert([
         VectorRecord(
             chunk_id=d.db_id, doc_id=doc_id, version_id=doc_version_id,
-            chunk_seq=d.seq_no, vector=vec,
+            chunk_seq=d.seq_no, vector=vec, text=d.content or "",
         )
         for d, vec in zip(drafts, vectors)
     ])
@@ -1613,7 +1852,11 @@ def _publish(doc_id: int, doc_version_id: int, collection: str) -> int:
         now = utcnow()
         status = s.execute(text(
             "SELECT status FROM document_version WHERE doc_version_id = :id FOR UPDATE"
-        ), {"id": doc_version_id}).scalar_one()
+        ), {"id": doc_version_id}).first()
+        if status is None:
+            raise ApiError(ERR_DOC_STATE, details={"doc_version_id": doc_version_id,
+                                                   "status": "MISSING"})
+        status = status[0]
         if status != "INDEXING":
             raise ApiError(ERR_DOC_STATE, details={"doc_version_id": doc_version_id, "status": status})
         # 旧活动版本：激活键置 NULL + DEPRECATED(SUPERSEDED) + PURGE_PENDING + outbox
@@ -1681,6 +1924,8 @@ def _mark_failed(doc_version_id: int, step: str, code: str, detail: str) -> None
         )
 
     _run()
+    logger.warning("knowledge.pipeline FAILED step=%s code=%s doc_version=%s detail=%s",
+                   step, code, doc_version_id, str(detail)[:200])
 
 
 def _mark_awaiting_config(doc_version_id: int, message: str) -> None:

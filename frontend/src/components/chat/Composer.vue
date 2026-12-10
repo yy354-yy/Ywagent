@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /* 悬浮玻璃输入岛：Enter 发送 / Shift+Enter 换行；运行中发送键变为停止键
- * 新会话时由 GSAP 上浮到画面中部，发出首条消息后 450ms 落回底部。 */
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+ * 新会话时与欢迎区同处居中竖列，发出首条消息后 450ms 落回底部。 */
+import { nextTick, ref, watch } from 'vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import AgentOrb from './AgentOrb.vue'
 import { setComposerLift } from '@/composables/motion'
@@ -40,24 +40,29 @@ function submit() {
   void nextTick(grow)
 }
 
-/* 上浮距离跟随容器高度，避免小屏时把输入岛顶出可视区 */
-function syncLift(animate = true) {
-  const el = root.value
-  const parent = el?.parentElement
-  const h = parent?.clientHeight ?? 0
-  const lift = props.centered ? -Math.min(h * 0.33, 300) : 0
-  setComposerLift(el, lift, animate)
-}
-function onResize() {
-  syncLift(false)
+/* 空态时输入岛与欢迎区同处一条居中竖列（见 .composer.is-centered 的流式布局），
+ * 这里只负责“新会话 ↔ 首条消息”切换时的位移过渡：
+ * 切换前量旧位置，落位后从差值滑回 0，避免输入岛瞬移。 */
+let lastTop: number | null = null
+
+function capturePosition() {
+  lastTop = root.value?.getBoundingClientRect().top ?? null
 }
 
-onMounted(() => {
-  window.addEventListener('resize', onResize)
-  void nextTick(() => syncLift(false))
-})
-onBeforeUnmount(() => window.removeEventListener('resize', onResize))
-watch(() => props.centered, () => nextTick(() => syncLift(true)))
+async function settlePosition() {
+  const el = root.value
+  const previous = lastTop
+  lastTop = null
+  if (!el || previous === null) return
+  await nextTick()
+  const dy = previous - el.getBoundingClientRect().top
+  if (Math.abs(dy) < 2) return
+  setComposerLift(el, dy, false)
+  requestAnimationFrame(() => setComposerLift(el, 0, true))
+}
+
+watch(() => props.centered, capturePosition, { flush: 'pre' })
+watch(() => props.centered, () => void settlePosition(), { flush: 'post' })
 </script>
 
 <template>
@@ -122,6 +127,15 @@ watch(() => props.centered, () => nextTick(() => syncLift(true)))
   padding: 12px 26px 16px;
   pointer-events: none;
   background: linear-gradient(180deg, rgba(8, 11, 17, 0), rgba(8, 11, 17, 0.72) 46%, rgba(8, 11, 17, 0.92));
+}
+/* 空态：输入岛不再绝对定位上浮，而是与欢迎区排在同一条竖列里，
+ * 由 .stream 的 margin-top:auto 与这里的 margin-bottom:auto 平分剩余空间，
+ * 因而无论窗口多高都不会压住快捷问题。 */
+.composer.is-centered {
+  position: static;
+  margin-bottom: auto;
+  padding: 18px 26px 0;
+  background: none;
 }
 .comp-island {
   position: relative;
@@ -311,6 +325,9 @@ textarea:disabled {
 @media (max-width: 900px) {
   .composer {
     padding: 8px 12px 12px;
+  }
+  .composer.is-centered {
+    padding: 14px 12px 0;
   }
   .comp-keys {
     display: none;

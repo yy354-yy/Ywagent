@@ -1,7 +1,8 @@
 """服务授权管理面（金仓实库；前缀 TESTSA / 操作者 pytest-sa）。
 
-覆盖：目录聚合、用户/角色主体的全量替换、资产范围展开为逐资产授权并留痕、
-知识集/工具集/智能体资源校验、差异撤销与 perm_version 传播、单条撤销、401。
+覆盖：目录聚合、用户/角色主体的全量替换、知识集/工具集/智能体资源校验、
+差异撤销与 perm_version 传播、单条撤销、401。
+资产已不是对外授权维度（改为自动发现 + 内部记录），不再有 ASSET 展开用例。
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from sqlalchemy import text
 
 from backend.core.api.v1.service_authorization import router as sa_router
 from backend.shared.common.errors import ApiError
@@ -85,8 +85,7 @@ def _run(fn):
 
 
 def _seed(sessionmaker_) -> dict:
-    from backend.core.modules.asset.models import Asset
-    from backend.core.modules.assistant.models import AssetScope, AssistantConfig
+    from backend.core.modules.assistant.models import AssistantConfig
     from backend.core.modules.assistant.service import AssistantService
     from backend.core.modules.authorization.service import AuthorizationService
     from backend.core.modules.identity.service import IdentityService
@@ -101,29 +100,6 @@ def _seed(sessionmaker_) -> dict:
     ks_id = _run(lambda s: KnowledgeService().create_knowledge_set(
         s, name=f"TESTSA-ks-{sfx}", created_by=OPERATOR))["ks_id"]
 
-    def _assets(s):
-        out = []
-        for i in (1, 2):
-            asset = Asset(
-                public_id=new_public_id(), asset_type="Host",
-                name=f"TESTSA-asset-{sfx}-{i}", environment="prod",
-                business="TESTSA", source_type="TESTSA",
-                external_key=f"TESTSA-{sfx}-{i}", status="ACTIVE",
-                created_by=OPERATOR, updated_by=OPERATOR,
-            )
-            s.add(asset)
-            s.flush()
-            out.append(int(asset.asset_id))
-        scope = AssetScope(
-            public_id=new_public_id(), name=f"TESTSA-scope-{sfx}",
-            business=None, environments_json=[], asset_ids_json=out,
-            status="ACTIVE", created_by=OPERATOR, updated_by=OPERATOR,
-        )
-        s.add(scope)
-        s.flush()
-        return out, int(scope.scope_id)
-
-    asset_ids, scope_id = _run(_assets)
     tool_set = _run(lambda s: AssistantService().create_tool_set(
         name=f"TESTSA-tools-{sfx}", tools=["incident.get"], operator=OPERATOR))
 
@@ -140,7 +116,6 @@ def _seed(sessionmaker_) -> dict:
     config_id = _run(_config)
     return {
         "sfx": sfx, "user_id": user_id, "role_id": role_id, "ks_id": ks_id,
-        "asset_ids": asset_ids, "scope_id": scope_id,
         "tool_set_id": int(tool_set["tool_set_id"]), "config_id": config_id,
     }
 
@@ -179,30 +154,19 @@ def test_catalog_and_user_grants(client, sessionmaker_):
         f"/api/v1/service-authorizations/USER/{seed['user_id']}", headers=_hdr(),
         json={
             "knowledge_set_ids": [seed["ks_id"]],
-            "asset_scope_ids": [seed["scope_id"]],
             "tool_set_ids": [seed["tool_set_id"]],
             "assistant_ids": [seed["config_id"]],
         })
     assert put.status_code == 200, put.text
     result = put.json()["data"]
-    assert result["added"] == 2 + 1 + 1 + 1  # 2 个资产 + 知识集 + 工具集 + 智能体
+    assert result["added"] == 3  # 知识集 + 工具集 + 智能体
     assert result["revoked"] == 0
     detail = result["authorization"]
     assert [k["ks_id"] for k in detail["knowledge_sets"]] == [seed["ks_id"]]
-    assert len(detail["asset_scopes"]) == 1
-    assert detail["asset_scopes"][0]["asset_count"] == 2
     assert detail["tool_sets"][0]["tool_set_id"] == seed["tool_set_id"]
     assert detail["assistants"][0]["config_id"] == seed["config_id"]
 
     assert _perm_version(seed["user_id"]) > before
-
-    # 资产授权带范围留痕，且资源类型为 ASSET（现有裁剪口径）
-    rows = sessionmaker_().execute(text(
-        "SELECT resource_type, resource_id, scope_json FROM resource_grant "
-        "WHERE subject_type = 'USER' AND subject_id = :u AND status = 'ACTIVE' "
-        "AND resource_type = 'ASSET'"), {"u": seed["user_id"]}).all()
-    assert len(rows) == 2
-    assert all(r[2]["asset_scope_id"] == seed["scope_id"] for r in rows)
 
     # 全量替换：只保留知识集，其余撤销
     replaced = api.put(
@@ -210,9 +174,9 @@ def test_catalog_and_user_grants(client, sessionmaker_):
         json={"knowledge_set_ids": [seed["ks_id"]]})
     assert replaced.status_code == 200, replaced.text
     r2 = replaced.json()["data"]
-    assert r2["kept"] == 1 and r2["revoked"] == 4
+    assert r2["kept"] == 1 and r2["revoked"] == 2
     d2 = r2["authorization"]
-    assert d2["asset_scopes"] == [] and d2["tool_sets"] == [] and d2["assistants"] == []
+    assert d2["tool_sets"] == [] and d2["assistants"] == []
     assert len(d2["knowledge_sets"]) == 1
 
     listing = api.get("/api/v1/service-authorizations", headers=_hdr())
@@ -265,31 +229,24 @@ def test_validation_errors(client, sessionmaker_):
     unknown_ks = api.put(url, headers=_hdr(), json={"knowledge_set_ids": [99999999]})
     assert unknown_ks.status_code == 404
 
-    unknown_scope = api.put(url, headers=_hdr(), json={"asset_scope_ids": [99999999]})
-    assert unknown_scope.status_code == 404
-
     bad_subject = api.get("/api/v1/service-authorizations/APP/1", headers=_hdr())
     assert bad_subject.status_code == 422 and bad_subject.json()["code"] == "COMMON-0422"
 
-    # 资产范围无可用资产 → 422（范围指向不存在的环境）
-    from backend.core.modules.assistant.models import AssetScope
+    # ASSET 已不是服务授权维度：服务层直接拒绝
+    from backend.core.modules.authorization.service import AuthorizationService
     from backend.shared.persistence.base import current_session
 
     @transactional()
-    def _empty_scope() -> int:
-        scope = AssetScope(
-            public_id=new_public_id(), name=f"TESTSA-empty-{_sfx()}",
-            business=None, environments_json=["no-such-env"], asset_ids_json=[],
-            status="ACTIVE", created_by=OPERATOR, updated_by=OPERATOR,
-        )
-        current_session().add(scope)
-        current_session().flush()
-        return int(scope.scope_id)
+    def _apply_asset():
+        return AuthorizationService.apply_grants(
+            current_session(), "USER", seed["user_id"],
+            [{"grant_dim": "DATA", "resource_type": "ASSET", "resource_id": 1}],
+            operator=OPERATOR)
 
-    empty_scope_id = _empty_scope()
-    empty = api.put(url, headers=_hdr(), json={"asset_scope_ids": [empty_scope_id]})
-    assert empty.status_code == 422
-    assert empty.json()["details"]["reason"] == "empty_scope"
+    with pytest.raises(ApiError) as unsupported:
+        _apply_asset()
+    assert unsupported.value.code == "COMMON-0422"
+    assert unsupported.value.details["reason"] == "unsupported_dimension"
 
 
 def test_requires_authentication(client):

@@ -53,9 +53,6 @@ MENU_REGISTRY: tuple[dict[str, Any], ...] = (
     {"code": "incidents", "group_code": "runtime", "label": "事件中心",
      "route": "/incidents", "icon": "alert", "sort_order": 10,
      "required_permission": "incident:read"},
-    {"code": "tickets", "group_code": "runtime", "label": "工单列表",
-     "route": "/tickets", "icon": "send", "sort_order": 20,
-     "required_permission": "ticket:read"},
     {"code": "jobs", "group_code": "runtime", "label": "任务中心",
      "route": "/jobs", "icon": "git", "sort_order": 30,
      "required_permission": "job:read"},
@@ -74,18 +71,12 @@ MENU_REGISTRY: tuple[dict[str, Any], ...] = (
     {"code": "system-admin-menus", "group_code": "system", "label": "菜单管理",
      "route": "/system-admin/menus", "icon": "table", "sort_order": 50,
      "required_permission": "identity:manage"},
-    {"code": "datasources", "group_code": "general", "label": "数据库管理",
+    {"code": "datasources", "group_code": "general", "label": "数据源管理",
      "route": "/datasources", "icon": "server", "sort_order": 10,
      "required_permission": "datasource:read"},
     {"code": "probes", "group_code": "general", "label": "探针管理",
      "route": "/probes", "icon": "probe", "sort_order": 20,
      "required_permission": "probe:read"},
-    {"code": "assets", "group_code": "general", "label": "资产管理",
-     "route": "/assets", "icon": "node", "sort_order": 25,
-     "required_permission": "asset:manage"},
-    {"code": "graph-config", "group_code": "general", "label": "图谱管理",
-     "route": "/graph-config", "icon": "topo", "sort_order": 30,
-     "required_permission": "topology:read"},
     {"code": "containers", "group_code": "general", "label": "容器管理",
      "route": "/containers", "icon": "box", "sort_order": 40,
      "required_permission": "container:read"},
@@ -136,7 +127,9 @@ class MenuService:
         }
 
     # 已撤除的菜单：随版本升级清掉旧库里残留的行（只列明确下线的 code）。
-    RETIRED_MENU_CODES: tuple[str, ...] = ("sql-templates", "conversation-config", "knowledge-sets")
+    RETIRED_MENU_CODES: tuple[str, ...] = (
+        "sql-templates", "conversation-config", "knowledge-sets", "assets", "tickets",
+        "graph-config")
 
     # 已改名但保留的菜单：仅当库里仍是旧默认文案时同步，避免覆盖运营手工改名。
     RENAMED_MENU_LABELS: dict[str, tuple[str, str]] = {

@@ -1,8 +1,10 @@
 """metric.collect / metric.aggregate（M1-MT-03；BEAT_REGISTRY/TASK_ROUTES 已登记）。
 
-- metric.collect(datasource_id)：数据源周期采集骨架。只实现 HTTP 数据源
-  （经 EgressGuard.client 拉取 + 行数上限 500 + 超时 10s）；TABLE 数据源
-  TODO M1-DS-02。降频登记：连续超时/失败 ≥3 次 → 周期×2 上限 5min
+- metric.collect(datasource_id)：数据源周期采集骨架。HTTP 数据源拉指标样本
+  （EgressGuard + 行数上限 500 + 超时 10s）；TABLE 数据源支持两种用途：
+  ① params_json.alert_pull —— 只读 SQL 拉告警/报错行，复用 /ingest/alerts
+  同一套去重与归并（M1-DS-02 / M4-55）；② 未配置 alert_pull 时跳过。
+  降频登记：连续超时/失败 ≥3 次 → 周期×2 上限 5min
   （metric_collect_state 口径收进 datasource.sync_cursor_json.throttle，
   成功复位）——被监控库高负载降频（方案 §9 必测 10）。
 - metric.aggregate：样本 → 1H 聚合桶（MetricStore.aggregate，幂等覆盖）。
@@ -96,6 +98,90 @@ def _parse_ts(value: Any) -> datetime:
     return dt
 
 
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in ("1", "true", "yes", "y", "t", "是")
+
+
+def _map_alert_row(row: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any] | None:
+    """按字段映射把一行 SQL 结果转成 ingest/alerts 的 item 形状。"""
+
+    def val(key: str) -> Any:
+        col = mapping.get(key)
+        return row.get(col) if col else None
+
+    delivery_key = val("delivery_key")
+    if delivery_key is None or str(delivery_key).strip() == "":
+        import hashlib
+        import json as _json
+
+        delivery_key = hashlib.sha1(
+            _json.dumps(row, ensure_ascii=False, default=str, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+    asset_key = val("asset_key")
+    message = val("message")
+    item: dict[str, Any] = {
+        "delivery_key": str(delivery_key)[:256],
+        "alert_type": str(val("alert_type")) if val("alert_type") is not None else None,
+        "occurred_at": str(val("occurred_at")) if val("occurred_at") is not None else None,
+        "environment": str(val("environment")) if val("environment") is not None else None,
+        "asset_ref": {"external_key": str(asset_key)} if asset_key is not None else None,
+        "is_recovery": _as_bool(val("is_recovery")),
+    }
+    if message is not None:
+        item["labels"] = {"message": str(message)[:2000]}
+    return item
+
+
+def _collect_table_alerts(datasource: Any, session: Any) -> int:
+    """TABLE 数据源定时拉取告警（M1-DS-02）：只读 SQL → 字段映射 → 归并入口。
+
+    复用 AlertService.receive_batch：去重、背压、原始报文落库、恢复信号
+    与上游 HTTP 推送完全同一套逻辑。
+    """
+    from backend.core.modules.alert.models import AlertSource
+    from backend.core.modules.alert.service import AlertService
+    from backend.core.modules.datasource.service import DataSourceService
+
+    cfg = (datasource.params_json or {}).get("alert_pull")
+    if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
+        return 0
+    source_code = str(cfg.get("source_code") or "").strip()
+    source = session.execute(
+        select(AlertSource).where(AlertSource.code == source_code,
+                                  AlertSource.status == "ACTIVE")
+    ).scalar_one_or_none()
+    if source is None:
+        raise ApiError("MT-1002", details={"reason": "alert_source_not_found",
+                                           "source_code": source_code})
+    result = DataSourceService.run_ingest_sql(
+        session, datasource.datasource_id, str(cfg.get("sql") or ""),
+        actor="worker:metric.collect",
+        max_rows=int(cfg.get("batch_limit") or 200),
+    )
+    items = [
+        item for item in (
+            _map_alert_row(row, cfg.get("mapping") or {}) for row in result["rows"]
+        ) if item
+    ]
+    if not items:
+        return 0
+    out = AlertService().receive_batch(
+        source, items,
+        request_id=f"metric.collect:{datasource.datasource_id}",
+        batch_no=f"pull:{datasource.datasource_id}:{utcnow().strftime('%Y%m%dT%H%M%S')}",
+    )
+    accepted = int((out or {}).get("accepted") or 0)
+    if accepted > 0:
+        from backend.core.workers.tasks.alerts import _wake_episode_merge
+
+        _wake_episode_merge()
+    return accepted
+
+
 @celery_app.task(base=ContextTask, name="metric.collect")
 def metric_collect(datasource_id: int | None = None) -> dict:
     """数据源周期采集（HTTP 通道）；返回 {collected, throttled}。"""
@@ -115,8 +201,15 @@ def metric_collect(datasource_id: int | None = None) -> dict:
             stmt = stmt.where(Datasource.datasource_id == int(datasource_id))
         collected, throttled, skipped = 0, 0, 0
         for ds in session.execute(stmt).scalars().all():
-            if ds.type != "HTTP":
-                logger.info("metric.collect skip TABLE datasource=%s（TODO M1-DS-02）",
+            if ds.type not in ("HTTP", "TABLE"):
+                logger.info("metric.collect skip type=%s datasource=%s",
+                            ds.type, ds.datasource_id)
+                continue
+            if ds.type == "TABLE" and not (
+                isinstance((ds.params_json or {}).get("alert_pull"), dict)
+                and (ds.params_json or {}).get("alert_pull", {}).get("enabled") is True
+            ):
+                logger.info("metric.collect skip TABLE datasource=%s（未配置 alert_pull）",
                             ds.datasource_id)
                 continue
             # 每数据源单活（06 §13.10）：按数据源维度加锁，不与其他分片互相跳过。
@@ -129,7 +222,8 @@ def metric_collect(datasource_id: int | None = None) -> dict:
                     skipped += 1
                     continue
                 try:
-                    n = _collect_http(ds, session)
+                    n = (_collect_http(ds, session) if ds.type == "HTTP"
+                         else _collect_table_alerts(ds, session))
                     svc.note_collect_success(ds)  # 降频复位
                     collected += n
                 except Exception as exc:  # noqa: BLE001 — 失败进降频登记，不中断其余数据源

@@ -47,9 +47,9 @@ export const mockFactCard: FactCard = {
       at: '2026-11-30T22:00:14+08:00',
     },
   ],
-  tickets: [
-    { no: 'TCK-20261130-000088', status: 'PROCESSING' },
-    { no: 'EMS-77213', status: 'EXTERNAL_OPEN' },
+  intents: [
+    { type: 'notify', rule_code: 'DB_CONNECTION_PRESSURE', status: 'ENQUEUED' },
+    { type: 'analysis_task', rule_code: 'DB_CONNECTION_PRESSURE', status: 'SKIPPED' },
   ],
   meta: {
     rule_version_id: 12,
@@ -187,31 +187,11 @@ export const mockIncidentDetail: IncidentDetail = {
     rule: 'DB_CONNECTION_PRESSURE v2',
     analysisRun: 'analysis_run v3',
   },
-  tickets: [
-    {
-      type: '主单',
-      no: 'TCK-20261130-000088',
-      system: '内部工单',
-      status: { text: '处理中', tone: 'warn' },
-      reconcile: { text: '—', tone: 'na' },
-      note: '22:03:12 自动创建，关联本事件',
-    },
-    {
-      type: '外部单',
-      no: 'EMS-77213',
-      system: 'EMS 外部系统',
-      status: { text: 'EXTERNAL_OPEN', tone: 'ok' },
-      reconcile: { text: '已对账', tone: 'ok' },
-      note: '由主单外发，状态已回读对账一致',
-    },
-    {
-      type: '追加记录',
-      no: 'APPEND:analysis_v3',
-      system: '内部工单',
-      status: { text: '追加 ×1', tone: 'na' },
-      reconcile: { text: '—', tone: 'na' },
-      note: '追加回填 analysis_run v3 结论 suspected 至工单',
-    },
+  dispositions: [
+    { type: 'notify', ruleCode: 'DB_CONNECTION_PRESSURE', status: 'ENQUEUED',
+      reason: null, channels: [{ channel_code: 'ops-webhook', enqueued: true }] },
+    { type: 'analysis_task', ruleCode: 'DB_CONNECTION_PRESSURE', status: 'SKIPPED',
+      reason: 'ALREADY_IN_ANALYSIS' },
   ],
   episodes: [
     {
@@ -239,18 +219,17 @@ export const mockIncidentDetail: IncidentDetail = {
   },
   reviewNote:
     '本事件由规则 DB_CONNECTION_PRESSURE v2 自动判定，分析引擎 analysis_run v3，结论级别 suspected。因证据 pool_wait_time 缺失（UNKNOWN），不能排除应用侧连接泄漏，请在确认恢复前完成人工复核；确认窗剩余 2m41s，超时未复核将按默认策略保留 RECOVERING 状态并提醒值班工程师。',
-  auditNote: '全部时间线与工单动作均已记录操作人与时间戳，对账以外部系统回执为准。',
+  auditNote: '全部时间线与处置动作均已记录操作人与时间戳；对外通知以渠道回执为准。',
 }
 
 /* ============================================================
- * M1-FE 列表 / 工单 / 任务 / 详情 DTO mock（形状对齐真实契约 camelCase）
+ * M1-FE 列表 / 处置 / 任务 / 详情 DTO mock（形状对齐真实契约 camelCase）
  * ============================================================ */
 import type {
   IncidentListItem,
   IncidentRecordDto,
   JobDto,
   PageResult,
-  TicketDto,
 } from './types'
 
 export const mockIncidentList: PageResult<IncidentListItem> = {
@@ -295,23 +274,11 @@ export const mockIncidentRecord: IncidentRecordDto = {
   ],
 }
 
-export const mockTickets: PageResult<TicketDto> = {
-  items: [
-    { workOrderId: 88, publicId: 'TCK-20261130-000088', bizNo: 'WO-000088', incidentId: 143, ticketTargetId: 1, targetCode: 'builtin', channel: 'BUILTIN', purpose: 'CREATE', status: 'PROCESSING', severity: 'HIGH', title: '订单库连接数打满，需扩容', revision: 3, createdAt: '2026-11-30 22:03:12' },
-    { workOrderId: 89, publicId: 'EMS-77213', bizNo: 'WO-000089', incidentId: 143, ticketTargetId: 2, targetCode: 'ems-prod', channel: 'HTTP', purpose: 'CREATE', status: 'RESOLVED', severity: 'MEDIUM', title: '外部 EMS 通道已开通', revision: 2, createdAt: '2026-11-30 22:05:40', externalNo: 'EMS-77213', externalStatus: 'open' },
-    { workOrderId: 90, publicId: 'TCK-20261130-000090', bizNo: 'WO-000090', incidentId: 140, ticketTargetId: 1, targetCode: 'builtin', channel: 'BUILTIN', purpose: 'CREATE', status: 'CLOSED', severity: 'LOW', title: '磁盘水位已回落，关闭工单', revision: 5, createdAt: '2026-11-30 21:20:11', closedAt: '2026-11-30 22:10:00' },
-    { workOrderId: 91, publicId: 'ITSM-33017', bizNo: 'WO-000091', incidentId: 138, ticketTargetId: 3, targetCode: 'itsm', channel: 'HTTP', purpose: 'CREATE', status: 'CANCELED', severity: 'MEDIUM', title: '重复发起，已取消', revision: 2, createdAt: '2026-11-30 19:02:33' },
-  ],
-  total: 4,
-  page: 1,
-  pageSize: 20,
-}
-
 export const mockJobs: PageResult<JobDto> = {
   items: [
     { jobId: 201, publicId: 'JOB00000000000000000000201', type: 'probe.collect', status: 'RUNNING', queue: 'default', attempts: 1, maxAttempts: 8, startedAt: '2026-11-30 22:00:20', finishedAt: null, createdAt: '2026-11-30 22:00:20', revision: 1 },
     { jobId: 198, publicId: 'JOB00000000000000000000198', type: 'rca.analyze', status: 'SUCCESS', queue: 'default', attempts: 1, maxAttempts: 8, startedAt: '2026-11-30 22:03:05', finishedAt: '2026-11-30 22:03:10', createdAt: '2026-11-30 22:03:05', revision: 2 },
-    { jobId: 195, publicId: 'JOB00000000000000000000195', type: 'ticket.dispatch', status: 'FAILED', queue: 'egress', attempts: 3, maxAttempts: 8, errorSummary: '外部系统超时：ITSM 无响应', startedAt: '2026-11-30 22:03:12', finishedAt: '2026-11-30 22:03:40', createdAt: '2026-11-30 22:03:12', revision: 2 },
+    { jobId: 195, publicId: 'JOB00000000000000000000195', type: 'notify.dispatch', status: 'FAILED', queue: 'egress', attempts: 3, maxAttempts: 8, errorSummary: '通知渠道超时：Webhook 无响应', startedAt: '2026-11-30 22:03:12', finishedAt: '2026-11-30 22:03:40', createdAt: '2026-11-30 22:03:12', revision: 2 },
   ],
   total: 3,
   page: 1,

@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     # --- 步骤 3/4：主库 / Redis（失败且已配置 → 退出非零） ---
     db_dsn: str | None = None            # OPS_DB_DSN
     db_echo: bool = False
+    # 连接级超时（PG 系：Kingbase/PostgreSQL；0 = 不限制）。
+    # 现场教训：无 lock_timeout 时，`SELECT ... FOR UPDATE` 一旦等锁就干等，
+    # 表现为「任务一直执行中」且日志无输出。
+    db_statement_timeout_ms: int = 300000   # OPS_DB_STATEMENT_TIMEOUT_MS（5 分钟）
+    db_lock_timeout_ms: int = 5000          # OPS_DB_LOCK_TIMEOUT_MS（5 秒）
     redis_url: str | None = None         # OPS_REDIS_URL
     sse_buffer_ttl_s: int = 3600         # OPS_SSE_BUFFER_TTL_S；SSE Stream 缓冲过期（默认 1h）
     # --- 步骤 5~8：MinIO / Neo4j / Milvus / 模型服务（失败 → degraded 继续） ---
@@ -63,9 +68,24 @@ class Settings(BaseSettings):
     retrieval_vector_top_k: int = 30           # 向量通道召回量（检索策略缺省，方案 §7.2）
     retrieval_keyword_top_k: int = 30          # 关键词通道召回量
     retrieval_rrf_k: int = 60                  # RRF 融合常数 k
+    # BM25 全文检索（Milvus ≥2.5 原生 Function；3.0.7 实测可用）
+    # 关闭后关键词通道直接走 chunk_term 近似（旧集合/回滚开关）。
+    retrieval_bm25_enabled: bool = True        # OPS_RETRIEVAL_BM25_ENABLED
+    # 稀疏倒排检索时丢弃得分最低的该比例词项，降低长尾噪声（Milvus 参数）
+    retrieval_bm25_drop_ratio_search: float = 0.2  # OPS_RETRIEVAL_BM25_DROP_RATIO_SEARCH
     # 相关性闸门：精确/关键词通道都没有命中时，向量最高余弦低于该值视为“库内没有相关内容”，
     # 直接返回空结果（不生成引用），避免无关问题被 top-k 硬凑出引用。
     retrieval_min_vector_score: float = 0.4    # OPS_RETRIEVAL_MIN_VECTOR_SCORE
+    # 通用精确检索（M4-60）：把查询原文当作短语在分段正文里做子串匹配，
+    # 不限于错误码/IP/版本号；关闭后退回“只认登记精确项”的旧行为。
+    retrieval_exact_phrase_enabled: bool = True      # OPS_RETRIEVAL_EXACT_PHRASE_ENABLED
+    retrieval_exact_phrase_max_chars: int = 64       # 单条短语最大长度（超出只用空格切片）
+    retrieval_exact_phrase_top_k: int = 10           # 短语通道召回量（过多会挤占融合权重）
+    # 重排（M4-61）：RRF 融合后用 RERANK 路由对候选精排。默认开启；路由未配置/服务异常
+    # 时自动降级为 RRF 顺序（degraded=rerank:*），不影响检索可用性。
+    retrieval_rerank_enabled: bool = True            # OPS_RETRIEVAL_RERANK_ENABLED
+    retrieval_rerank_top_n: int = 8                  # OPS_RETRIEVAL_RERANK_TOP_N：重排后保留条数
+    retrieval_rerank_candidates: int = 20            # OPS_RETRIEVAL_RERANK_CANDIDATES：送排候选上限（控制耗时）
     # --- 可观测性 ---
     log_level: str = "INFO"
     metrics_enabled: bool = True
@@ -74,6 +94,11 @@ class Settings(BaseSettings):
     egress_private_allow: str = ""
     # 平台内部组件主机名（逗号分隔）；这些主机上的任何出站连接直接拒绝。
     egress_internal_hosts: str = ""
+    # --- M4-55 工单域开关 ---
+    # 平台定位为「接收上游信息 → 归并 → 根因分析」，不承担下发工单。
+    # False（默认）：不自动建单、不投递 TICKET、智能体不提供工单工具；
+    # True：恢复旧行为（兼容历史部署与回滚）。
+    ticket_domain_enabled: bool = False
     # --- 生成边界（M2-AG-09；02 §1.7）---
     # 解释文本禁用短语（逗号分隔，子串匹配）；命中即回退结构化摘要。
     output_guard_banned_phrases: str = "根因准确率,置信度,已确认根因是,根因就是"

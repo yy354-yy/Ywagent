@@ -18,7 +18,6 @@ from neo4j import GraphDatabase
 from sqlalchemy import text
 
 from backend.core.infrastructure.neo4j.adapter import GraphAdapter, reset_driver_singleton
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.incident.models import Incident
 from backend.core.modules.topology.service import TopologyService
 from backend.shared.common.errors import ApiError
@@ -142,18 +141,16 @@ def _run(fn):
 
 # ---------------------------------------------------------------- 五 Tab 预览
 
-def test_preview_marks_matched_and_new_without_writing() -> None:
+def test_preview_returns_object_ids_without_writing() -> None:
     svc = TopologyService()
     uid = _uid()
-    AssetService().register_asset(
-        "DatabaseInstance", f"TESTGW-db-{uid}", "TESTGW-cmdb",
-        f"TESTGW-dbkey-{uid}", environment="TESTGW", operator=OPERATOR)
 
     preview = svc.preview_yaml(_yaml(uid), operator=OPERATOR)
     summary = preview["summary"]
     assert summary["asset_count"] == 3
-    assert summary["matched_count"] == 1 and summary["new_count"] == 2
-    assert [a["action"] for a in preview["assets"]].count("REUSE") == 1
+    assert "matched_count" not in summary and "new_count" not in summary
+    assert all(isinstance(a["object_id"], int) and a["object_id"] > 0
+               for a in preview["assets"])
     assert preview["ready_to_build"] is True
 
     bad = _yaml(_uid()).replace("type: DEPLOYED_ON", "type: NOT_A_RELATION")

@@ -30,7 +30,7 @@ from backend.core.modules.alert.models import AlertSource
 from backend.core.modules.alert.service import AlertService
 from backend.core.modules.diagnosis.orchestrator import execute_job
 from backend.core.modules.diagnosis.service import DiagnosisService
-from backend.core.modules.ticket.service import register_ticket_outbox_port
+from backend.core.modules.notification.http_port import register_notify_outbox_port
 from backend.core.workers.tasks.episode import episode_merge, episode_recovery_confirm_scan
 from backend.core.workers.tasks.lease_recover import recover_lost_leases
 from backend.shared.common.errors import ApiError
@@ -66,10 +66,10 @@ _active_builds: list[list[int]] = []
 
 
 @pytest.fixture(autouse=True)
-def _ticket_outbox_port():
-    register_ticket_outbox_port()
+def _notify_outbox_port():
+    register_notify_outbox_port()
     yield
-    register_ticket_outbox_port()
+    register_notify_outbox_port()
 
 
 @pytest.fixture
@@ -225,11 +225,10 @@ def test_s2_db_anchor_plus_three_symptoms(db):
 
     run = _diagnose(db, env, iid)
     assert run["status"] == "SUCCEEDED" and run["status_verdict"] == "SUSPECTED"
-    assert run["result"]["intents"][0]["type"] == "create_ticket"
+    # M4-55：工单下线，规则动作改为 notify；无启用渠道时安全跳过并留痕
+    assert run["result"]["intents"][0]["type"] == "notify"
+    assert len(run["result"]["intents"]) == 1
     db.commit()
-    assert db.execute(text(
-        "SELECT count(*) FROM work_order WHERE incident_id = :i AND purpose = 'CREATE'"),
-        {"i": iid}).scalar() == 1  # 同一事件仅一张主单
 
 
 # ---------------------------------------------------------------------------
@@ -283,10 +282,8 @@ def test_s3_duplicate_delivery_10_concurrent(db, sessionmaker_):
     iid = eps[0]["incident_id"]
     run = _diagnose(db, env, iid)
     db.commit()
-    assert run["result"]["intents"][0].get("ticket", {}).get("created") is True
-    assert db.execute(text(
-        "SELECT count(*) FROM work_order WHERE incident_id = :i AND purpose = 'CREATE'"),
-        {"i": iid}).scalar() == 1  # 同一事件至同一目的端仅一张主单
+    assert run["result"]["intents"][0]["result"]["status"] == "SKIPPED"  # 无渠道则安全跳过
+    assert len(run["result"]["intents"]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -454,11 +451,9 @@ def test_s6a_no_model_gateway_dependency(db, monkeypatch):
     iid = _episodes(db, env["source"].source_id)[0]["incident_id"]
     run = _diagnose(db, env, iid)  # 规则路径：诊断不依赖 LLM 仍完成
     assert run["status"] == "SUCCEEDED" and run["status_verdict"] == "SUSPECTED"
-    assert run["result"]["intents"][0]["type"] == "create_ticket"
+    assert run["result"]["intents"][0]["type"] == "notify"
+    assert len(run["result"]["intents"]) == 1  # 模型故障不阻断规则处置
     db.commit()
-    assert db.execute(text(
-        "SELECT count(*) FROM work_order WHERE incident_id = :i AND purpose = 'CREATE'"),
-        {"i": iid}).scalar() == 1  # 模型故障不阻断规则建单
 
 
 def test_s6b_graph_unavailable_topology_missing(db, monkeypatch):

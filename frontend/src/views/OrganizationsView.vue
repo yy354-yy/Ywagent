@@ -5,6 +5,8 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import { COMMON_STATUS_LABELS, labelOf } from '@/utils/labels'
@@ -150,8 +152,7 @@ async function remove(row: AdminRow): Promise<void> {
       <div>
         <p class="page-kicker">系统配置 · 组织树</p>
         <h1 class="page-title">组织管理</h1>
-        <p class="page-desc">维护组织树、层级与成员归属；组织深度上限 8 层。</p>
-      </div>
+              </div>
       <div class="head-actions">
         <BaseButton @click="load">刷新</BaseButton>
         <BaseButton type="primary" @click="beginCreate()">新建根组织</BaseButton>
@@ -177,7 +178,11 @@ async function remove(row: AdminRow): Promise<void> {
         <span class="ops">
           <BaseButton @click.stop="beginCreate(row as AdminRow)">新增子组织</BaseButton>
           <BaseButton @click.stop="beginEdit(row as AdminRow)">编辑</BaseButton>
-          <BaseButton type="danger" @click.stop="remove(row as AdminRow)">删除</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '删除', danger: true, onClick: () => remove(row as AdminRow) },
+            ]"
+          />
         </span>
       </template>
     </BaseTable>
@@ -207,13 +212,15 @@ async function remove(row: AdminRow): Promise<void> {
               :disabled="!!editing"
             />
           </div>
-          <label v-if="editing" class="select-field">
+          <div v-if="editing" class="switch-field">
             <span>状态</span>
-            <select v-model="form.status">
-              <option value="ACTIVE">启用</option>
-              <option value="DISABLED">停用</option>
-            </select>
-          </label>
+            <BaseSwitch
+              :model-value="form.status === 'ACTIVE'"
+              label="组织启用状态"
+              @change="(v: boolean) => (form.status = v ? 'ACTIVE' : 'DISABLED')"
+            />
+            <em>{{ form.status === 'ACTIVE' ? '启用' : '停用' }}</em>
+          </div>
         </section>
         <p class="hint">组织编码与上级组织创建后不可修改，避免破坏物化路径与既有数据范围。</p>
       </div>
@@ -238,11 +245,12 @@ async function remove(row: AdminRow): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 13px 14px;
-  border-radius: 13px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.022);
+  padding: 0 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
 }
+.form-sec:last-of-type { padding-bottom: 0; border-bottom: 0; }
 .fs-title { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--txt-3); }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .select-field { display: flex; flex-direction: column; gap: 5px; }

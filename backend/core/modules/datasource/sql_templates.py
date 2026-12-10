@@ -94,11 +94,6 @@ def validate_template_sql(sql_text: str) -> list[str]:
     return template_placeholders(sql_text)
 
 
-def _normalized_table(schema: str | None, name: str) -> str:
-    return f"{str(schema).strip().lower()}.{str(name).strip().lower()}" \
-        if schema else str(name).strip().lower()
-
-
 def _blocked_sets(blocked_tables: list[str] | tuple[str, ...] | None) -> tuple[set[str], set[str]]:
     blocked = {
         str(item).strip().lower() for item in (blocked_tables or [])

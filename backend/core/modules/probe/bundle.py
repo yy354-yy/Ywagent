@@ -86,19 +86,6 @@ def resolve_artifact(arch: str) -> tuple[str, Path]:
     })
 
 
-def require_binary(arch: str) -> Path:
-    """仅要求原生二进制（构建原生包时用；普通打包请用 resolve_artifact）。"""
-    path = binary_path(arch)
-    if not path.is_file():
-        raise ApiError("COMMON-0422", details={
-            "reason": "probe_binary_missing", "arch": arch,
-            "expected": str(path),
-            "hint": "在 Linux 构建机执行 bash scripts/build_probe.sh，"
-                    "或改用 python scripts/build_probe_runtime.py 生成便携运行时包",
-        })
-    return path
-
-
 def _probe_yaml(spec: BundleSpec) -> str:
     scheme = "http" if spec.platform_base_url.startswith("http://") else "https"
     allow_insecure = "true" if scheme == "http" else "false"

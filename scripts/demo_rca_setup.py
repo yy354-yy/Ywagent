@@ -89,7 +89,6 @@ save = httpx.put(f"{BASE}/api/v1/assistant/config", headers=H, timeout=60, json=
     "name": cfg.get("name"),
     "capability_routes": cfg.get("capabilityRoutes") or cfg.get("capability_routes") or {},
     "knowledge_set_ids": new_ks,
-    "asset_scope_id": cfg.get("assetScopeId") or cfg.get("asset_scope_id") or None,
     "rule_set_id": cfg.get("ruleSetId") or cfg.get("rule_set_id") or None,
     "tool_set_id": cfg.get("toolSetId") or cfg.get("tool_set_id") or None,
     "tool_enabled": tools,

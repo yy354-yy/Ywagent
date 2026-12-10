@@ -5,6 +5,8 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import Odometer from '@/components/instruments/Odometer.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
@@ -19,6 +21,7 @@ import {
   deleteModelProvider,
   deleteModelRoute,
   fetchModelConfigs,
+  fetchModelCapabilitySpecs,
   fetchModelProviders,
   fetchModelQuotas,
   fetchModelRoutes,
@@ -31,11 +34,13 @@ import {
   updateModelQuota,
   updateModelRoute,
   type AdminRow,
+  type ModelCapabilityField,
+  type ModelCapabilitySpec,
   type ProviderModelDto,
 } from '@/api/endpoints'
 import type { ModelUsageDto } from '@/api/types'
 
-type Capability = 'CHAT' | 'EMBEDDING' | 'RERANK' | 'OCR'
+type Capability = 'CHAT' | 'EMBEDDING' | 'RERANK' | 'OCR' | 'OTHER'
 
 const toast = useToastStore()
 
@@ -44,20 +49,24 @@ const providers = ref<AdminRow[]>([])
 const configs = ref<AdminRow[]>([])
 const routes = ref<AdminRow[]>([])
 const quotas = ref<AdminRow[]>([])
+const capabilitySpecs = ref<ModelCapabilitySpec[]>([])
 const loading = ref(false)
+const toggling = ref('')
 const error = ref('')
 
 const capabilityOptions: { value: Capability; label: string }[] = [
-  { value: 'CHAT', label: '对话 CHAT' },
-  { value: 'EMBEDDING', label: '向量 EMBEDDING' },
-  { value: 'RERANK', label: '重排 RERANK' },
-  { value: 'OCR', label: '识别 OCR（MinerU / PaddleOCR）' },
+  { value: 'CHAT', label: '对话大模型' },
+  { value: 'EMBEDDING', label: '向量模型' },
+  { value: 'RERANK', label: '重排模型' },
+  { value: 'OCR', label: '文档识别 OCR' },
+  { value: 'OTHER', label: '其他模型' },
 ]
 const capabilityPlaceholder: Record<Capability, string> = {
   CHAT: '如：gpt-4o-mini / qwen-plus / deepseek-chat',
   EMBEDDING: '如：text-embedding-v3 / bge-m3',
   RERANK: '如：bge-reranker-v2-m3 / qwen3-rerank',
-  OCR: '如：mineru / paddleocr / pp-ocr-v4',
+  OCR: '如：mineru / mineru-vlm / paddleocr',
+  OTHER: '如：whisper-1 / wanx-v1（仅登记）',
 }
 const capLabel = (value: unknown) =>
   capabilityOptions.find((x) => x.value === String(value))?.label ?? String(value ?? '—')
@@ -71,11 +80,10 @@ const providerColumns: TableColumn[] = [
   { key: 'actions', title: '操作', width: '230px' },
 ]
 const configColumns: TableColumn[] = [
-  { key: 'capability', title: '能力', width: '150px' },
+  { key: 'capability', title: '模型类型', width: '140px' },
   { key: 'modelName', title: '模型', width: '200px', mono: true },
-  { key: 'provider', title: '供应商', width: '160px' },
-  { key: 'maxTokens', title: 'max_tokens', width: '110px', mono: true },
-  { key: 'temperature', title: 'temperature', width: '110px', mono: true },
+  { key: 'provider', title: '供应商', width: '150px' },
+  { key: 'paramSummary', title: '关键参数', width: '240px' },
   { key: 'enabled', title: '状态', width: '90px' },
   { key: 'actions', title: '操作', width: '170px' },
 ]
@@ -113,16 +121,18 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const [p, c, r, q] = await Promise.all([
+    const [p, c, r, q, s] = await Promise.all([
       fetchModelProviders(),
       fetchModelConfigs(),
       fetchModelRoutes(),
       fetchModelQuotas(),
+      fetchModelCapabilitySpecs().catch(() => [] as ModelCapabilitySpec[]),
     ])
     providers.value = p
     configs.value = c
     routes.value = r
     quotas.value = q
+    capabilitySpecs.value = s
   } catch (e) {
     error.value = message(e, '模型配置加载失败')
   } finally {
@@ -286,13 +296,17 @@ async function runProviderTest(): Promise<void> {
   }
 }
 
-async function toggleProvider(row: AdminRow): Promise<void> {
+async function toggleProvider(row: AdminRow, next = !Boolean(row.enabled)): Promise<void> {
+  const key = `provider:${String(row.providerId)}`
+  toggling.value = key
   try {
-    await updateModelProvider(num(row.providerId), { enabled: !Boolean(row.enabled) })
-    toast.success(`供应商已${row.enabled ? '停用' : '启用'}`)
+    await updateModelProvider(num(row.providerId), { enabled: next })
+    toast.success(`供应商已${next ? '启用' : '停用'}`)
     await load()
   } catch (e) {
     toast.error(message(e, '更新失败'))
+  } finally {
+    if (toggling.value === key) toggling.value = ''
   }
 }
 
@@ -323,11 +337,150 @@ const configForm = reactive({
   priority: '100',
 })
 
+/* 能力规格驱动的表单（M4-43）：字段来自 /model-capability-specs，
+   不再让 OCR / 向量模型显示 max_tokens、temperature 这类无关项。 */
+const configParams = ref<Record<string, string | boolean>>({})
+const specOf = (cap: Capability): ModelCapabilitySpec | undefined =>
+  capabilitySpecs.value.find((s) => s.capability === cap)
+const specFields = computed<ModelCapabilityField[]>(
+  () => specOf(configForm.capability)?.params ?? [],
+)
+const usesColumn = (key: 'max_tokens' | 'temperature'): boolean =>
+  Boolean(specOf(configForm.capability)?.columns.includes(key))
+const capabilityHint = computed(() => specOf(configForm.capability)?.hint ?? '')
+/** 只有这三类模型才可能有 /models 候选清单；OCR 与「其他」供应商本就不提供清单 */
+const listApplicable = computed<boolean>(() =>
+  ['CHAT', 'EMBEDDING', 'RERANK'].includes(configForm.capability))
+const capabilityCards = computed<ModelCapabilitySpec[]>(() => capabilitySpecs.value.length
+  ? capabilitySpecs.value
+  : capabilityOptions.map((o) => ({
+      capability: o.value,
+      label: o.label,
+      glyph: o.value.slice(0, 3),
+      tagline: '',
+      columns: [],
+      params: [],
+      hint: '',
+    })))
+
+/** 能力字段在「前端 camel / 后端 snake」边界上的键名转换 */
+function camelKey(key: string): string {
+  return key.replace(/_([a-z0-9])/g, (_m, ch: string) => ch.toUpperCase())
+}
+
+function resetParams(cap: Capability, source?: Record<string, unknown> | null): void {
+  const next: Record<string, string | boolean> = {}
+  for (const field of specOf(cap)?.params ?? []) {
+    // 客户端把响应体统一转成 camelCase（model_version → modelVersion），
+    // 这里两种写法都认，避免编辑时参数看起来是空的。
+    const raw = source ? (source[camelKey(field.key)] ?? source[field.key]) : undefined
+    if (field.type === 'bool') {
+      next[field.key] = raw == null ? Boolean(field.default ?? false) : Boolean(raw)
+    } else if (field.type === 'enum') {
+      next[field.key] = raw == null
+        ? String(field.default ?? field.options?.[0]?.value ?? '')
+        : String(raw)
+    } else {
+      next[field.key] = raw == null ? '' : String(raw)
+    }
+  }
+  configParams.value = next
+}
+
+function pickCapability(cap: Capability): void {
+  const changed = configForm.capability !== cap
+  configForm.capability = cap
+  resetParams(cap)
+  // 换类型时清空模型名：CHAT 的 qwen-flash 留在 OCR 里没有意义，也容易误保存
+  if (changed) configForm.modelName = ''
+  // 新建时优先落到「已有该类型模型」的供应商（如 OCR → MinerU），
+  // 但仍保留用户当前已选供应商：只有它没有该类型模型时才自动切换。
+  if (!configTarget.value) {
+    const current = configForm.providerId
+    const hasCurrent = configs.value.some(
+      (c) => String(c.capability) === cap && String(c.providerId ?? '') === current,
+    )
+    if (!hasCurrent) {
+      const owner = configs.value.find(
+        (c) => String(c.capability) === cap && c.providerId != null,
+      )
+      if (owner) configForm.providerId = String(owner.providerId)
+    }
+  }
+  onCapabilityChange()
+}
+
+function onParamToggle(key: string, event: Event): void {
+  configParams.value[key] = (event.target as HTMLInputElement).checked
+}
+
+function onParamInput(key: string, event: Event): void {
+  configParams.value[key] = (event.target as HTMLInputElement | HTMLSelectElement).value
+}
+
+/** 按规格收集参数：空值不提交（等价「使用默认」），数值型转 number。
+ *  键用 camelCase——api/client 会在请求前统一转回 snake_case。 */
+function collectParams(): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const field of specFields.value) {
+    const raw = configParams.value[field.key]
+    const key = camelKey(field.key)
+    if (field.type === 'bool') {
+      out[key] = Boolean(raw)
+      continue
+    }
+    const text = String(raw ?? '').trim()
+    if (!text) continue
+    out[key] = field.type === 'int' || field.type === 'float'
+      ? Number(text)
+      : text
+  }
+  return out
+}
+
+function paramSummary(row: AdminRow): string {
+  const cap = String(row.capability ?? '') as Capability
+  const spec = specOf(cap)
+  const parts: string[] = []
+  // 规格未加载时（接口异常）退回历史列展示，避免整列空白
+  if ((!spec || spec.columns.includes('max_tokens')) && row.maxTokens != null) {
+    parts.push(`max_tokens ${String(row.maxTokens)}`)
+  }
+  if ((!spec || spec.columns.includes('temperature')) && row.temperature != null) {
+    parts.push(`温度 ${String(row.temperature)}`)
+  }
+  const stored = (row.params ?? {}) as Record<string, unknown>
+  for (const field of spec?.params ?? []) {
+    const value = stored[camelKey(field.key)] ?? stored[field.key]
+    if (field.type === 'bool') {
+      if (value !== undefined) parts.push(`${field.label}${value ? ' 开' : ' 关'}`)
+      continue
+    }
+    if (value === undefined || value === null || value === '') continue
+    if (field.type === 'enum') {
+      const opt = field.options?.find((o) => o.value === String(value))
+      parts.push(opt ? opt.label.split('（')[0] : String(value))
+    } else {
+      parts.push(`${field.label} ${String(value)}`)
+    }
+  }
+  if (!parts.length) {
+    if (cap === 'EMBEDDING') return '维度自动识别'
+    if (cap === 'OTHER') return '仅登记'
+    if (cap === 'OCR') return '默认 vlm · 公式/表格开'
+    if (cap === 'RERANK') return 'top_n 由调用方决定'
+    if (cap === 'CHAT') return 'max_tokens / 温度 走平台默认'
+    return '—'
+  }
+  return parts.join(' · ')
+}
+
 function openConfig(row?: AdminRow): void {
   configTarget.value = row ?? null
+  const cap = String(row?.capability ?? 'CHAT') as Capability
   Object.assign(configForm, row ? {
     providerId: String(row.providerId ?? ''),
-    capability: String(row.capability ?? 'CHAT') as Capability,
+    capability: cap,
     modelName: String(row.modelName ?? ''),
     maxTokens: row.maxTokens == null ? '' : String(row.maxTokens),
     temperature: row.temperature == null ? '' : String(row.temperature),
@@ -346,6 +499,8 @@ function openConfig(row?: AdminRow): void {
     routeKey: '',
     priority: '100',
   })
+  // 编辑时回填该能力已保存的专属参数；新建时用规格默认值（如 OCR 默认 vlm）
+  resetParams(cap, row ? (row.params as Record<string, unknown> | null) : null)
   resetRemoteModels()
   configOpen.value = true
   // 新建时自动探测一次，避免用户不知道可以拉取；失败不影响手填
@@ -366,16 +521,26 @@ function resetRemoteModels(): void {
   remoteUnknown.value = 0
 }
 
-/** 切换供应商：清空旧清单并重新拉取（失败只提示，不阻塞手填） */
+/** 候选按「模型名称」输入内容过滤（输入即筛选），最多渲染 300 条，避免上千模型时卡顿 */
+const visibleRemoteModels = computed<ProviderModelDto[]>(() => {
+  const q = configForm.modelName.trim().toLowerCase()
+  const list = q
+    ? remoteModels.value.filter((m) => String(m.id).toLowerCase().includes(q))
+    : remoteModels.value
+  return list.slice(0, 300)
+})
+
+/**
+ * 切换供应商 / 能力：只清空旧清单，不自动探测。
+ * 自动探测会在 MinerU、PaddleOCR 等不实现 /models 的供应商上直接报 404，误导用户以为配置错了；
+ * 是否拉取由用户点「从供应商获取模型列表」决定，手动填写始终可用。
+ */
 function onProviderChange(): void {
   resetRemoteModels()
-  if (configForm.providerId) void loadRemoteModels()
 }
 
-/** 切换能力：清空旧清单，只拉取该能力的候选模型 */
 function onCapabilityChange(): void {
   resetRemoteModels()
-  if (configForm.providerId) void loadRemoteModels()
 }
 
 async function loadRemoteModels(): Promise<void> {
@@ -391,11 +556,15 @@ async function loadRemoteModels(): Promise<void> {
     const capability = configForm.capability
     const result = await fetchProviderModels(providerId, capability)
     remoteUnknown.value = result.unknownCount
+    // 404/405 说明该供应商没有 /models 端点（MinerU、PaddleOCR 常见），不是配置错误
+    const noEndpoint = !result.ok && /(^|\D)40[45](\D|$)/.test(result.detail)
     remoteDetail.value = result.ok
       ? `已按「${capLabel(capability)}」筛选 ${result.count} 个（供应商共 ${result.total} 个，${result.latencyMs}ms）`
-      : `探测失败：${result.detail}`
+      : (noEndpoint ? '' : `探测失败：${result.detail}`)
     if (!result.ok) {
-      remoteError.value = '供应商不可达或拒绝访问，可手动填写模型名称'
+      remoteError.value = noEndpoint
+        ? '该供应商不提供模型清单接口（/models 未实现），直接手填模型名即可'
+        : '供应商不可达或拒绝访问，可手动填写模型名称'
       return
     }
     remoteModels.value = result.models
@@ -411,8 +580,7 @@ async function loadRemoteModels(): Promise<void> {
   }
 }
 
-async function saveConfig(): Promise<void> {
-  if (!configForm.providerId) {
+async function saveConfig(): Promise<void> {  if (!configForm.providerId) {
     toast.error('请先在「供应商」页签创建供应商')
     return
   }
@@ -420,9 +588,21 @@ async function saveConfig(): Promise<void> {
     toast.error('请填写模型名称')
     return
   }
-  const maxTokens = configForm.maxTokens.trim() ? Number(configForm.maxTokens) : null
-  const temperature = configForm.temperature.trim() === ''
-    ? null : Number(configForm.temperature)
+  // 数值型参数前端先校验，避免把 NaN 提交到后端才报错
+  for (const field of specFields.value) {
+    if (field.type !== 'int' && field.type !== 'float') continue
+    const text = String(configParams.value[field.key] ?? '').trim()
+    if (!text) continue
+    if (!Number.isFinite(Number(text))) {
+      toast.error(`「${field.label}」需填写数字`)
+      return
+    }
+  }
+  const maxTokens = usesColumn('max_tokens') && configForm.maxTokens.trim()
+    ? Number(configForm.maxTokens) : null
+  const temperature = usesColumn('temperature') && configForm.temperature.trim() !== ''
+    ? Number(configForm.temperature) : null
+  const params = collectParams()
   configSaving.value = true
   try {
     if (configTarget.value) {
@@ -442,6 +622,9 @@ async function saveConfig(): Promise<void> {
       }
       const oldTemp = target.temperature == null ? null : Number(target.temperature)
       if (temperature !== oldTemp) patch.temperature = temperature
+      if (JSON.stringify(params) !== JSON.stringify(target.params ?? {})) {
+        patch.params = params
+      }
       if ((configForm.enabled === 'true') !== Boolean(target.enabled)) {
         patch.enabled = configForm.enabled === 'true'
       }
@@ -458,6 +641,7 @@ async function saveConfig(): Promise<void> {
         modelName: configForm.modelName.trim(),
         maxTokens,
         temperature,
+        params: Object.keys(params).length ? params : null,
         enabled: configForm.enabled === 'true',
         makeDefaultRoute: configForm.makeDefaultRoute,
         routeKey: configForm.makeDefaultRoute ? (configForm.routeKey.trim() || null) : null,
@@ -476,13 +660,17 @@ async function saveConfig(): Promise<void> {
   }
 }
 
-async function toggleConfig(row: AdminRow): Promise<void> {
+async function toggleConfig(row: AdminRow, next = !Boolean(row.enabled)): Promise<void> {
+  const key = `config:${String(row.configId)}`
+  toggling.value = key
   try {
-    await updateModelConfig(num(row.configId), { enabled: !Boolean(row.enabled) })
-    toast.success(`模型已${row.enabled ? '停用' : '启用'}`)
+    await updateModelConfig(num(row.configId), { enabled: next })
+    toast.success(`模型已${next ? '启用' : '停用'}`)
     await load()
   } catch (e) {
     toast.error(message(e, '更新失败'))
+  } finally {
+    if (toggling.value === key) toggling.value = ''
   }
 }
 
@@ -593,13 +781,17 @@ async function saveRoute(): Promise<void> {
   }
 }
 
-async function toggleRoute(row: AdminRow): Promise<void> {
+async function toggleRoute(row: AdminRow, next = !Boolean(row.enabled)): Promise<void> {
+  const key = `route:${String(row.routeId)}`
+  toggling.value = key
   try {
-    await updateModelRoute(num(row.routeId), { enabled: !Boolean(row.enabled) })
-    toast.success(`路由已${row.enabled ? '停用' : '启用'}`)
+    await updateModelRoute(num(row.routeId), { enabled: next })
+    toast.success(`路由已${next ? '启用' : '停用'}`)
     await load()
   } catch (e) {
     toast.error(message(e, '更新失败'))
+  } finally {
+    if (toggling.value === key) toggling.value = ''
   }
 }
 
@@ -684,16 +876,20 @@ async function saveQuota(): Promise<void> {
   }
 }
 
-async function toggleQuota(row: AdminRow): Promise<void> {
+async function toggleQuota(row: AdminRow, next = !Boolean(row.enabled)): Promise<void> {
+  const key = `quota:${String(row.quotaId)}`
+  toggling.value = key
   try {
     await updateModelQuota(num(row.quotaId), {
-      enabled: !Boolean(row.enabled),
+      enabled: next,
       expectedRevision: num(row.revision) || 1,
     })
-    toast.success(`配额已${row.enabled ? '停用' : '启用'}`)
+    toast.success(`配额已${next ? '启用' : '停用'}`)
     await load()
   } catch (e) {
     toast.error(message(e, '更新失败'))
+  } finally {
+    if (toggling.value === key) toggling.value = ''
   }
 }
 </script>
@@ -704,8 +900,7 @@ async function toggleQuota(row: AdminRow): Promise<void> {
       <div>
         <p class="page-kicker">系统配置 · 模型与路由</p>
         <h1 class="page-title">模型配置</h1>
-        <p class="page-desc">登记供应商与模型（对话 / 向量 / 重排 / OCR），再维护能力路由、回退链与调用配额；对话、向量化与扫描件识别都走真实网关。</p>
-      </div>
+              </div>
       <div class="head-actions">
         <BaseButton v-if="tab === 'providers'" type="primary" @click="openProvider()">新建供应商</BaseButton>
         <BaseButton v-else-if="tab === 'configs'" type="primary" @click="openConfig()">新建模型</BaseButton>
@@ -716,19 +911,19 @@ async function toggleQuota(row: AdminRow): Promise<void> {
     </header>
 
     <div class="stats">
-      <div class="metric m-surface">
+      <div class="metric">
         <span class="metric-label">模型供应商</span>
         <span class="metric-figure"><Odometer :value="providers.length" /></span>
       </div>
-      <div class="metric m-surface">
+      <div class="metric">
         <span class="metric-label">模型配置</span>
         <span class="metric-figure"><Odometer :value="configs.length" /></span>
       </div>
-      <div class="metric m-surface">
+      <div class="metric">
         <span class="metric-label">能力路由</span>
         <span class="metric-figure"><Odometer :value="routes.length" /></span>
       </div>
-      <div class="metric m-surface">
+      <div class="metric">
         <span class="metric-label">配额主体</span>
         <span class="metric-figure"><Odometer :value="quotas.length" /></span>
       </div>
@@ -753,14 +948,26 @@ async function toggleQuota(row: AdminRow): Promise<void> {
       <template #cell-apiKeySet="{ value }">
         <StatusTag :tone="value ? 'ok' : 'neutral'" :text="value ? '已设置' : '未设置'" />
       </template>
-      <template #cell-enabled="{ value }">
-        <StatusTag :tone="value ? 'ok' : 'neutral'" :text="value ? '启用' : '停用'" />
+      <template #cell-enabled="{ row }">
+        <span class="toggle-cell" :class="{ 'is-off': !(row as AdminRow).enabled }">
+          <BaseSwitch
+            size="sm"
+            :model-value="Boolean((row as AdminRow).enabled)"
+            :loading="toggling === `provider:${String((row as AdminRow).providerId)}`"
+            :label="`供应商 ${String((row as AdminRow).name ?? '')} 启用状态`"
+            @change="(v: boolean) => toggleProvider(row as AdminRow, v)"
+          />
+          <span>{{ (row as AdminRow).enabled ? '启用' : '停用' }}</span>
+        </span>
       </template>
       <template #cell-actions="{ row }">
         <div class="actions">
           <BaseButton @click="openProvider(row as AdminRow)">编辑</BaseButton>
-          <BaseButton @click="toggleProvider(row as AdminRow)">{{ (row as AdminRow).enabled ? '停用' : '启用' }}</BaseButton>
-          <BaseButton @click="removeProvider(row as AdminRow)">删除</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '删除', danger: true, onClick: () => removeProvider(row as AdminRow) },
+            ]"
+          />
         </div>
       </template>
       <template #empty>
@@ -777,16 +984,29 @@ async function toggleQuota(row: AdminRow): Promise<void> {
     >
       <template #cell-capability="{ value }">{{ capLabel(value) }}</template>
       <template #cell-provider="{ value }">{{ value || '—' }}</template>
-      <template #cell-maxTokens="{ value }">{{ value ?? '默认' }}</template>
-      <template #cell-temperature="{ value }">{{ value ?? '默认' }}</template>
-      <template #cell-enabled="{ value }">
-        <StatusTag :tone="value ? 'ok' : 'neutral'" :text="value ? '启用' : '停用'" />
+      <template #cell-paramSummary="{ row }">
+        <span class="param-summary">{{ paramSummary(row as AdminRow) }}</span>
+      </template>
+      <template #cell-enabled="{ row }">
+        <span class="toggle-cell" :class="{ 'is-off': !(row as AdminRow).enabled }">
+          <BaseSwitch
+            size="sm"
+            :model-value="Boolean((row as AdminRow).enabled)"
+            :loading="toggling === `config:${String((row as AdminRow).configId)}`"
+            :label="`模型 ${String((row as AdminRow).modelName ?? '')} 启用状态`"
+            @change="(v: boolean) => toggleConfig(row as AdminRow, v)"
+          />
+          <span>{{ (row as AdminRow).enabled ? '启用' : '停用' }}</span>
+        </span>
       </template>
       <template #cell-actions="{ row }">
         <div class="actions">
           <BaseButton @click="openConfig(row as AdminRow)">编辑</BaseButton>
-          <BaseButton @click="toggleConfig(row as AdminRow)">{{ (row as AdminRow).enabled ? '停用' : '启用' }}</BaseButton>
-          <BaseButton @click="removeConfig(row as AdminRow)">删除</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '删除', danger: true, onClick: () => removeConfig(row as AdminRow) },
+            ]"
+          />
         </div>
       </template>
       <template #empty>
@@ -804,14 +1024,26 @@ async function toggleQuota(row: AdminRow): Promise<void> {
       <template #cell-routeKey="{ value }">{{ value || '平台默认' }}</template>
       <template #cell-provider="{ value }">{{ value || '—' }}</template>
       <template #cell-modelName="{ value }">{{ value || '—' }}</template>
-      <template #cell-enabled="{ value }">
-        <StatusTag :tone="value ? 'ok' : 'neutral'" :text="value ? '启用' : '停用'" />
+      <template #cell-enabled="{ row }">
+        <span class="toggle-cell" :class="{ 'is-off': !(row as AdminRow).enabled }">
+          <BaseSwitch
+            size="sm"
+            :model-value="Boolean((row as AdminRow).enabled)"
+            :loading="toggling === `route:${String((row as AdminRow).routeId)}`"
+            :label="`路由 ${String((row as AdminRow).routeKey || '平台默认')} 启用状态`"
+            @change="(v: boolean) => toggleRoute(row as AdminRow, v)"
+          />
+          <span>{{ (row as AdminRow).enabled ? '启用' : '停用' }}</span>
+        </span>
       </template>
       <template #cell-actions="{ row }">
         <div class="actions">
           <BaseButton @click="openRoute(row as AdminRow)">编辑</BaseButton>
-          <BaseButton @click="toggleRoute(row as AdminRow)">{{ (row as AdminRow).enabled ? '停用' : '启用' }}</BaseButton>
-          <BaseButton @click="removeRoute(row as AdminRow)">删除</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '删除', danger: true, onClick: () => removeRoute(row as AdminRow) },
+            ]"
+          />
         </div>
       </template>
       <template #empty>
@@ -826,14 +1058,22 @@ async function toggleQuota(row: AdminRow): Promise<void> {
       :loading="loading"
       row-key="quotaId"
     >
-      <template #cell-enabled="{ value }">
-        <StatusTag :tone="value ? 'ok' : 'neutral'" :text="value ? '启用' : '停用'" />
+      <template #cell-enabled="{ row }">
+        <span class="toggle-cell" :class="{ 'is-off': !(row as AdminRow).enabled }">
+          <BaseSwitch
+            size="sm"
+            :model-value="Boolean((row as AdminRow).enabled)"
+            :loading="toggling === `quota:${String((row as AdminRow).quotaId)}`"
+            :label="`配额 ${String((row as AdminRow).subjectRef ?? '')} 启用状态`"
+            @change="(v: boolean) => toggleQuota(row as AdminRow, v)"
+          />
+          <span>{{ (row as AdminRow).enabled ? '启用' : '停用' }}</span>
+        </span>
       </template>
       <template #cell-alertThresholdPct="{ value }">{{ value }}%</template>
       <template #cell-actions="{ row }">
         <div class="actions">
           <BaseButton @click="openQuota(row as AdminRow)">编辑</BaseButton>
-          <BaseButton @click="toggleQuota(row as AdminRow)">{{ (row as AdminRow).enabled ? '停用' : '启用' }}</BaseButton>
         </div>
       </template>
       <template #empty><EmptyState text="暂无调用配额，点击右上角新建" /></template>
@@ -859,8 +1099,7 @@ async function toggleQuota(row: AdminRow): Promise<void> {
         </label>
         <BaseButton type="primary" :loading="usageBusy" @click="runUsage">查询</BaseButton>
       </div>
-      <p class="hint">用量来自 `usage_log`，按主体与时间窗汇总；日 token/QPS 配额由“调用配额”页维护。</p>
-      <p v-if="usageError" class="err" role="alert">{{ usageError }}</p>
+            <p v-if="usageError" class="err" role="alert">{{ usageError }}</p>
       <template v-if="usage">
         <div class="usage-cards">
           <div><span>调用次数</span><strong>{{ usage.calls }}</strong></div>
@@ -880,7 +1119,7 @@ async function toggleQuota(row: AdminRow): Promise<void> {
       <div class="form">
         <BaseInput v-model="providerForm.name" label="供应商名称" placeholder="如：内网 OpenAI 网关 / 智谱 / DeepSeek" />
         <BaseInput v-model="providerForm.baseUrl" label="Base URL（OpenAI 兼容）" placeholder="https://api.example.com/v1" />
-        <p class="hint">平台会请求 <span class="mono">{base_url}/models</span> 做连通性检查；兼容 OpenAI Chat / Embeddings / Rerank 协议。</p>
+        <p class="hint">填服务根地址；兼容 OpenAI 的 Chat / Embeddings / Rerank 协议。</p>
         <BaseInput
           v-model="providerForm.apiKey"
           type="password"
@@ -892,14 +1131,19 @@ async function toggleQuota(row: AdminRow): Promise<void> {
           <input v-model="providerForm.clearApiKey" type="checkbox" />
           <span>清空已保存的密钥</span>
         </label>
-        <label class="field">
+        <div class="switch-field">
           <span>状态</span>
-          <select v-model="providerForm.enabled"><option value="true">启用</option><option value="false">停用</option></select>
-        </label>
+          <BaseSwitch
+            :model-value="providerForm.enabled === 'true'"
+            label="供应商启用状态"
+            @change="(v: boolean) => (providerForm.enabled = v ? 'true' : 'false')"
+          />
+          <em>{{ providerForm.enabled === 'true' ? '启用' : '停用' }}</em>
+        </div>
         <p v-if="providerTestResult" class="test-result" :class="{ ok: providerTestResult.startsWith('连接成功') }">
           {{ providerTestResult }}
         </p>
-        <p class="hint">密钥加密后只进不出，列表仅显示“已设置/未设置”。若网关在内网或回环地址，出站策略可能拒绝（egress_denied），需运维放行。</p>
+        <p class="hint">密钥加密保存，只显示「已设置/未设置」。内网地址若被出站策略拒绝，需先放行。</p>
       </div>
       <template #footer>
         <BaseButton :loading="providerTesting" @click="runProviderTest">测试连通</BaseButton>
@@ -912,6 +1156,26 @@ async function toggleQuota(row: AdminRow): Promise<void> {
     <!-- 模型抽屉 -->
     <BaseDrawer v-model:open="configOpen" :title="configTarget ? '编辑模型配置' : '新建模型配置'" :width="620">
       <div class="form">
+        <div v-if="!configTarget" class="cap-block">
+          <span class="cap-block-label">模型类型</span>
+          <div class="cap-grid">
+            <button
+              v-for="spec in capabilityCards"
+              :key="spec.capability"
+              type="button"
+              class="cap-card"
+              :class="{ active: configForm.capability === spec.capability }"
+              @click="pickCapability(spec.capability)"
+            >
+              <span class="cap-glyph">{{ spec.glyph }}</span>
+              <span class="cap-text">
+                <strong>{{ spec.label }}</strong>
+                <small v-if="spec.tagline">{{ spec.tagline }}</small>
+              </span>
+            </button>
+          </div>
+          <p v-if="capabilityHint" class="hint">{{ capabilityHint }}</p>
+        </div>
         <label class="field">
           <span>供应商</span>
           <select v-model="configForm.providerId" @change="onProviderChange">
@@ -922,52 +1186,110 @@ async function toggleQuota(row: AdminRow): Promise<void> {
           </select>
         </label>
         <p v-if="!providers.length" class="hint warn">还没有供应商，请先在「供应商」页签创建。</p>
-        <label class="field">
-          <span>能力</span>
-          <select v-model="configForm.capability" :disabled="Boolean(configTarget)" @change="onCapabilityChange">
-            <option v-for="c in capabilityOptions" :key="c.value" :value="c.value">{{ c.label }}</option>
-          </select>
-        </label>
+        <div v-if="configTarget" class="field">
+          <span>模型类型</span>
+          <div class="cap-static">{{ capLabel(configForm.capability) }}</div>
+          <p v-if="capabilityHint" class="hint">{{ capabilityHint }}</p>
+        </div>
         <BaseInput
           v-model="configForm.modelName"
           label="模型名称"
           :placeholder="capabilityPlaceholder[configForm.capability]"
-          :list="remoteModels.length ? 'provider-models' : undefined"
         />
-        <datalist v-if="remoteModels.length" id="provider-models">
-          <option v-for="m in remoteModels" :key="m.id" :value="m.id">
-            {{ m.alreadyAdded ? '已添加' : (m.capabilityInferred ? (m.ownedBy && m.ownedBy !== 'system' ? m.ownedBy : '') : '能力未识别，请确认') }}
-          </option>
-        </datalist>
-        <div class="model-fetch">
-          <BaseButton :loading="remoteLoading" :disabled="!configForm.providerId" @click="loadRemoteModels">
-            从供应商获取模型列表
-          </BaseButton>
-          <span v-if="remoteDetail" class="hint">{{ remoteDetail }}</span>
+        <!-- 供应商候选：自绘玻璃列表。原生 datalist 弹层无法跟随深色主题，固定白底 -->
+        <div v-if="visibleRemoteModels.length" class="suggest">
+          <div class="suggest-head">
+            <span>供应商候选 · {{ visibleRemoteModels.length }} 个{{ configForm.modelName.trim() ? '（已按名称筛选）' : '' }}</span>
+            <button type="button" class="suggest-close" @click="resetRemoteModels">收起</button>
+          </div>
+          <div class="suggest-list">
+            <button
+              v-for="m in visibleRemoteModels"
+              :key="m.id"
+              type="button"
+              class="suggest-item"
+              :class="{ active: configForm.modelName === m.id }"
+              @click="configForm.modelName = m.id"
+            >
+              <span class="mono suggest-name">{{ m.id }}</span>
+              <span v-if="m.alreadyAdded" class="suggest-tag ok">已添加</span>
+              <span v-else-if="!m.capabilityInferred" class="suggest-tag warn">能力未识别</span>
+              <span v-else-if="m.ownedBy && m.ownedBy !== 'system'" class="suggest-tag">{{ m.ownedBy }}</span>
+            </button>
+          </div>
         </div>
-        <p v-if="remoteError" class="hint warn">{{ remoteError }}</p>
+        <!-- 只有需要从 /models 候选里挑的对话/向量/重排才显示拉取入口；
+             OCR（MinerU、PaddleOCR）与「其他模型」本来就没有模型清单，不显示，避免噪音 -->
+        <template v-if="listApplicable">
+          <div class="model-fetch">
+            <BaseButton :loading="remoteLoading" :disabled="!configForm.providerId" @click="loadRemoteModels">
+              从供应商获取模型列表
+            </BaseButton>
+            <span v-if="remoteDetail" class="hint">{{ remoteDetail }}</span>
+          </div>
+          <p v-if="remoteError" class="hint warn">{{ remoteError }}</p>
+          <p v-else-if="remoteModels.length" class="hint">
+            仅显示「{{ capLabel(configForm.capability) }}」相关候选；点候选即填入模型名，也可直接手填。
+            带「已添加」表示该供应商下已登记。
+            <template v-if="remoteUnknown">
+              {{ configForm.capability === 'CHAT'
+                ? `另有 ${remoteUnknown} 个无法从名称判断能力的候选已一并列出（标「能力未识别」），请自行确认。`
+                : `另有 ${remoteUnknown} 个能力未识别的模型未列出。` }}
+            </template>
+          </p>
+          <p class="hint">清单可能包含已下线模型，保存前建议先「测试连通」。</p>
+        </template>
         <p v-if="configForm.capability === 'OCR'" class="hint">
           OCR 供应商填服务根地址即可：MinerU 自建服务用 <span class="mono">/file_parse</span>（可整包解析 PDF），
+          <strong>MinerU 官方云 API 填 <span class="mono">https://mineru.net</span>，Token 填到 API Key</strong>
+          （平台自动走 v4 异步：申请上传链接 → 上传 → 轮询 → 取结果），
           PaddleOCR 用 <span class="mono">/ocr</span>（图片识别，PDF 会逐页渲染）。
+          模型名按服务填（如 <span class="mono">mineru-vlm</span>、<span class="mono">paddleocr</span>），
           创建后在「知识加工」策略里加入「OCR 识别」步骤即可用于扫描件。
         </p>
-        <p v-else-if="remoteModels.length" class="hint">
-          仅显示「{{ capLabel(configForm.capability) }}」相关候选；在「模型名称」中输入即可按前缀筛选，带「已添加」表示该供应商下已登记。
-          <template v-if="remoteUnknown">
-            {{ configForm.capability === 'CHAT'
-              ? `另有 ${remoteUnknown} 个无法从名称判断能力的候选已一并列出（标「能力未识别」），请自行确认。`
-              : `另有 ${remoteUnknown} 个能力未识别的模型未列出。` }}
-          </template>
-        </p>
-        <p class="hint">清单来自供应商 <span class="mono">/models</span>，可能仍包含已下线模型；保存前建议先用「供应商 → 测试连通」确认，创建后在对话/知识库中实测一次。</p>
-        <div class="grid">
-          <BaseInput v-model="configForm.maxTokens" label="max_tokens（可选）" placeholder="如 8192" />
-          <BaseInput v-model="configForm.temperature" label="temperature（0 ~ 2，可选）" placeholder="如 0.3" />
+
+        <!-- 该能力才有的参数：对话是 max_tokens/temperature，OCR 是解析版本等 -->
+        <div v-if="usesColumn('max_tokens') || usesColumn('temperature')" class="grid">
+          <BaseInput v-if="usesColumn('max_tokens')" v-model="configForm.maxTokens" label="单次最大输出 max_tokens（可选）" placeholder="如 8192" />
+          <BaseInput v-if="usesColumn('temperature')" v-model="configForm.temperature" label="temperature（0 ~ 2，可选）" placeholder="如 0.3" />
         </div>
-        <label class="field">
+        <template v-for="field in specFields" :key="field.key">
+          <label v-if="field.type === 'enum'" class="field">
+            <span>{{ field.label }}</span>
+            <select :value="String(configParams[field.key] ?? '')" @change="onParamInput(field.key, $event)">
+              <option v-for="opt in field.options ?? []" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+            <em v-if="field.help" class="inline-help">{{ field.help }}</em>
+          </label>
+          <label v-else-if="field.type === 'bool'" class="check">
+            <input
+              type="checkbox"
+              :checked="Boolean(configParams[field.key])"
+              @change="onParamToggle(field.key, $event)"
+            />
+            <span>{{ field.label }}</span>
+            <em v-if="field.help" class="inline-help">{{ field.help }}</em>
+          </label>
+          <label v-else class="field">
+            <span>{{ field.label }}</span>
+            <input
+              class="native-input"
+              :value="String(configParams[field.key] ?? '')"
+              :placeholder="field.placeholder || ''"
+              @input="onParamInput(field.key, $event)"
+            />
+            <em v-if="field.help" class="inline-help">{{ field.help }}</em>
+          </label>
+        </template>
+        <div class="switch-field">
           <span>状态</span>
-          <select v-model="configForm.enabled"><option value="true">启用</option><option value="false">停用</option></select>
-        </label>
+          <BaseSwitch
+            :model-value="configForm.enabled === 'true'"
+            label="模型启用状态"
+            @change="(v: boolean) => (configForm.enabled = v ? 'true' : 'false')"
+          />
+          <em>{{ configForm.enabled === 'true' ? '启用' : '停用' }}</em>
+        </div>
         <template v-if="!configTarget">
           <label class="check">
             <input v-model="configForm.makeDefaultRoute" type="checkbox" />
@@ -1023,10 +1345,15 @@ async function toggleQuota(row: AdminRow): Promise<void> {
           <BaseInput v-if="routeTarget" v-model="routeForm.priority" label="优先级（越大越优先）" />
           <BaseInput v-model="routeForm.quotaRef" label="配额引用（可选）" placeholder="对应配额主体标识" />
         </div>
-        <label class="field">
+        <div class="switch-field">
           <span>路由状态</span>
-          <select v-model="routeForm.enabled"><option value="true">启用</option><option value="false">停用</option></select>
-        </label>
+          <BaseSwitch
+            :model-value="routeForm.enabled === 'true'"
+            label="路由启用状态"
+            @change="(v: boolean) => (routeForm.enabled = v ? 'true' : 'false')"
+          />
+          <em>{{ routeForm.enabled === 'true' ? '启用' : '停用' }}</em>
+        </div>
       </div>
       <template #footer>
         <BaseButton @click="routeOpen = false">取消</BaseButton>
@@ -1058,10 +1385,15 @@ async function toggleQuota(row: AdminRow): Promise<void> {
           <BaseInput v-model="quotaForm.dailyTokenLimit" label="每日 Token 上限（可选）" />
           <BaseInput v-model="quotaForm.alertThresholdPct" label="预警阈值（%）" />
         </div>
-        <label class="field">
+        <div class="switch-field">
           <span>状态</span>
-          <select v-model="quotaForm.enabled"><option value="true">启用</option><option value="false">停用</option></select>
-        </label>
+          <BaseSwitch
+            :model-value="quotaForm.enabled === 'true'"
+            label="配额启用状态"
+            @change="(v: boolean) => (quotaForm.enabled = v ? 'true' : 'false')"
+          />
+          <em>{{ quotaForm.enabled === 'true' ? '启用' : '停用' }}</em>
+        </div>
         <p class="hint">主体创建后不可修改；配额按日自然日累计 token，达到阈值记告警，超过上限拒绝调用。</p>
       </div>
       <template #footer>
@@ -1096,9 +1428,17 @@ async function toggleQuota(row: AdminRow): Promise<void> {
 }
 .ghost-action:hover:not(:disabled) { border-color: var(--line-strong); background: rgba(255, 255, 255, 0.06); color: var(--txt); }
 .ghost-action:disabled { opacity: 0.5; }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 4px; }
-.stats .metric { padding: 13px 15px; border-radius: 13px; }
-.stats .metric-figure { font-size: 26px; }
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 36px;
+  margin-top: 2px;
+  padding: 2px 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.stats .metric { gap: 3px; }
+.stats .metric-label { font-size: 10.5px; letter-spacing: 0.04em; }
+.stats .metric-figure { font-size: 22px; }
 .tabs {
   display: inline-flex;
   align-self: flex-start;
@@ -1130,9 +1470,125 @@ async function toggleQuota(row: AdminRow): Promise<void> {
 .actions { display: flex; gap: 8px; flex-wrap: nowrap; }
 .form { display: flex; flex-direction: column; gap: 16px; }
 .field { display: flex; flex-direction: column; gap: 6px; color: var(--txt-2); font-size: 12px; }
-.field select { height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); color: var(--txt); }
+.field select { height: 32px; padding: 0 30px 0 10px; border: 1px solid var(--line); border-radius: 6px; background-color: var(--panel-2); color: var(--txt); }
 .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .model-fetch { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: -6px; }
+/* 供应商候选列表（替代原生 datalist 白底弹层） */
+.suggest {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  overflow: hidden;
+}
+.suggest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--txt-3);
+  font-size: 11.5px;
+}
+.suggest-close {
+  border: none;
+  background: none;
+  color: var(--acc);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0;
+}
+.suggest-close:hover { text-decoration: underline; }
+.suggest-list { max-height: 190px; overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+.suggest-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--txt-2);
+  text-align: left;
+  cursor: pointer;
+}
+.suggest-item:hover { background: rgba(255, 255, 255, 0.05); color: var(--txt); }
+.suggest-item.active { border-color: var(--acc); color: var(--txt); background: rgba(145, 168, 204, 0.1); }
+.suggest-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.suggest-tag {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--txt-3);
+  font-size: 10.5px;
+}
+.suggest-tag.ok { color: var(--ok, #7acdb0); border-color: rgba(122, 205, 176, 0.4); }
+.suggest-tag.warn { color: var(--warn, #d8b271); border-color: rgba(216, 178, 113, 0.4); }
+/* 能力选择卡（M4-43）：先选模型类型，字段随类型变化 */
+.cap-block { display: flex; flex-direction: column; gap: 8px; }
+.cap-block-label { color: var(--txt-2); font-size: 12px; }
+.cap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+.cap-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--txt-2);
+  cursor: pointer;
+  transition: border-color 180ms var(--ease, ease), background 180ms var(--ease, ease);
+}
+.cap-card:hover { border-color: var(--line-strong); background: rgba(255, 255, 255, 0.05); }
+.cap-card.active {
+  border-color: var(--acc);
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.03));
+  color: var(--txt);
+  box-shadow: var(--edge-strong, none);
+}
+.cap-glyph {
+  flex: none;
+  min-width: 34px;
+  padding: 3px 0;
+  text-align: center;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--acc);
+  font: 9.5px/1.2 var(--font-mono);
+  letter-spacing: 0.06em;
+}
+.cap-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.cap-text strong { font-size: 12.5px; font-weight: 560; color: var(--txt); }
+.cap-text small { color: var(--txt-3); font-size: 11px; line-height: 1.45; }
+.cap-static {
+  padding: 7px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--txt);
+  font-size: 12px;
+}
+.inline-help {
+  color: var(--txt-3);
+  font-size: 11px;
+  font-style: normal;
+  line-height: 1.55;
+}
+.native-input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--txt);
+  font-size: 12px;
+}
+.param-summary { color: var(--txt-2); font-size: 11.5px; line-height: 1.5; }
 .hint { color: var(--txt-3); font-size: 12px; line-height: 1.6; }
 .hint.warn { color: var(--warn, #d19a66); }
 .check { display: flex; align-items: center; gap: 8px; color: var(--txt-2); font-size: 12px; }

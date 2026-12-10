@@ -2,12 +2,13 @@
 /* 知识加工（M4-39）：可维护的清洗 / 语义分段策略
  * 链路：解析 → 清洗（本页策略）→ 语义分段 → 切分 → 向量索引
  * 后端：core/api/v1/knowledge.py + core/modules/knowledge/pipeline.py */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { ApiClientError } from '@/api/client'
 import { useToastStore } from '@/stores/toast'
 import ListPageTemplate from '@/views/templates/ListPageTemplate.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
@@ -42,6 +43,7 @@ const options = ref<CleanStrategyOptionsDto>({
 const loading = ref(false)
 const error = ref('')
 const page = ref(1)
+const statusToggling = ref<number | null>(null)
 
 const activeCount = computed(
   () => strategies.value.filter((s) => s.status === 'ACTIVE').length,
@@ -83,14 +85,6 @@ function fmt(ts?: string | null): string {
   if (Number.isNaN(d.getTime())) return '—'
   const p = (n: number): string => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
-
-function statusLabel(status: string): string {
-  return status === 'ACTIVE' ? '启用' : '停用'
-}
-
-function policyLabel(policy: string): string {
-  return policy === 'FAIL' ? '整篇失败' : '回退继续'
 }
 
 /* ---------- 步骤编辑模型 ---------- */
@@ -179,6 +173,7 @@ const NODE_H = 96
 const selectedKey = ref<number | null>(null)
 const canvasZoom = ref(1)
 const stageRef = ref<HTMLElement | null>(null)
+const canvasWrapRef = ref<HTMLElement | null>(null)
 const positions = reactive<Record<number, { x: number; y: number }>>({})
 const draggingKey = ref<number | null>(null)
 const linking = ref<{ fromKey: number; x: number; y: number } | null>(null)
@@ -197,7 +192,18 @@ function selectStep(step: EditableStep): void {
 }
 
 function zoomBy(delta: number): void {
-  canvasZoom.value = Math.min(1.2, Math.max(0.7, Math.round((canvasZoom.value + delta) * 10) / 10))
+  canvasZoom.value = Math.min(1.4, Math.max(0.4, Math.round((canvasZoom.value + delta) * 10) / 10))
+}
+
+/** 自动适配：按画布可视宽度缩放，保证横向节点一次看全（0.4–1 倍）。 */
+function fitCanvas(): void {
+  const wrap = canvasWrapRef.value
+  if (!wrap) return
+  const available = wrap.clientWidth - 24
+  const stageWidth = stageSize.value.width
+  if (available <= 0 || stageWidth <= 0) return
+  const fit = available / stageWidth
+  canvasZoom.value = Math.min(1, Math.max(0.4, Math.round(fit * 100) / 100))
 }
 
 function pos(step: EditableStep): { x: number; y: number } {
@@ -209,6 +215,7 @@ function layoutNodes(): void {
   draft.steps.forEach((step, index) => {
     positions[step.key] = { x: 32 + index * 264, y: 56 }
   })
+  nextTick(fitCanvas)
 }
 
 /** 连线重排后避免节点重叠：按顺序把后面的节点推到前一个右侧。 */
@@ -337,6 +344,13 @@ function reorderAfter(fromKey: number, targetKey: number): void {
 
 const editorTitle = computed(() => (editingId.value ? '编辑清洗策略' : '新建清洗策略'))
 
+/* 弹窗打开后再量画布宽度：首次渲染时元素还不在 DOM 里，量不到。 */
+watch(editorOpen, async (open) => {
+  if (!open) return
+  await nextTick()
+  fitCanvas()
+})
+
 function resetDraft(): void {
   draft.name = ''
   draft.description = ''
@@ -402,6 +416,7 @@ function addStep(type: string): void {
     ? { x: pos(last).x + 264, y: pos(last).y }
     : { x: 32, y: 56 }
   selectedKey.value = step.key
+  nextTick(fitCanvas)
 }
 
 function removeStep(index: number): void {
@@ -411,6 +426,7 @@ function removeStep(index: number): void {
     selectedKey.value = draft.steps[Math.min(index, draft.steps.length - 1)]?.key ?? null
   }
   resolveOverlaps()
+  nextTick(fitCanvas)
 }
 
 function moveStep(index: number, delta: number): void {
@@ -635,6 +651,25 @@ const deleteOpen = ref(false)
 const deleteTarget = ref<CleanStrategyDto | null>(null)
 const deleting = ref(false)
 
+/** 列表行内启停：开关接管后不再需要进编辑器改状态。 */
+async function toggleStatus(row: CleanStrategyDto, next: boolean): Promise<void> {
+  const key = row.cleanStrategyId
+  statusToggling.value = key
+  try {
+    const updated = await updateCleanStrategy(key, {
+      status: next ? 'ACTIVE' : 'DISABLED',
+      expectedRevision: row.revision,
+    })
+    const index = strategies.value.findIndex((item) => item.cleanStrategyId === key)
+    if (index >= 0) strategies.value[index] = updated
+    toast.success(`策略「${row.name}」已${next ? '启用' : '停用'}`)
+  } catch (e) {
+    toast.error(message(e, '更新策略状态失败'))
+  } finally {
+    if (statusToggling.value === key) statusToggling.value = null
+  }
+}
+
 function askDelete(row: CleanStrategyDto): void {
   deleteTarget.value = row
   deleteOpen.value = true
@@ -693,7 +728,6 @@ async function runQuick(): Promise<void> {
   <ListPageTemplate
     v-model:page="page"
     title="知识加工"
-    desc="在切分之前清洗文档：去页眉页脚与噪声、用大模型纠错与语义分段，再交给知识库切分和索引。"
     :total="strategies.length"
     :page-size="Math.max(1, strategies.length)"
     :loading="loading"
@@ -704,17 +738,10 @@ async function runQuick(): Promise<void> {
     </template>
 
     <template #filters>
-      <span class="caption">
-        已启用 {{ activeCount }} 个策略 · 上传文档时在「知识库 → 上传」里选择策略，先清洗再切分
-      </span>
+      
     </template>
 
-    <div class="flow-guide">
-      <span><b>1 解析</b> PDF / Word / Markdown 抽文本与章节</span>
-      <span><b>2 清洗</b> 本页策略：规则步骤 + 大模型步骤按顺序执行</span>
-      <span><b>3 语义分段</b> 长章节在语义完整处分段（可选）</span>
-      <span><b>4 切分索引</b> 按知识库分段配置切块并向量化</span>
-    </div>
+    
 
     <ErrorState v-if="error" :text="error" @retry="load" />
     <EmptyState
@@ -730,8 +757,15 @@ async function runQuick(): Promise<void> {
         <header class="strategy-card__head">
           <div class="strategy-card__title">
             <h3>{{ row.name }}</h3>
-            <span class="badge" :class="row.status === 'ACTIVE' ? 'badge--ok' : 'badge--off'">
-              {{ statusLabel(row.status) }}
+            <span class="toggle-cell" :class="{ 'is-off': row.status !== 'ACTIVE' }">
+              <BaseSwitch
+                size="sm"
+                :model-value="row.status === 'ACTIVE'"
+                :loading="statusToggling === row.cleanStrategyId"
+                :label="`策略 ${row.name} 启用状态`"
+                @change="(v: boolean) => toggleStatus(row, v)"
+              />
+              <span>{{ row.status === 'ACTIVE' ? '启用' : '停用' }}</span>
             </span>
           </div>
           <span class="caption">v{{ row.revision }} · {{ fmt(row.updatedAt) }}</span>
@@ -747,7 +781,6 @@ async function runQuick(): Promise<void> {
         </div>
 
         <footer class="strategy-card__foot">
-          <span class="caption">大模型失败：{{ policyLabel(row.llmFailurePolicy) }}</span>
           <div class="actions">
             <BaseButton @click="openQuick(row)">试运行</BaseButton>
             <BaseButton @click="openEdit(row)">编辑</BaseButton>
@@ -762,7 +795,7 @@ async function runQuick(): Promise<void> {
       v-model:open="editorOpen"
       :title="editorTitle"
       description="横向画布：拖动节点调整位置，拖动节点右侧圆点到另一个节点可调整执行顺序；大模型步骤选择模型路由，不需要填写任何 ID。"
-      :width="1280"
+      :width="1560"
     >
       <div class="editor">
         <div class="form-grid">
@@ -791,7 +824,8 @@ async function runQuick(): Promise<void> {
               <span class="caption">共 {{ draft.steps.length }} 个节点 · 横向排布；拖动节点换位置，拖动右侧圆点到另一个节点可调整执行顺序</span>
             </div>
             <div class="canvas-tools">
-              <button type="button" class="icon-btn" title="横向整理" @click="layoutNodes">整理</button>
+              <button type="button" class="icon-btn" title="横向整理并适配画布" @click="layoutNodes">整理</button>
+              <button type="button" class="icon-btn" title="缩放至看全所有节点" @click="fitCanvas">适应</button>
               <button type="button" class="icon-btn" title="缩小" @click="zoomBy(-0.1)">−</button>
               <span class="caption">{{ Math.round(canvasZoom * 100) }}%</span>
               <button type="button" class="icon-btn" title="放大" @click="zoomBy(0.1)">＋</button>
@@ -816,7 +850,7 @@ async function runQuick(): Promise<void> {
               </button>
             </aside>
 
-            <div class="canvas-scroll">
+            <div ref="canvasWrapRef" class="canvas-scroll">
               <div
                 ref="stageRef"
                 class="canvas-stage"
@@ -1188,18 +1222,16 @@ async function runQuick(): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 15px 16px 13px;
-  border: 1px solid var(--glass-line);
-  border-radius: 16px;
-  background: var(--surface);
-  box-shadow: var(--edge), var(--e1);
-  transition: border-color 180ms var(--ease), transform 180ms var(--ease),
-    box-shadow 180ms var(--ease);
+  padding: 14px 16px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  box-shadow: none;
+  transition: border-color 180ms var(--ease), background 180ms var(--ease);
 }
 .strategy-card:hover {
   border-color: var(--line-strong);
-  transform: translateY(-1px);
-  box-shadow: var(--edge), var(--e2);
+  background: rgba(255, 255, 255, 0.035);
 }
 .strategy-card__head {
   display: flex;
@@ -1265,7 +1297,7 @@ async function runQuick(): Promise<void> {
 .strategy-card__foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 10px;
   padding-top: 4px;
   border-top: 1px solid var(--line);
@@ -1274,25 +1306,7 @@ async function runQuick(): Promise<void> {
   display: flex;
   align-items: center;
   gap: 7px;
-  flex-wrap: wrap;
-}
-.badge {
-  flex: none;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  line-height: 1.5;
-  border: 1px solid transparent;
-}
-.badge--ok {
-  color: var(--ok);
-  background: rgba(122, 205, 176, 0.12);
-  border-color: rgba(122, 205, 176, 0.28);
-}
-.badge--off {
-  color: var(--txt-3);
-  background: rgba(187, 188, 203, 0.08);
-  border-color: var(--line);
+  flex-wrap: nowrap;
 }
 
 /* ---------- 编辑器 ---------- */
@@ -1397,12 +1411,14 @@ async function runQuick(): Promise<void> {
   grid-template-columns: 214px minmax(0, 1fr) 330px;
   gap: 14px;
   align-items: stretch;
+  /* 画布与两侧面板同高：窗口越高，画布越大，节点不用来回滚动 */
+  --wb-h: clamp(480px, 56vh, 680px);
 }
 .palette {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  height: 460px;
+  height: var(--wb-h);
   padding: 12px;
   overflow-y: auto;
   border: 1px solid var(--glass-line-soft);
@@ -1452,7 +1468,7 @@ async function runQuick(): Promise<void> {
 }
 .canvas-scroll {
   position: relative;
-  height: 460px;
+  height: var(--wb-h);
   overflow: auto;
   border: 1px solid var(--glass-line-soft);
   border-radius: 12px;
@@ -1613,7 +1629,7 @@ async function runQuick(): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  height: 460px;
+  height: var(--wb-h);
   padding: 14px;
   overflow-y: auto;
   border: 1px solid var(--glass-line-soft);

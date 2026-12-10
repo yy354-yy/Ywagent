@@ -383,7 +383,7 @@ ROUTING_CASES: list[tuple[str, dict, str]] = [
     ("工单外部投递的幂等机制", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
     ("模型配额超限会怎样", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
     ("Milvus 集合命名规则", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
-    ("Wiki 同步水位是怎么判断的", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
+    ("知识库里的文档是按什么规则切分的", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
     ("事件合并的依据是什么", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
     ("证据回放能看到什么", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
     ("手工改段之后会重新向量化吗", _d("KNOWLEDGE_RETRIEVAL"), "QA"),
@@ -427,13 +427,13 @@ ROUTING_CASES: list[tuple[str, dict, str]] = [
     ("查一下 test 库里有哪些表", _d("TOOL_QUERY", tool="datasource.list_tables", params={}), "TOOL"),
     ("看一下 orders 表都有哪些字段", _d("TOOL_QUERY", tool="datasource.list_columns", params={"table": "orders"}), "TOOL"),
     ("直接查一下 test 库当前连接数", _d("TOOL_QUERY", tool="datasource.query", params={"sql": "SELECT 1"}), "TOOL"),
-    ("有没有和数据库连接数相关的工单", _d("TOOL_QUERY", tool="ticket.search", params={"text": "数据库连接数"}), "TOOL"),
-    ("最近一周有多少未关闭工单", _d("TOOL_QUERY", tool="ticket.search", params={"status": "PROCESSING"}), "TOOL"),
+    ("有没有和数据库连接数相关的记录", _d("TOOL_QUERY", tool="datasource.query", params={"sql": "SELECT 1"}), "TOOL"),
+    ("最近一周有多少未关闭事件", _d("TOOL_QUERY", tool="datasource.query", params={"sql": "SELECT 1"}), "TOOL"),
     ("metrics 里 network.error 最新值是多少", _d("TOOL_QUERY", tool="metric.query", params={"metric": "network.error"}), "TOOL"),
     ("查一下 web-02 的磁盘 inode", _d("TOOL_QUERY", tool="metric.query", params={"metric": "inode"}), "TOOL"),
     ("app 集群到 db 集群的网络路径", _d("TOOL_QUERY", tool="graph.query", params={"src": "app", "dst": "db"}), "TOOL"),
     ("用只读 SQL 统计一下 test 库有多少张表", _d("TOOL_QUERY", tool="datasource.query", params={"sql": "SELECT 1"}), "TOOL"),
-    ("今天新增了多少告警工单", _d("TOOL_QUERY", tool="ticket.search", params={"text": "告警"}), "TOOL"),
+    ("今天新增了多少条告警", _d("TOOL_QUERY", tool="metric.query", params={"metric": "alert.count"}), "TOOL"),
     ("查个指标", _d("TOOL_QUERY", tool="metric.query", params={}), "TOOL"),
     # ---- 根因分析 8 条 ----
     ("分析一下 INC-1001 的根因", _d("RCA"), "RCA"),
@@ -455,7 +455,7 @@ ROUTING_CASES: list[tuple[str, dict, str]] = [
     ("帮我查一下那个服务的指标", _d("CLARIFY", clarify_question="请问是哪个服务？"), "CLARIFY"),
     ("昨天的问题严重吗", _d("CLARIFY", clarify_question="请问指哪个问题？"), "CLARIFY"),
     ("查一下 CPU", _d("CLARIFY", clarify_question="请问查哪台主机的 CPU？"), "CLARIFY"),
-    ("把那个工单关了", _d("CLARIFY", clarify_question="请提供工单编号，关闭工单请在工单页操作。"), "CLARIFY"),
+    ("把那个事件关了", _d("CLARIFY", clarify_question="请提供事件编号，关闭请到事件中心操作。"), "CLARIFY"),
     ("帮我分析一下", _d("CLARIFY", clarify_question="请提供要分析的事件编号或描述。"), "CLARIFY"),
     ("重启一下它", _d("CLARIFY", clarify_question="请明确要重启的对象。"), "CLARIFY"),
     ("那个阈值是多少来着", _d("CLARIFY", clarify_question="请问指哪个指标的阈值？"), "CLARIFY"),
@@ -842,12 +842,12 @@ def test_rca_repeated_plan_uses_event_scope_and_preserves_fact_card_refs(monkeyp
     from backend.agent.runtime.graph import PlanExecuteNode, RunContext
 
     calls = []
-    step = {"tool": "ticket.search", "params": {"q": {"text": "超时"}}, "why": "查工单"}
+    step = {"tool": "knowledge.search", "params": {"q": {"text": "超时"}}, "why": "查知识库"}
 
     class Executor:
         async def execute(self, tool, params, token, **kwargs):
             calls.append(params)
-            return {"result": {"tickets": [{"title": "超时"}]}}
+            return {"result": {"items": [{"title": "超时"}]}}
 
     async def repeat(*args):
         return {"verdict": "CONTINUE", "plan": [step]}
@@ -858,7 +858,7 @@ def test_rca_repeated_plan_uses_event_scope_and_preserves_fact_card_refs(monkeyp
     ctx.state.update(incident={"incident_id": 23}, decision={"action": "RCA", "plan": [step]},
                      fact_card={"candidates": [{"supporting": ["E01"]}]})
     anyio.run(node.execute, ctx)
-    assert calls == [{"q": {"text": "超时", "incident_id": 23}}]
+    assert calls == [{"q": {"text": "超时"}}]
     assert ctx.state["plan_evidence"][0]["index"] == 2
     assert ctx.state["plan_stats"]["stop_reason"] == "repeated_plan"
 

@@ -32,9 +32,6 @@ _REDACT_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?<!\d)\d{15}(?!\d)"), r"***ID***"),
 ]
 
-_REDACTED = "***"
-
-
 def get_request_id() -> str:
     """当前请求的 request_id（无请求上下文为 '-'）。"""
     return request_id_var.get()
@@ -45,11 +42,6 @@ def redact(value: str) -> str:
     for pattern, replacement in _REDACT_RULES:
         value = pattern.sub(replacement, value)
     return value
-
-
-def sanitize(value: str) -> str:
-    """日志脱敏钩子（redact 别名，兼容旧调用点）。"""
-    return redact(value)
 
 
 class RequestContextFilter(logging.Filter):

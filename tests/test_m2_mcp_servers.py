@@ -28,14 +28,14 @@ from backend.shared.common.errors import ApiError
 from backend.shared.contracts import AuthContext, contracts
 
 ALL_PERMS = frozenset({
-    "tool:incident:read", "tool:evidence:read", "tool:ticket:read",
+    "tool:incident:read", "tool:evidence:read",
     "tool:knowledge:read", "tool:metric:read", "tool:graph:query",
     "tool:datasource:query",
 })
 
-#: 02 §3.3：server → 白名单工具（顺序即登记顺序）
+#: 02 §3.3：server → 白名单工具（顺序即登记顺序）；M4-55 起 ticket.search 下线
 EXPECTED: dict[str, list[str]] = {
-    "incident_mcp": ["incident.search", "incident.get", "evidence.get", "ticket.search"],
+    "incident_mcp": ["incident.search", "incident.get", "evidence.get"],
     "knowledge_mcp": ["knowledge.search"],
     "metric_mcp": ["metric.query"],
     "topology_mcp": ["graph.query"],
@@ -48,7 +48,6 @@ ARGS: dict[str, dict[str, Any]] = {
     "incident.search": {"q": {"asset_id": 1001}},
     "incident.get": {"incident_id": "INC-20261202-000001"},
     "evidence.get": {"incident_id": "INC-20261202-000001", "analysis_version": 2},
-    "ticket.search": {"q": {"status": "OPEN"}},
     "knowledge.search": {"query": "CPU 使用率突增"},
     "metric.query": {"req": {"metric_code": "cpu_usage"}},
     "graph.query": {"template_id": "deps_reverse", "params": {"asset_id": 1001}},

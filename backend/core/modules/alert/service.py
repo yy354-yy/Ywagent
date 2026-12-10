@@ -20,7 +20,6 @@ from typing import Any
 
 from sqlalchemy import select, text
 
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.alert.models import (
     AlertDelivery,
     AlertEpisode,
@@ -483,7 +482,7 @@ class AlertService:
                 external_key = (
                     asset_ref.get("external_key")
                     if isinstance(asset_ref, dict) else None) or None
-                # M4-27：告警按资产键自动归属；无匹配时进待绑定队列，不静默丢弃
+                # M4-56：资产表已删除，对象主键由外部标识稳定哈希得到，不再自动建资产
                 lookup_key = external_key
                 hint = "ALERT"
                 if isinstance(asset_ref, dict):
@@ -492,12 +491,9 @@ class AlertService:
                     hint = str(asset_ref.get("source_type") or "ALERT")
                 asset_id = None
                 if lookup_key:
-                    asset_id = AssetService().resolve_any_source(
-                        str(lookup_key),
-                        environment=str(std.get("environment") or "default"),
-                        raw=asset_ref, source_hint=hint,
-                        operator="alert.ingest",
-                    )
+                    from backend.shared.identity.object_key import object_id
+
+                    asset_id = object_id(str(lookup_key), source_type=hint)
                 episode = AlertEpisode(
                     public_id=new_public_id(),
                     source_id=delivery.source_id,

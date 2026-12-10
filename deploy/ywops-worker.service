@@ -10,9 +10,9 @@ User=ywops
 Group=ywops
 WorkingDirectory=/opt/ywops
 EnvironmentFile=/opt/ywops/.env
-# 队列清单与 scripts/run_worker_local.ps1 保持一致
+# 队列清单与 backend/core/workers/queues.py::ALL_QUEUES 保持一致（M4-63 修正 q.ticket→q.outbound）
 ExecStart=/opt/ywops/.venv/bin/python -m celery -A backend.worker worker \
-    -Q q.ingest,q.episode,q.diagnosis,q.document,q.graph,q.metric,q.ticket,q.report,q.risk,q.maintenance,q.task,q.task.long \
+    -Q q.ingest,q.episode,q.diagnosis,q.document,q.graph,q.metric,q.outbound,q.report,q.risk,q.maintenance,q.task,q.task.long \
     --concurrency=4 --loglevel=info -n ywops-worker@%%H
 Restart=always
 RestartSec=5

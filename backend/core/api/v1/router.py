@@ -3,9 +3,10 @@
 from fastapi import APIRouter
 
 from backend.core.api.ingest import alerts as ingest_alerts
+from backend.core.api.ingest import graph as ingest_graph
 from backend.core.api.v1 import (
+    alert_sources,
     analyses,
-    assets,
     assistant,
     audit_logs,
     auth,
@@ -20,6 +21,7 @@ from backend.core.api.v1 import (
     menus,
     metrics,
     model,
+    notify_channels,
     openapi_compat,
     outbox,
     preferences,
@@ -30,7 +32,6 @@ from backend.core.api.v1 import (
     service_authorization,
     sql_templates,
     system_admin,
-    tickets,
     topology,
 )
 
@@ -45,10 +46,11 @@ api_v1_router.include_router(system_admin.permissions_router)
 api_v1_router.include_router(service_authorization.router)
 api_v1_router.include_router(menus.router)
 api_v1_router.include_router(ingest_alerts.router)
+api_v1_router.include_router(ingest_graph.router)
+api_v1_router.include_router(alert_sources.router)
 api_v1_router.include_router(incidents.router)
 api_v1_router.include_router(analyses.router)
-api_v1_router.include_router(tickets.router)
-api_v1_router.include_router(tickets.target_router)
+api_v1_router.include_router(notify_channels.router)
 api_v1_router.include_router(rules.router)
 api_v1_router.include_router(jobs.router)
 api_v1_router.include_router(outbox.router)
@@ -56,8 +58,6 @@ api_v1_router.include_router(metrics.router)
 api_v1_router.include_router(datasources.router)
 api_v1_router.include_router(sql_templates.router)
 api_v1_router.include_router(probes.router)
-api_v1_router.include_router(assets.router)
-api_v1_router.include_router(assets.match_router)
 api_v1_router.include_router(topology.router)
 api_v1_router.include_router(graph_connections.router)
 api_v1_router.include_router(knowledge.router)

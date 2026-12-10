@@ -21,7 +21,7 @@ CARD = {
     }],
     "impact": {"observed": [], "potential": [], "confirmed_no": [], "unknown": []},
     "metrics": [{"metric_code": "db.connection_usage", "value": 96.4, "unit": "percent"}],
-    "tickets": [],
+    "intents": [],
     "meta": {"analysis_version": 3},
 }
 
@@ -82,4 +82,4 @@ def test_incident_fallback_card_explicit_insufficient() -> None:
     assert card["root_cause_status"]["conclusion"] == "INSUFFICIENT"
     assert card["root_cause_status"]["evidence_completeness"] == "UNKNOWN"
     assert card["meta"]["unavailable_reason"] == "NO_ANALYSIS_RUN"
-    assert card["tickets"] == [{"no": "TCK-1", "status": "OPEN"}]
+    assert "intents" not in card and "tickets" not in card

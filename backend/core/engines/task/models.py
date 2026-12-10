@@ -56,6 +56,9 @@ class Job(TaskBase):
     reconciled_at: Mapped[datetime | None] = mapped_column()
     reconciled_by: Mapped[str | None] = mapped_column(String(64))
     reconcile_suggestion_json: Mapped[dict | None] = mapped_column(JSON)
+    # M4-63：软删除（任务中心「删除」只标记，不物理删；可恢复、可追溯）
+    deleted_at: Mapped[datetime | None] = mapped_column()
+    deleted_by: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     created_by: Mapped[str] = mapped_column(default="system")
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)
@@ -74,7 +77,7 @@ class JobAttempt(TaskBase):
     execution_token: Mapped[int | None] = mapped_column(BigInteger)
     started_at: Mapped[datetime] = mapped_column(default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column()
-    outcome: Mapped[str | None] = mapped_column(String(16))  # OK/RETRY/FAIL/LOST_LEASE
+    outcome: Mapped[str | None] = mapped_column(String(16))  # OK/RETRY/FAIL/CANCEL/LOST_LEASE
     error_summary: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     created_by: Mapped[str] = mapped_column(default="system")

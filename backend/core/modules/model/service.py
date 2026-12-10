@@ -357,6 +357,7 @@ class ModelQuotaService:
             "model_name": c.model_name,
             "max_tokens": int(c.max_tokens) if c.max_tokens is not None else None,
             "temperature": float(c.temperature) if c.temperature is not None else None,
+            "params": dict(c.params_json or {}),
             "enabled": bool(c.enabled),
             "provider_id": int(c.provider_id),
             "provider": getattr(providers.get(int(c.provider_id)), "name", None),

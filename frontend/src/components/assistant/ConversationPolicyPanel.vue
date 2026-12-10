@@ -114,7 +114,6 @@ async function save(): Promise<void> {
       name: config.name,
       capability_routes: config.capability_routes,
       knowledge_set_ids: config.knowledge_set_ids,
-      asset_scope_id: config.asset_scope_id,
       rule_set_id: config.rule_set_id,
       tool_set_id: config.tool_set_id,
       tool_enabled: config.tool_enabled,
@@ -144,10 +143,7 @@ watch(() => props.version, load)
     <header class="card-head">
       <div>
         <h3 class="card-title">对话策略</h3>
-        <p class="hint">
-          选择要调整的智能体配置；这里只保存草稿，点「发布」后才会影响线上会话。
-          记忆、长期记忆、短期窗口、上下文预算与摘要策略都属于智能体参数。
-        </p>
+        <p class="hint">保存后需发布才能影响线上会话。</p>
       </div>
       <BaseButton type="primary" :loading="saving" :disabled="!selectedConfig || !schema" @click="save">
         保存策略草稿
@@ -177,7 +173,6 @@ watch(() => props.version, load)
             :text="labelOf(COMMON_STATUS_LABELS, selectedConfig.status)"
           />
           <span class="caption">当前修订 {{ selectedConfig.revision }}</span>
-          <span class="caption">保存使用 CAS，冲突会提示刷新</span>
         </div>
 
         <div class="policy-groups">
@@ -186,7 +181,6 @@ watch(() => props.version, load)
             <label v-for="field in group.fields" :key="field.key" class="policy-field">
               <span class="policy-label">
                 {{ field.label }}
-                <em class="caption">{{ field.key }}</em>
               </span>
               <span class="policy-control">
                 <input
@@ -206,7 +200,7 @@ watch(() => props.version, load)
                 />
                 <em class="caption">{{ field.description }}</em>
                 <em v-if="field.enforced === false" class="caption warn">
-                  声明值：到期清理由运维任务执行
+                  到期清理由后台执行
                 </em>
               </span>
             </label>
@@ -219,64 +213,69 @@ watch(() => props.version, load)
 
 <style scoped>
 .card {
-  border: 1px solid var(--line-strong);
-  border-radius: 16px;
-  padding: 16px 18px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0) 32%), rgba(14, 19, 23, 0.58);
-  box-shadow: var(--edge), var(--e1);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: rgba(14, 19, 23, 0.5);
   background-clip: padding-box;
 }
 .card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 10px;
+  gap: 12px;
+  margin-bottom: 6px;
 }
 .card-title {
-  margin: 0 0 4px;
-  font-size: 14px;
+  margin: 0 0 2px;
+  font-size: 13px;
   font-weight: 620;
   letter-spacing: -0.01em;
 }
 .hint {
   color: var(--txt-3);
-  font-size: 11.5px;
-  line-height: 1.65;
-  margin: 5px 0 0;
-  max-width: 880px;
+  font-size: 11px;
+  line-height: 1.5;
+  margin: 3px 0 0;
+  max-width: 820px;
 }
-.caption { color: var(--txt-3); font-size: 12px; }
+.caption { color: var(--txt-3); font-size: 11px; line-height: 1.45; }
 .caption.warn { color: #b45309; }
-.field { display: flex; flex-direction: column; gap: 6px; }
-.field .label { font-size: 12px; color: var(--txt-2); }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field .label { font-size: 11.5px; color: var(--txt-2); }
 .field select,
 .field input,
 .num {
-  padding: 0 8px;
+  padding: 0 7px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 5px;
   background: var(--panel-2);
   color: var(--txt);
-  font: 12.5px/1.5 var(--font-ui);
+  font: 12px/1.4 var(--font-ui);
 }
 .field select,
 .field input,
-.num { height: 32px; }
-.num { width: 120px; font-family: var(--font-mono); }
-.policy-meta { display: flex; align-items: center; gap: 10px; margin: 8px 0 12px; }
-.policy-groups { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
-.policy-group { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 12px; }
-.policy-group legend { padding: 0 6px; color: var(--txt-2); font-size: 12px; }
-.policy-field {
+.num { height: 28px; }
+.num { width: 88px; font-family: var(--font-mono); }
+.policy-meta { display: flex; align-items: center; gap: 8px; margin: 6px 0 8px; }
+.policy-groups {
   display: grid;
-  grid-template-columns: 220px 1fr;
-  gap: 12px;
-  padding: 6px 0;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 8px 12px;
+  margin-top: 8px;
   align-items: start;
 }
-.policy-label { display: flex; flex-direction: column; gap: 2px; color: var(--txt); font-size: 13px; }
-.policy-control { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.policy-control input[type='checkbox'] { width: 16px; height: 16px; }
-.empty-box { padding: 12px 0; }
+.policy-group { border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px 6px; }
+.policy-group legend { padding: 0 4px; color: var(--txt-2); font-size: 11px; }
+.policy-field {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  gap: 8px;
+  padding: 3px 0;
+  align-items: center;
+}
+.policy-label { color: var(--txt); font-size: 12px; line-height: 1.35; }
+.policy-control { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.policy-control input[type='checkbox'] { width: 14px; height: 14px; }
+.empty-box { padding: 8px 0; }
 </style>

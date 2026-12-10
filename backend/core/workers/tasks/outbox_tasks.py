@@ -71,7 +71,7 @@ def _wake_outbox(rows: list) -> None:
         for outbox_id, purpose in rows:
             celery_app.send_task(
                 "outbox.dispatch", args=[outbox_id],
-                queue=PURPOSE_QUEUES.get(purpose, "q.ticket"),
+                queue=PURPOSE_QUEUES.get(purpose, "q.outbound"),
             )
     except Exception:
         logging.getLogger(__name__).debug("wake_outbox failed", exc_info=True)

@@ -22,6 +22,7 @@ withDefaults(
       </div>
       <div class="detail-page__actions"><slot name="actions" /></div>
     </header>
+    <slot name="notice" />
     <div class="detail-page__columns">
       <section class="detail-page__col">
         <slot name="left" />
@@ -92,11 +93,15 @@ withDefaults(
 }
 .detail-page__col {
   min-width: 0;
-  padding: 16px 18px;
-  border-radius: 15px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  box-shadow: var(--edge), var(--e1);
+  padding: 0 0 0 2px;
+  border-radius: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.detail-page__col + .detail-page__col {
+  padding-left: 28px;
+  border-left: 1px solid var(--border-subtle);
 }
 @media (max-width: 1100px) {
   .detail-page__columns {

@@ -1,11 +1,12 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 /* M3-04 知识库工作台：文档管道状态 / 上传与重试 / 三类失效之一的下架 /
- * Wiki 同步源（新建·编辑·启停·同步）/ 已复核案例入库。
+ * 知识库 / 文档 / 知识加工 / 案例入库。
  * 后端：core/api/v1/knowledge.py + core/modules/knowledge/service.py */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ApiClientError, snakeToCamel } from '@/api/client'
 import { useToastStore } from '@/stores/toast'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -16,48 +17,49 @@ import ErrorState from '@/components/ui/ErrorState.vue'
 import {
   DOC_STATUS_LABELS,
   DOC_TYPE_LABELS,
-  KNOWLEDGE_GRADE_LABELS,
-  KNOWLEDGE_GRADE_OPTIONS,
   KNOWLEDGE_STATUS_LABELS,
   labelOf,
 } from '@/utils/labels'
 import {
   addKnowledgeSetMember,
+  createKnowledgeCategory,
   createKnowledgeSet,
-  createWikiSource,
+  deleteKnowledgeCategory,
   deleteKnowledgeSet,
   deprecateKnowledgeDocument,
   downloadKnowledgeAttachment,
   fetchChunkOptions,
   fetchCleanStrategies,
-  fetchCredentials,
+  fetchDocumentCleanResult,
   fetchDocumentChunkConfig,
   fetchDocumentChunkGroups,
+  fetchKnowledgeCategories,
   fetchKnowledgeDocuments,
   fetchKnowledgeSetMembers,
   fetchKnowledgeSetPolicyFields,
   fetchKnowledgeSets,
-  fetchWikiSources,
   ingestReviewCase,
   fetchReviewCases,
   removeKnowledgeSetMember,
   republishKnowledgeDocument,
   reprocessKnowledgeDocument,
   searchKnowledge,
-  setWikiSourceStatus,
-  syncWikiSource,
+  fetchVectorIndexStatus,
+  upgradeVectorIndex,
   updateDocumentChunkConfig,
+  updateKnowledgeCategory,
   updateKnowledgeChunk,
   updateKnowledgeSet,
-  updateWikiSource,
   uploadKnowledgeDocument,
+  previewKnowledgeUpload,
 } from '@/api/endpoints'
 import type {
   ChunkConfigDetailDto,
   ChunkConfigDto,
   ChunkOptionsDto,
+  CleanResultDto,
   CleanStrategyDto,
-  CredentialDto,
+  KnowledgeCategoryDto,
   KnowledgeChunkDto,
   KnowledgeChunkGroupDto,
   KnowledgeDocumentRowDto,
@@ -66,7 +68,7 @@ import type {
   KnowledgeSetMemberDto,
   KnowledgeSetPolicyFieldDto,
   ReviewCaseDto,
-  WikiSourceDto,
+  VectorIndexStatusDto,
 } from '@/api/types'
 
 const toast = useToastStore()
@@ -74,17 +76,31 @@ const toast = useToastStore()
 const docs = ref<KnowledgeDocumentRowDto[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = 10
 const loading = ref(false)
 const error = ref('')
 const statusFilter = ref('')
 const actingId = ref<number | null>(null)
 
-const sets = ref<KnowledgeSetDto[]>([])
+const directorySets = ref<KnowledgeSetDto[]>([])
+const sets = computed(() => directorySets.value.filter(s => s.status !== 'DISABLED'))
 const activeKsId = ref<number | null>(null)
-const sources = ref<WikiSourceDto[]>([])
-const sourceError = ref('')
-const syncingId = ref<number | null>(null)
+
+/* 目录筛选与右侧工具面板：宽屏默认展开，1366 等窄桌面默认收起（面板改为覆盖式抽屉）。 */
+const ksFilter = ref('')
+const overview = ref(true)
+const toolOpen = ref(false)
+const directoryError = ref('')
+const directoryBusy = ref(false)
+const activeSet = computed(() => directorySets.value.find(s => Number(s.ksId) === activeKsId.value))
+const filteredSets = computed(() => {
+  const q = ksFilter.value.trim().toLowerCase()
+  if (!q) return directorySets.value
+  return directorySets.value.filter(
+    (s) => s.name.toLowerCase().includes(q) || (s.category ?? '').toLowerCase().includes(q),
+  )
+})
+
 
 function message(e: unknown, fallback: string): string {
   return e instanceof Error ? e.message : fallback
@@ -178,52 +194,147 @@ function startPoll(): void {
 watch(pipelineRunning, (running) => (running ? startPoll() : stopPoll()))
 onUnmounted(stopPoll)
 
-async function loadSources(): Promise<void> {
-  sourceError.value = ''
-  try {
-    const res = await fetchWikiSources(1, 50)
-    sources.value = res.items
-  } catch (e) {
-    sourceError.value = message(e, 'Wiki 同步源加载失败')
-  }
-}
-
 async function loadSets(): Promise<void> {
+  directoryBusy.value = true
+  directoryError.value = ''
   try {
-    sets.value = await fetchKnowledgeSets()
-    if (activeKsId.value && !sets.value.some((s) => Number(s.ksId) === activeKsId.value)) {
+    directorySets.value = await fetchKnowledgeSets({ includeDisabled: true })
+    if (activeKsId.value && !directorySets.value.some((s) => Number(s.ksId) === activeKsId.value)) {
       activeKsId.value = null
     }
-    if (!searchKsIds.value.length) searchKsIds.value = sets.value.map((s) => s.ksId)
-  } catch {
-    sets.value = []
+    searchKsIds.value = searchKsIds.value.filter(id => sets.value.some(s => s.ksId === id))
+    if (!searchKsIds.value.length && activeKsId.value === null) searchKsIds.value = sets.value.map((s) => s.ksId)
+  } catch (e) {
+    directoryError.value = message(e, '知识库加载失败')
+  } finally {
+    directoryBusy.value = false
   }
 }
 
-/* 凭据下拉：Wiki 同步源的 Bearer 凭据（只列元信息，不含密文） */
-const creds = ref<CredentialDto[]>([])
-async function loadCreds(): Promise<void> {
-  try {
-    const res = await fetchCredentials({ page: 1, pageSize: 100 })
-    creds.value = res.items
-  } catch {
-    creds.value = []
-  }
-}
-
-/** 知识库多选项（新建/编辑同步源、案例入库共用） */
+/** 知识库多选项（案例入库等使用） */
 const ksOptions = computed(() =>
   sets.value.map((s) => ({
     id: Number(s.ksId),
     label: s.name,
-    hint: [
-      labelOf(KNOWLEDGE_GRADE_LABELS, s.grade),
-      s.category || '未分类',
-      `${s.memberCount ?? 0} 篇`,
-    ].join(' · '),
+    hint: [s.category || '未分类', `${s.memberCount ?? 0} 篇`].join(' · '),
     disabled: s.status !== 'ACTIVE',
   })),
 )
+
+/* ---------- 分类字典（M4-64）：分类只能从字典里选，不允许随手输入 ---------- */
+const categories = ref<KnowledgeCategoryDto[]>([])
+const categoryBusy = ref(false)
+const categoryError = ref('')
+const categoryOpen = ref(false)          // 「分类管理」抽屉
+const newCategoryName = ref('')
+const newCategoryBusy = ref(false)
+const categoryNames = reactive<Record<number, string>>({})
+
+async function loadCategories(): Promise<void> {
+  categoryBusy.value = true
+  categoryError.value = ''
+  try {
+    categories.value = await fetchKnowledgeCategories()
+    for (const c of categories.value) {
+      if (!(c.categoryId in categoryNames)) categoryNames[c.categoryId] = c.name
+    }
+  } catch (e) {
+    categoryError.value = message(e, '分类加载失败')
+  } finally {
+    categoryBusy.value = false
+  }
+}
+
+function openCategoryManager(): void {
+  categoryOpen.value = true
+  newCategoryName.value = ''
+  void loadCategories()
+}
+
+async function addCategory(): Promise<void> {
+  const name = newCategoryName.value.trim()
+  if (!name) {
+    categoryError.value = '请填写分类名称'
+    return
+  }
+  newCategoryBusy.value = true
+  categoryError.value = ''
+  try {
+    const created = await createKnowledgeCategory({ name })
+    newCategoryName.value = ''
+    await loadCategories()
+    toast.success(`分类「${created.name}」已创建`)
+  } catch (e) {
+    categoryError.value = categoryReason(e)
+  } finally {
+    newCategoryBusy.value = false
+  }
+}
+
+async function renameCategory(c: KnowledgeCategoryDto): Promise<void> {
+  const name = (categoryNames[c.categoryId] ?? '').trim()
+  if (!name || name === c.name) return
+  categoryError.value = ''
+  try {
+    await updateKnowledgeCategory(c.categoryId, { name })
+    await loadCategories()
+    await loadSets()
+    toast.success(`分类已改名为「${name}」`)
+  } catch (e) {
+    categoryError.value = categoryReason(e)
+    categoryNames[c.categoryId] = c.name
+  }
+}
+
+async function toggleCategory(c: KnowledgeCategoryDto): Promise<void> {
+  categoryError.value = ''
+  try {
+    await updateKnowledgeCategory(c.categoryId, {
+      status: c.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE',
+    })
+    await loadCategories()
+  } catch (e) {
+    categoryError.value = categoryReason(e)
+  }
+}
+
+async function removeCategory(c: KnowledgeCategoryDto): Promise<void> {
+  if (!window.confirm(`确认删除分类「${c.name}」？仍有知识库使用该分类时会被拒绝。`)) return
+  categoryError.value = ''
+  try {
+    await deleteKnowledgeCategory(c.categoryId)
+    await loadCategories()
+    toast.success(`分类「${c.name}」已删除`)
+  } catch (e) {
+    categoryError.value = categoryReason(e)
+  }
+}
+
+function categoryReason(e: unknown): string {
+  if (e instanceof ApiClientError) {
+    if (e.details?.reason === 'name_exists') return '分类名称已存在，请换一个名称'
+    if (e.details?.reason === 'in_use') return '该分类仍被知识库使用，请先把这些知识库改到其他分类'
+  }
+  return message(e, '分类操作失败')
+}
+
+/** 抽屉内直接新建分类：建完自动选中 */
+async function createCategoryInline(): Promise<void> {
+  const name = newCategoryName.value.trim()
+  if (!name) return
+  newCategoryBusy.value = true
+  categoryError.value = ''
+  try {
+    const created = await createKnowledgeCategory({ name })
+    await loadCategories()
+    ksForm.categoryId = created.categoryId
+    newCategoryName.value = ''
+  } catch (e) {
+    categoryError.value = categoryReason(e)
+  } finally {
+    newCategoryBusy.value = false
+  }
+}
 
 /* ---------- 知识库目录（knowledge_set：分类/分级 + 检索策略 + 成员挂载） ----------
  * 知识集已并入本页：一个知识库 = 一类资料目录，检索策略按库生效，成员是该库挂载的文档版本；
@@ -236,8 +347,7 @@ const ksSaving = ref(false)
 const ksError = ref('')
 const ksForm = reactive({
   name: '',
-  category: '',
-  grade: 'INTERNAL',
+  categoryId: null as number | null,
   status: 'ACTIVE' as 'ACTIVE' | 'DISABLED',
 })
 
@@ -321,6 +431,11 @@ function setKsPolicyBool(key: string, event: Event): void {
 }
 
 function selectKs(id: number | null): void {
+  overview.value = false
+  toolOpen.value = false
+  searchResult.value = null
+  searchError.value = ''
+  searchKsIds.value = sets.value.filter(s => id === null || Number(s.ksId) === id).map(s => s.ksId)
   activeKsId.value = id
   page.value = 1
   if (id) uploadKs.value = String(id)
@@ -330,9 +445,10 @@ function selectKs(id: number | null): void {
 async function openKsCreate(): Promise<void> {
   ksEditing.value = null
   ksTab.value = 'basic'
-  Object.assign(ksForm, { name: '', category: '', grade: 'INTERNAL', status: 'ACTIVE' })
+  Object.assign(ksForm, { name: '', categoryId: null, status: 'ACTIVE' })
   ksError.value = ''
-  await ensureKsPolicyFields()
+  newCategoryName.value = ''
+  await Promise.all([ensureKsPolicyFields(), loadCategories()])
   initKsPolicy()
   ksOpen.value = true
 }
@@ -342,12 +458,12 @@ async function openKsEdit(s: KnowledgeSetDto): Promise<void> {
   ksTab.value = 'basic'
   Object.assign(ksForm, {
     name: s.name,
-    category: s.category ?? '',
-    grade: s.grade ?? 'INTERNAL',
+    categoryId: s.categoryId ?? null,
     status: s.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
   })
   ksError.value = ''
-  await ensureKsPolicyFields()
+  newCategoryName.value = ''
+  await Promise.all([ensureKsPolicyFields(), loadCategories()])
   initKsPolicy(s.retrieverConfig)
   ksOpen.value = true
 }
@@ -374,8 +490,7 @@ async function saveKs(): Promise<void> {
     if (ksEditing.value) {
       await updateKnowledgeSet(ksEditing.value.ksId, {
         name,
-        category: ksForm.category.trim() || null,
-        grade: ksForm.grade,
+        categoryId: ksForm.categoryId,
         retrieverConfig: { ...ksPolicy },
         status: ksForm.status,
         expectedRevision: ksEditing.value.revision,
@@ -384,11 +499,13 @@ async function saveKs(): Promise<void> {
     } else {
       const created = await createKnowledgeSet({
         name,
-        category: ksForm.category.trim() || null,
-        grade: ksForm.grade,
+        categoryId: ksForm.categoryId,
         retrieverConfig: { ...ksPolicy },
       })
       toast.success(`知识库「${created.name}」已创建，并已为你授予整库访问权限`)
+      overview.value = false
+      toolOpen.value = false
+      searchKsIds.value = [created.ksId]
       activeKsId.value = created.ksId
       uploadKs.value = String(created.ksId)
     }
@@ -396,7 +513,17 @@ async function saveKs(): Promise<void> {
     await loadSets()
     await loadDocs()
   } catch (e) {
-    ksError.value = message(e, '保存失败')
+    if (e instanceof ApiClientError && e.details?.reason === 'referenced_by_assistant') {
+      ksError.value = '该知识库仍被智能体引用。请先在「智能体发布」中解除绑定并更新发布。'
+      await loadSets()
+      if (ksEditing.value && activeSet.value) ksEditing.value.assistantRefCount = activeSet.value.assistantRefCount
+      ksForm.status = 'ACTIVE'
+    } else if (e instanceof ApiClientError && e.code === 'COMMON-1409') {
+      await loadSets()
+      ksError.value = '配置已被更新，请关闭并重新打开设置，核对最新内容后再保存。'
+    } else {
+      ksError.value = message(e, '保存失败')
+    }
   } finally {
     ksSaving.value = false
   }
@@ -478,7 +605,6 @@ async function removeMember(row: KnowledgeSetMemberDto): Promise<void> {
 function ksRefText(s: KnowledgeSetDto): string {
   const parts: string[] = []
   if (s.assistantRefCount) parts.push(`智能体引用 ${s.assistantRefCount}`)
-  if (s.wikiRefCount) parts.push(`Wiki 同步源 ${s.wikiRefCount}`)
   return parts.length ? parts.join(' · ') : '未被引用'
 }
 
@@ -505,9 +631,6 @@ function ksDeleteReason(e: unknown): string {
     if (reason === 'referenced_by_assistant') {
       return '该知识库已被智能体配置引用，请先到「智能体配置」取消勾选后再删除'
     }
-    if (reason === 'referenced_by_wiki_source') {
-      return '该知识库仍被 Wiki 同步源引用，请先调整或删除对应同步源'
-    }
     return e.message || '删除失败'
   }
   return message(e, '删除失败')
@@ -532,7 +655,7 @@ async function removeKs(s: KnowledgeSetDto): Promise<void> {
 }
 
 async function loadAll(): Promise<void> {
-  await Promise.all([loadDocs(), loadSources(), loadSets(), loadCreds()])
+  await Promise.all([loadDocs(), loadSets()])
 }
 onMounted(loadAll)
 
@@ -541,7 +664,6 @@ const columns: TableColumn[] = [
   { key: 'docType', title: '类型', width: '80px' },
   { key: 'ksIds', title: '知识库', width: '180px' },
   { key: 'versionStatus', title: '状态', width: '110px' },
-  { key: 'errorSummary', title: '最近错误', width: '240px' },
   { key: 'publishedAt', title: '发布时间', width: '170px', mono: true },
   { key: 'actions', title: '操作', width: '260px' },
 ]
@@ -669,7 +791,7 @@ function openUpload(): void {
   uploadStep.value = 1
   uploadFile.value = null
   uploadTitle.value = ''
-  uploadKs.value = activeKsId.value
+  uploadKs.value = activeSet.value?.status === 'DISABLED' ? '' : activeKsId.value
     ? String(activeKsId.value)
     : (sets.value[0] ? String(sets.value[0].ksId) : '')
   uploadError.value = ''
@@ -679,7 +801,7 @@ function openUpload(): void {
 
 function nextUploadStep(): void {
   uploadError.value = ''
-  if (uploadStep.value === 1) {
+  if (uploadStep.value === 2) {
     if (chunkForm.chunkSize < 32 || chunkForm.chunkSize > 4096) {
       uploadError.value = '每段字数需在 32 ~ 4096 之间'
       return
@@ -694,7 +816,7 @@ function nextUploadStep(): void {
     }
     onCustomSeparator()
   }
-  if (uploadStep.value === 2 && !uploadFile.value) {
+  if (uploadStep.value === 1 && !uploadFile.value) {
     uploadError.value = '请选择文件'
     return
   }
@@ -704,6 +826,38 @@ function nextUploadStep(): void {
 function prevUploadStep(): void {
   uploadError.value = ''
   uploadStep.value = Math.max(1, uploadStep.value - 1)
+}
+
+const uploadCleanConfig = computed(() => (cleanStrategy.value === 'STRATEGY'
+        ? { strategy: 'STRATEGY', strategyId: cleanStrategyId.value }
+        : {
+            strategy: cleanStrategy.value,
+            customRules: customCleanRules.value.filter((r) => r.pattern),
+            excludePatterns: excludePatterns.value.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
+          }))
+const previewResult = ref<Awaited<ReturnType<typeof previewKnowledgeUpload>> | null>(null)
+const previewBusy = ref(false)
+const previewError = ref('')
+let previewVersion = 0
+watch([uploadFile, chunkForm, uploadCleanConfig, uploadOpen], () => {
+  previewVersion++
+  previewResult.value = null
+  previewError.value = ''
+  previewBusy.value = false
+}, { deep: true })
+async function previewChunks() {
+  if (!uploadFile.value || previewBusy.value) return
+  const version = ++previewVersion
+  previewBusy.value = true
+  previewError.value = ''
+  try {
+    const result = await previewKnowledgeUpload(uploadFile.value, chunkForm, uploadCleanConfig.value)
+    if (version === previewVersion) previewResult.value = result
+  } catch (e) {
+    if (version === previewVersion) previewError.value = message(e, '分段预览失败')
+  } finally {
+    if (version === previewVersion) previewBusy.value = false
+  }
 }
 
 function pickFile(event: Event): void {
@@ -742,13 +896,7 @@ async function doUpload(): Promise<void> {
       title: uploadTitle.value.trim() || undefined,
       knowledgeSetIds: parseIds(uploadKs.value),
       chunkConfig: { ...chunkForm, separator: chunkForm.separator || '\n\n' },
-      cleanConfig: cleanStrategy.value === 'STRATEGY'
-        ? { strategy: 'STRATEGY', strategyId: cleanStrategyId.value }
-        : {
-            strategy: cleanStrategy.value,
-            customRules: customCleanRules.value.filter((r) => r.pattern),
-            excludePatterns: excludePatterns.value.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
-          },
+      cleanConfig: uploadCleanConfig.value,
     })
     toast.success(`已上传：版本 #${out.docVersionId}，${chunkSummary.value}，清洗策略：${cleanSummary.value}；后台正在解析与索引`)
     uploadOpen.value = false
@@ -757,6 +905,75 @@ async function doUpload(): Promise<void> {
     uploadError.value = message(e, '上传失败')
   } finally {
     uploadBusy.value = false
+  }
+}
+
+/* ---------- 清洗结果回看（M4-47：看清“清洗成什么样”） ---------- */
+const cleanResultOpen = ref(false)
+const cleanResultTarget = ref<KnowledgeDocumentRowDto | null>(null)
+const cleanResult = ref<CleanResultDto | null>(null)
+const cleanResultBusy = ref(false)
+const cleanResultError = ref('')
+const cleanSectionIndex = ref(-1)
+
+const cleanFullText = computed(() =>
+  (cleanResult.value?.sections ?? []).map((s) => s.text).join('\n\n'),
+)
+const cleanShownText = computed(() => {
+  const result = cleanResult.value
+  if (!result) return ''
+  const idx = cleanSectionIndex.value
+  return idx >= 0 && idx < result.sections.length ? result.sections[idx].text : cleanFullText.value
+})
+const cleanReductionPct = computed(() => {
+  const result = cleanResult.value
+  if (!result || !result.rawChars || result.rawChars <= 0) return null
+  if (result.cleanChars >= result.rawChars) return null
+  return Math.round((1 - result.cleanChars / result.rawChars) * 100)
+})
+const CLEAN_STRATEGY_LABELS: Record<string, string> = {
+  NONE: '不清洗',
+  BASIC: '基础清洗',
+  STANDARD: '标准清洗（推荐）',
+  CUSTOM: '自定义规则',
+  STRATEGY: '自定义策略库',
+}
+
+const cleanStrategyText = computed(() => {
+  const result = cleanResult.value
+  if (!result) return ''
+  if (result.stepSummary) return result.stepSummary
+  const hit = cleanStrategies.value.find((s) => s.value === result.strategy)
+  return hit?.label ?? CLEAN_STRATEGY_LABELS[result.strategy] ?? result.strategy ?? '—'
+})
+
+async function openCleanResult(row: KnowledgeDocumentRowDto): Promise<void> {
+  cleanResultTarget.value = row
+  cleanResultOpen.value = true
+  cleanResult.value = null
+  cleanResultError.value = ''
+  cleanSectionIndex.value = -1
+  cleanResultBusy.value = true
+  try {
+    cleanResult.value = await fetchDocumentCleanResult(row.docVersionId)
+  } catch (e) {
+    cleanResultError.value = message(e, '读取清洗结果失败')
+  } finally {
+    cleanResultBusy.value = false
+  }
+}
+
+function retryCleanResult(): void {
+  if (cleanResultTarget.value) void openCleanResult(cleanResultTarget.value)
+}
+
+async function copyCleanText(): Promise<void> {
+  if (!cleanShownText.value) return
+  try {
+    await navigator.clipboard.writeText(cleanShownText.value)
+    toast.success('已复制到剪贴板')
+  } catch {
+    toast.error('当前环境不允许访问剪贴板，请手动选择文本复制')
   }
 }
 
@@ -972,115 +1189,12 @@ async function republish(row: KnowledgeDocumentRowDto): Promise<void> {
 }
 
 function canRetry(row: KnowledgeDocumentRowDto): boolean {
-  return ['FAILED', 'MANUAL_REVIEW', 'INDEXING'].includes(row.versionStatus)
+  return ['FAILED', 'MANUAL_REVIEW', 'INDEXING', 'INDEX_STALE', 'PUBLISHED'].includes(row.versionStatus)
 }
 
-/* ---------- Wiki 源 ---------- */
-const sourceOpen = ref(false)
-const sourceEditing = ref<WikiSourceDto | null>(null)
-const sourceBusy = ref(false)
-const sourceFormError = ref('')
-const sourceForm = reactive({
-  name: '',
-  baseUrl: '',
-  spaceKey: '',
-  ksIds: [] as number[],
-  credentialRef: null as number | null,
-})
-
-function openSourceCreate(): void {
-  sourceEditing.value = null
-  sourceForm.name = ''
-  sourceForm.baseUrl = ''
-  sourceForm.spaceKey = ''
-  sourceForm.ksIds = sets.value[0] ? [Number(sets.value[0].ksId)] : []
-  sourceForm.credentialRef = null
-  sourceFormError.value = ''
-  sourceOpen.value = true
-}
-
-function openSourceEdit(row: WikiSourceDto): void {
-  sourceEditing.value = row
-  sourceForm.name = row.name
-  sourceForm.baseUrl = row.baseUrl
-  sourceForm.spaceKey = row.spaceKey
-  sourceForm.ksIds = row.knowledgeSetIds.map((id) => Number(id))
-  sourceForm.credentialRef = row.credentialRef == null ? null : Number(row.credentialRef)
-  sourceFormError.value = ''
-  sourceOpen.value = true
-}
-
-async function saveSource(): Promise<void> {
-  sourceFormError.value = ''
-  const common = {
-    name: sourceForm.name.trim(),
-    baseUrl: sourceForm.baseUrl.trim(),
-    spaceKey: sourceForm.spaceKey.trim(),
-    knowledgeSetIds: [...sourceForm.ksIds],
-  }
-  if (!common.name || !common.baseUrl || !common.spaceKey) {
-    sourceFormError.value = '名称 / 地址 / 空间标识均为必填'
-    return
-  }
-  if (!common.knowledgeSetIds.length) {
-    sourceFormError.value = '请至少选择一个目标知识库'
-    return
-  }
-  sourceBusy.value = true
-  try {
-    if (sourceEditing.value) {
-      await updateWikiSource(sourceEditing.value.sourceId, {
-        ...common,
-        credentialRef: sourceForm.credentialRef,
-        expectedRevision: sourceEditing.value.revision,
-      })
-      toast.success('Wiki 源已更新')
-    } else {
-      await createWikiSource({
-        ...common,
-        credentialRef: sourceForm.credentialRef,
-      })
-      toast.success('Wiki 源已创建（保存前已做出站校验）')
-    }
-    sourceOpen.value = false
-    await loadSources()
-  } catch (e) {
-    sourceFormError.value = message(e, '保存失败')
-  } finally {
-    sourceBusy.value = false
-  }
-}
-
-async function toggleSource(row: WikiSourceDto): Promise<void> {
-  try {
-    const next = row.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE'
-    await setWikiSourceStatus(row.sourceId, next, row.revision)
-    toast.success(`同步源已${next === 'ACTIVE' ? '启用' : '停用'}`)
-    await loadSources()
-  } catch (e) {
-    sourceError.value = message(e, '启停失败')
-  }
-}
-
-async function runSync(row: WikiSourceDto): Promise<void> {
-  syncingId.value = row.sourceId
-  try {
-    const out = await syncWikiSource(row.sourceId)
-    toast.success(
-      `同步完成：新增 ${out.created} / 更新 ${out.updated} / 未变 ${out.unchanged} / ` +
-      `下架 ${out.deprecated}（水位${out.advanced ? '已推进' : '未变'}）`)
-    await Promise.all([loadSources(), loadDocs()])
-  } catch (e) {
-    sourceError.value = message(e, '同步失败')
-    await loadSources()
-  } finally {
-    syncingId.value = null
-  }
-}
-
-function cursorText(row: WikiSourceDto): string {
-  const at = row.cursorJson['last_updated_at']
-  return typeof at === 'string' && at ? at.replace('T', ' ').slice(0, 19) : '—'
+function retryLabel(row: KnowledgeDocumentRowDto): string {
+  return row.versionStatus === 'PUBLISHED' || row.versionStatus === 'INDEX_STALE'
+    ? '重建索引' : '重试'
 }
 
 /* ---------- 案例入库 ---------- */
@@ -1149,11 +1263,78 @@ async function doIngest(): Promise<void> {
 /* ---------- 检索测试 / 附件下载 ---------- */
 const searchQuery = ref('')
 const searchTopK = ref('8')
+const manualWeight = ref(false)
+const keywordPercent = ref(50)
+const scoreByChunk = computed(() => new Map(searchResult.value?.items.map(item => [item.chunkId, item])))
 const searchKsIds = ref<number[]>([])
 const searchBusy = ref(false)
 const searchError = ref('')
 const searchResult = ref<KnowledgeSearchResultDto | null>(null)
 const downloadingId = ref<number | null>(null)
+
+/* ---------- 索引诊断（M4-58 BM25） ---------- */
+const indexStatus = ref<VectorIndexStatusDto | null>(null)
+const indexBusy = ref(false)
+
+const KEYWORD_SOURCE_LABELS: Record<string, string> = {
+  bm25: 'BM25',
+  bm25_empty: 'BM25 无命中',
+  chunk_term_fallback: '词表兜底',
+  chunk_term: '词表近似',
+  legacy_collection: '旧集合降级',
+  bm25_error: 'BM25 不可用',
+  none: '',
+}
+
+const keywordSourceLabel = computed(() => {
+  const debug = searchResult.value?.debug as Record<string, unknown> | undefined
+  const src = typeof debug?.keyword_source === 'string' ? debug.keyword_source : ''
+  return KEYWORD_SOURCE_LABELS[src] ?? ''
+})
+
+/** 重排状态（M4-61）：model=已生效，degraded=服务不可用但检索仍可用，disabled=未开启 */
+const rerankLabel = computed(() => {
+  const debug = searchResult.value?.debug as Record<string, unknown> | undefined
+  const info = debug?.rerank as Record<string, unknown> | undefined
+  if (!info) return ''
+  const src = typeof info.source === 'string' ? info.source : ''
+  const model = typeof info.model === 'string' && info.model ? info.model : ''
+  if (src === 'model') return model ? `重排 ${model}` : '重排已生效'
+  if (src === 'degraded') return '重排降级（保持融合排序）'
+  if (src === 'unavailable') return '重排未就绪（保持融合排序）'
+  return ''
+})
+
+async function loadIndexStatus(): Promise<void> {
+  indexBusy.value = true
+  try {
+    indexStatus.value = await fetchVectorIndexStatus()
+  } catch (e) {
+    toast.error(message(e, '读取索引状态失败'))
+  } finally {
+    indexBusy.value = false
+  }
+}
+
+async function upgradeIndex(): Promise<void> {
+  if (!window.confirm(
+    '确认升级当前向量集合为 BM25 索引？\n\n'
+    + 'Milvus 不支持原地改结构，会删除并重建集合，随后自动重建该集合内全部已发布文档。\n'
+    + '重建期间向量检索与 BM25 会短暂不可用。',
+  )) return
+  indexBusy.value = true
+  try {
+    const out = await upgradeVectorIndex()
+    const queued = Number(out.queued ?? 0)
+    toast.success(queued ? `已开始重建 ${queued} 个版本` : '集合已是 BM25 结构，无需升级')
+    await loadIndexStatus()
+    await loadDocs()
+  } catch (e) {
+    toast.error(message(e, '升级索引失败'))
+  } finally {
+    indexBusy.value = false
+  }
+}
 
 function toggleSearchKs(id: number): void {
   const idx = searchKsIds.value.indexOf(id)
@@ -1182,6 +1363,7 @@ async function runSearch(): Promise<void> {
     searchResult.value = await searchKnowledge({
       knowledgeSetIds: [...searchKsIds.value],
       query: searchQuery.value.trim(),
+      keywordWeight: manualWeight.value ? keywordPercent.value / 100 : undefined,
       topK,
     })
   } catch (e) {
@@ -1205,261 +1387,239 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
 </script>
 
 <template>
-  <div class="page knowledge">
+  <div class="page page--workspace knowledge">
     <header class="page-head">
       <div>
-        <p class="page-kicker">知识 · KNOWLEDGE</p>
-        <h1 class="page-title">知识库配置</h1>
-        <p class="page-desc">
-          按资料类型建库（如「运维手册」「故障案例」「制度规范」），文档上传时归入对应知识库；
-          每个库可单独配置检索策略、挂载成员文档，检索测试与服务授权都以整个知识库为单位。
-        </p>
+        <button v-if="!overview" class="kb-back" @click="overview = true">← 知识库</button>
+        <h1 class="page-title">{{ overview ? '知识库' : activeSet?.name || '全部文档' }}</h1>
       </div>
       <div class="head-actions">
-        <BaseButton @click="openUpload">上传文档</BaseButton>
-        <BaseButton @click="openCase">案例入库</BaseButton>
-        <BaseButton type="primary" @click="openKsCreate">新建知识库</BaseButton>
+        <BaseButton v-if="overview" type="primary" @click="openKsCreate">＋ 创建知识库</BaseButton>
+        <BaseButton v-else type="primary" @click="openUpload">＋ 添加文档</BaseButton>
+        <details class="more">
+          <summary class="more-btn">更多</summary>
+          <div class="more-pop">
+            <button type="button" @click="openCase">案例入库</button>
+          </div>
+        </details>
       </div>
     </header>
 
-    <!-- 知识库目录：一类资料一个库；上传归库，检索/授权按整库 -->
-    <section class="panel libs">
-      <header class="panel-head">
-        <div>
-          <h2 class="panel-title">知识库目录</h2>
-          <p class="panel-desc">点击卡片切换到该库的文档；编辑或删除在卡片右上角。</p>
-        </div>
-        <span class="panel-meta mono">{{ sets.length }} 个库</span>
-      </header>
-      <div class="ks-grid">
-        <button
-          type="button"
-          class="ks-card"
-          :class="{ on: activeKsId === null }"
-          @click="selectKs(null)"
-        >
-          <span class="ks-name">全部文档</span>
-          <span class="ks-meta">不按知识库筛选</span>
-          <span class="ks-count mono">{{ total }} 篇</span>
+    <section v-if="overview" class="kb-directory">
+      <div class="kb-filters">
+        <input v-model="ksFilter" type="search" placeholder="搜索名称或分类" aria-label="搜索知识库" />
+        <BaseButton @click="openCategoryManager">分类管理</BaseButton>
+        <BaseButton @click="selectKs(null)">查看全部文档</BaseButton>
+      </div>
+      <ErrorState v-if="directoryError" :text="directoryError" @retry="loadSets" />
+      <p v-else-if="directoryBusy" role="status">正在加载知识库…</p>
+      <div v-else-if="filteredSets.length" class="kb-grid">
+        <article v-for="s in filteredSets" :key="s.ksId" class="kb-item">
+        <button class="kb-card" @click="selectKs(Number(s.ksId))">
+          <span class="kb-book" aria-hidden="true">▤</span><strong>{{ s.name }}</strong>
+          <span>{{ s.category || '未分类' }}</span>
+          <small>{{ s.documentCount ?? s.memberCount ?? 0 }} 篇文档{{ s.status === 'DISABLED' ? ' · 已停用' : '' }}</small>
         </button>
-        <button
-          v-for="s in sets"
-          :key="s.ksId"
-          type="button"
-          class="ks-card"
-          :class="{ on: activeKsId === Number(s.ksId) }"
-          @click="selectKs(Number(s.ksId))"
+        <details class="kb-menu" name="knowledge-card-menu">
+          <summary :aria-label="s.name + '的更多操作'">•••</summary>
+          <button @click="removeKs(s)">删除知识库</button>
+        </details></article>
+      </div>
+      <EmptyState v-else :text="ksFilter ? '没有匹配的知识库' : '还没有知识库，点击「创建知识库」开始添加资料。'" />
+    </section>
+    <div v-else class="kb-work">
+      <nav class="kb-nav" aria-label="知识库操作">
+        <button :aria-pressed="!toolOpen" @click="toolOpen = false">文档</button>
+        <button :aria-pressed="toolOpen" @click="toolOpen = true">召回测试</button>
+        <template v-if="activeSet">
+          <button @click="openKsEdit(activeSet)">知识库设置</button>
+          <button @click="openKsMembers(activeSet)">管理成员文档</button>
+
+        </template>
+      </nav>
+      <section v-if="!toolOpen" class="kb-content">
+      <h2>文档</h2>
+      <div class="ws-toolbar">
+        <span class="ws-toolbar-label mono">共 {{ total }} 篇</span>
+        <span class="spacer" />
+        <select
+          v-model="statusFilter"
+          class="filter-select"
+          aria-label="文档状态筛选"
+          @change="page = 1; loadDocs()"
         >
-          <span class="ks-name">{{ s.name }}</span>
-          <span class="ks-meta">
-            {{ s.category || '未分类' }} · {{ labelOf(KNOWLEDGE_GRADE_LABELS, s.grade || 'INTERNAL') }}
-          </span>
-          <span class="ks-count mono">{{ s.documentCount ?? s.memberCount ?? 0 }} 篇</span>
-          <span class="ks-actions">
-            <span class="ks-act" role="button" tabindex="0" @click.stop="openKsMembers(s)" @keydown.enter.stop="openKsMembers(s)">成员</span>
-            <span class="ks-act" role="button" tabindex="0" @click.stop="openKsEdit(s)" @keydown.enter.stop="openKsEdit(s)">编辑</span>
-            <span class="ks-act danger" role="button" tabindex="0" @click.stop="removeKs(s)" @keydown.enter.stop="removeKs(s)">删除</span>
-          </span>
+          <option value="">全部状态</option>
+          <option value="UPLOADED">已上传</option>
+          <option value="PARSING">解析中</option>
+          <option value="CHUNKING">分段中</option>
+          <option value="INDEXING">索引中</option>
+          <option value="PUBLISHED">启用</option>
+          <option value="FAILED">失败</option>
+          <option value="MANUAL_REVIEW">待人工复核</option>
+          <option value="DEPRECATED">已下架</option>
+        </select>
+        <button class="ghost-action" type="button" @click="page = 1; loadDocs()">刷新</button>
+        <button class="ghost-action" type="button" :disabled="indexBusy" @click="loadIndexStatus">
+          索引状态
         </button>
+
       </div>
-      <EmptyState v-if="!sets.length" text="还没有知识库：先新建一个，例如「运维手册」" />
-    </section>
 
-    <section class="panel docs">
-      <header class="panel-head">
-        <div>
-          <h2 class="panel-title">文档</h2>
-          <p class="panel-desc">
-            {{ activeKsId === null ? '全部知识库的文档版本' : `当前：${ksName(activeKsId)}` }}
-          </p>
-        </div>
-        <div class="doc-filters">
-          <select v-model="statusFilter" class="filter-select" aria-label="文档状态筛选">
-            <option value="">全部状态</option>
-            <option value="UPLOADED">已上传</option>
-            <option value="PARSING">解析中</option>
-            <option value="CHUNKING">分段中</option>
-            <option value="INDEXING">索引中</option>
-            <option value="PUBLISHED">启用</option>
-            <option value="FAILED">失败</option>
-            <option value="MANUAL_REVIEW">待人工复核</option>
-            <option value="DEPRECATED">已下架</option>
-          </select>
-          <button class="ghost-action" type="button" @click="page = 1; loadDocs()">查询</button>
-        </div>
-      </header>
-
-      <ErrorState v-if="error" :text="error" @retry="loadDocs" />
-      <BaseTable v-else :columns="columns" :rows="docs" row-key="docVersionId" :loading="loading">
-        <template #cell-ksIds="{ value }">
-          <span class="ks-tag">{{ ksNames(value as number[]) }}</span>
-        </template>
-        <template #cell-versionStatus="{ row }">
-          <StatusTag
-            :tone="docStateTone(row as KnowledgeDocumentRowDto)"
-            :text="docStateText(row as KnowledgeDocumentRowDto)"
-          />
-        </template>
-        <template #cell-errorSummary="{ value }">
-          <span class="err-cell" :title="String(value ?? '')">{{ value || '—' }}</span>
-        </template>
-        <template #cell-publishedAt="{ value }">
-          <span class="mono">{{ fmt(value as string | null) }}</span>
-        </template>
-        <template #cell-actions="{ row }">
-          <div class="row-actions">
-            <BaseButton @click="openChunkConfig(row as KnowledgeDocumentRowDto)">分段</BaseButton>
-            <BaseButton
-              :loading="downloadingId === (row as KnowledgeDocumentRowDto).docVersionId"
-              @click="downloadAttachment((row as KnowledgeDocumentRowDto).docVersionId, (row as KnowledgeDocumentRowDto).title)"
-            >
-              原件
-            </BaseButton>
-            <BaseButton
-              v-if="canRetry(row as KnowledgeDocumentRowDto)"
-              :loading="actingId === (row as KnowledgeDocumentRowDto).docVersionId"
-              @click="reprocess(row as KnowledgeDocumentRowDto)"
-            >
-              重试
-            </BaseButton>
-            <BaseButton
-              v-if="(row as KnowledgeDocumentRowDto).docStatus === 'ACTIVE'"
-              :loading="actingId === (row as KnowledgeDocumentRowDto).docVersionId"
-              @click="deprecate(row as KnowledgeDocumentRowDto)"
-            >
-              下架
-            </BaseButton>
-            <BaseButton
-              v-if="(row as KnowledgeDocumentRowDto).versionStatus === 'DEPRECATED'"
-              :loading="actingId === (row as KnowledgeDocumentRowDto).docVersionId"
-              @click="republish(row as KnowledgeDocumentRowDto)"
-            >
-              重新上架
-            </BaseButton>
-          </div>
-        </template>
-        <template #empty>
-          <EmptyState text="暂无知识文档，先上传或配置 Wiki 同步源" />
-        </template>
-      </BaseTable>
-
-      <footer class="doc-pager">
-        <span class="mono doc-total">共 {{ total }} 条 · 第 {{ page }} 页</span>
-        <div class="doc-pager-btns">
-          <button class="pager-btn" type="button" :disabled="page <= 1" @click="page -= 1; loadDocs()">上一页</button>
-          <button class="pager-btn" type="button" :disabled="page * pageSize >= total" @click="page += 1; loadDocs()">下一页</button>
-        </div>
-      </footer>
-    </section>
-
-    <!-- 检索测试 -->
-    <section class="card">
-      <header class="card-head">
-        <div>
-          <h3 class="card-title">检索测试</h3>
-          <p class="hint">
-            通道：精确匹配 / 关键词 / 向量（Milvus），RRF 融合后按父段恢复；结果只来自所选知识集的
-            ACTIVE 成员版本，越权内容不会出现。向量通道不可用时在“降级”中标注。
-          </p>
-        </div>
-        <BaseButton type="primary" :loading="searchBusy" @click="runSearch">检索</BaseButton>
-      </header>
-      <div class="search-bar">
-        <BaseInput v-model="searchQuery" label="检索词" placeholder="例如：数据库连接数过高" />
-        <BaseInput v-model="searchTopK" label="Top K" placeholder="8" />
+      <div v-if="indexStatus" class="index-status">
+        <span class="index-dot" :class="{ ok: indexStatus.bm25Ready }" />
+        <span>
+          BM25：{{ indexStatus.bm25Ready ? '已启用' : (indexStatus.bm25Enabled ? '未就绪' : '已关闭') }}
+          · 集合 <span class="mono">{{ indexStatus.collection || '未配置' }}</span>
+          <template v-if="indexStatus.exists">
+            · 维度 {{ indexStatus.dim ?? '—' }}
+            · Milvus {{ indexStatus.rows }} 行 / 库内 {{ indexStatus.dbChunks }} 段
+            <span v-if="indexStatus.drift" class="index-warn">（行数不一致，建议重建索引）</span>
+          </template>
+          <template v-else> · 集合尚未创建，下次入库自动按 BM25 建</template>
+        </span>
+        <button
+          v-if="indexStatus.exists && !indexStatus.bm25Ready"
+          class="ghost-action"
+          type="button"
+          :disabled="indexBusy"
+          @click="upgradeIndex"
+        >
+          升级并重建 BM25
+        </button>
+        <button class="ghost-action" type="button" @click="indexStatus = null">收起</button>
       </div>
-      <div class="ks-picker">
-        <span class="ks-label">知识集</span>
-        <label v-for="s in sets" :key="s.ksId" class="ks-chip">
-          <input
-            type="checkbox"
-            :checked="searchKsIds.includes(s.ksId)"
-            @change="toggleSearchKs(s.ksId)"
-          />
-          {{ s.name }}
-        </label>
-        <span v-if="!sets.length" class="hint">暂无可用知识集</span>
-      </div>
-      <p v-if="searchError" class="err" role="alert">{{ searchError }}</p>
-      <template v-if="searchResult">
-        <p class="hint">
-          命中 {{ searchResult.total }} 条 · 引用 {{ searchResult.citations.length }} 条
-          <span v-if="searchResult.degraded.length"> · 降级通道：{{ searchResult.degraded.join(', ') }}</span>
-        </p>
-        <div v-if="searchResult.citations.length" class="cite-list">
-          <article v-for="(c, i) in searchResult.citations" :key="c.chunkId" class="cite">
-            <div class="cite-head">
-              <b>[{{ i + 1 }}] {{ c.docName }}</b>
-              <span class="mono">v{{ c.version }} · {{ c.sectionPath || '—' }} · chunk #{{ c.chunkSeq }}</span>
+
+      <div class="ws-main-body">
+        <ErrorState v-if="error" :text="error" @retry="loadDocs" />
+        <BaseTable v-else :columns="columns" :rows="docs" row-key="docVersionId" :loading="loading">
+          <template #cell-ksIds="{ value }">
+            <span class="ks-tag">{{ ksNames(value as number[]) }}</span>
+          </template>
+          <template #cell-versionStatus="{ row }">
+            <StatusTag
+              :tone="docStateTone(row as KnowledgeDocumentRowDto)"
+              :text="docStateText(row as KnowledgeDocumentRowDto)"
+            />
+          </template>
+          <template #cell-publishedAt="{ value }">
+            <span class="mono">{{ fmt(value as string | null) }}</span>
+          </template>
+          <template #cell-actions="{ row }">
+            <div class="row-actions">
+              <BaseButton @click="openChunkConfig(row as KnowledgeDocumentRowDto)">分段</BaseButton>
+              <BaseButton @click="openCleanResult(row as KnowledgeDocumentRowDto)">清洗</BaseButton>
               <BaseButton
-                :loading="downloadingId === c.documentVersionId"
-                @click="downloadAttachment(c.documentVersionId, c.docName)"
+                :loading="downloadingId === (row as KnowledgeDocumentRowDto).docVersionId"
+                @click="downloadAttachment((row as KnowledgeDocumentRowDto).docVersionId, (row as KnowledgeDocumentRowDto).title)"
               >
-                下载原文
+                原件
+              </BaseButton>
+              <BaseButton
+                v-if="canRetry(row as KnowledgeDocumentRowDto)"
+                :loading="actingId === (row as KnowledgeDocumentRowDto).docVersionId"
+                @click="reprocess(row as KnowledgeDocumentRowDto)"
+              >
+                {{ retryLabel(row as KnowledgeDocumentRowDto) }}
+              </BaseButton>
+              <BaseButton
+                v-if="(row as KnowledgeDocumentRowDto).docStatus === 'ACTIVE'"
+                :loading="actingId === (row as KnowledgeDocumentRowDto).docVersionId"
+                @click="deprecate(row as KnowledgeDocumentRowDto)"
+              >
+                下架
+              </BaseButton>
+              <BaseButton
+                v-if="(row as KnowledgeDocumentRowDto).versionStatus === 'DEPRECATED'"
+                :loading="actingId === (row as KnowledgeDocumentRowDto).docVersionId"
+                @click="republish(row as KnowledgeDocumentRowDto)"
+              >
+                重新上架
               </BaseButton>
             </div>
-            <p class="cite-body">{{ c.snippet }}</p>
-          </article>
-        </div>
-        <EmptyState v-else text="没有命中内容（可换关键词或检查知识集成员）" />
-        <details v-if="searchResult.items.length" class="raw-items">
-          <summary>原始命中片段（{{ searchResult.items.length }}）</summary>
-          <div v-for="it in searchResult.items" :key="it.chunkId" class="raw-item">
-            <span class="mono">#{{ it.chunkId }} · RRF {{ it.rrfScore }} · {{ it.channels.join('/') }}</span>
-            <p>{{ it.content }}</p>
-          </div>
-        </details>
-      </template>
-    </section>
+          </template>
+          <template #empty>
+            <EmptyState text="暂无知识文档，先上传文档或从文档目录导入" />
+          </template>
+        </BaseTable>
 
-    <!-- Wiki 同步源 -->
-    <section class="card">
-      <header class="card-head">
-        <div>
-          <h3 class="card-title">Wiki 同步源</h3>
-          <p class="hint">
-            把 Confluence/Wiki 空间里的页面增量同步到指定知识库：按 (更新时间, page_id) 断点续拉，
-            同一页面只保留最新版本，内容未变不升版本；上游删除（trashed）的页面按 WIKI_DELETED 下架。
-          </p>
-        </div>
-        <BaseButton type="primary" @click="openSourceCreate">新建同步源</BaseButton>
-      </header>
-      <ErrorState v-if="sourceError" :text="sourceError" @retry="loadSources" />
-      <BaseTable v-else :columns="sourceColumns" :rows="sources" row-key="sourceId">
-        <template #cell-status="{ value }">
-          <StatusTag :tone="tone(String(value))" :text="labelOf(KNOWLEDGE_STATUS_LABELS, value)" />
-        </template>
-        <template #cell-cursor="{ row }">
-          <span class="mono">{{ cursorText(row as WikiSourceDto) }}</span>
-        </template>
-        <template #cell-lastSyncAt="{ row }">
-          <span class="mono">{{ fmt((row as WikiSourceDto).lastSyncAt) }}</span>
-        </template>
-        <template #cell-knowledgeSetIds="{ row }">
-          <span>{{ ksNames((row as WikiSourceDto).knowledgeSetIds) }}</span>
-        </template>
-        <template #cell-lastError="{ value }">
-          <span class="err-cell" :title="String(value ?? '')">{{ value || '—' }}</span>
-        </template>
-        <template #cell-actions="{ row }">
-          <div class="row-actions">
-            <BaseButton
-              :loading="syncingId === (row as WikiSourceDto).sourceId"
-              @click="runSync(row as WikiSourceDto)"
-            >
-              同步
-            </BaseButton>
-            <BaseButton @click="openSourceEdit(row as WikiSourceDto)">编辑</BaseButton>
-            <BaseButton @click="toggleSource(row as WikiSourceDto)">
-              {{ (row as WikiSourceDto).status === 'ACTIVE' ? '停用' : '启用' }}
-            </BaseButton>
+        <footer class="doc-pager">
+          <span class="mono doc-total">共 {{ total }} 条 · 第 {{ page }} 页</span>
+          <div class="doc-pager-btns">
+            <button class="pager-btn" type="button" :disabled="page <= 1" @click="page -= 1; loadDocs()">上一页</button>
+            <button class="pager-btn" type="button" :disabled="page * pageSize >= total" @click="page += 1; loadDocs()">下一页</button>
           </div>
-        </template>
-        <template #empty>
-          <EmptyState text="尚未配置 Wiki 同步源" />
-        </template>
-      </BaseTable>
-    </section>
+        </footer>
+      </div>
+
+      </section>
+      <section v-else class="kb-content">
+        <h2>召回测试</h2>
+        <div class="kb-test"><div class="kb-query">
+          <label for="kb-query">查询文本</label>
+          <textarea id="kb-query" v-model="searchQuery" rows="5" placeholder="输入一个问题，查看知识库召回的原文片段"></textarea>
+          <label><input type="checkbox" v-model="manualWeight" /> 自定义混合检索权重</label>
+          <label v-if="manualWeight" class="kb-weight">关键词 {{ keywordPercent }}% · 向量 {{ 100 - keywordPercent }}%
+            <input type="range" min="0" max="100" v-model.number="keywordPercent" aria-label="关键词权重" />
+            <small>本次按加权融合分排序，调整后点击「开始检索」。</small>
+          </label>
+          <BaseInput v-model="searchTopK" label="Top K" placeholder="8" />
+          <div class="ks-picker">
+            <span class="ks-label">检索范围</span>
+            <label v-for="s in sets" :key="s.ksId" class="ks-chip">
+              <input
+                type="checkbox"
+                :checked="searchKsIds.includes(s.ksId)"
+                @change="toggleSearchKs(s.ksId)"
+              />
+              {{ s.name }}
+            </label>
+            <span v-if="!sets.length" class="hint">暂无可用知识库</span>
+          </div>
+          <BaseButton type="primary" class="search-submit" :loading="searchBusy" @click="runSearch">
+            开始检索
+          </BaseButton>
+
+          <p v-if="searchError" class="err" role="alert">{{ searchError }}</p>
+
+          </div><div class="kb-results" aria-live="polite"><h3>召回结果</h3>
+          <template v-if="searchResult">
+            <p class="hint">
+              命中 {{ searchResult.total }} 条 · 引用 {{ searchResult.citations.length }} 条
+              <span v-if="keywordSourceLabel"> · 关键词：{{ keywordSourceLabel }}</span>
+              <span v-if="rerankLabel"> · {{ rerankLabel }}</span>
+              <span v-if="searchResult.degraded.length"> · 降级通道：{{ searchResult.degraded.join(', ') }}</span>
+            </p>
+            <div v-if="searchResult.citations.length" class="cite-list">
+              <article v-for="(c, i) in searchResult.citations" :key="c.chunkId" class="cite">
+                <div class="cite-head">
+                  <b>[{{ i + 1 }}] {{ c.docName }}</b>
+                  <span class="mono">v{{ c.version }} · {{ c.sectionPath || '—' }} · #{{ c.chunkSeq }}</span>
+                </div>
+                <p v-if="scoreByChunk.has(c.chunkId)" class="mono">融合分 {{ scoreByChunk.get(c.chunkId)?.rrfScoreBeforeRerank ?? scoreByChunk.get(c.chunkId)?.rrfScore }}<span v-if="scoreByChunk.get(c.chunkId)?.rerankScore != null"> · 重排分 {{ scoreByChunk.get(c.chunkId)?.rerankScore }}</span></p>
+                <p class="cite-body">{{ c.snippet }}</p>
+                <BaseButton
+                  :loading="downloadingId === c.documentVersionId"
+                  @click="downloadAttachment(c.documentVersionId, c.docName)"
+                >
+                  下载原文
+                </BaseButton>
+              </article>
+            </div>
+            <EmptyState v-else text="没有命中内容（可换关键词或检查知识库成员）" />
+            <details v-if="searchResult.items.length" class="raw-items">
+              <summary>原始命中片段（{{ searchResult.items.length }}）</summary>
+              <div v-for="it in searchResult.items" :key="it.chunkId" class="raw-item">
+                <span class="mono">#{{ it.chunkId }} · RRF {{ it.rrfScore }}<template v-if="it.rerankScore != null"> → 重排 {{ it.rerankScore }}</template> · {{ it.channels.join('/') }}</span>
+                <p>{{ it.content }}</p>
+              </div>
+            </details>
+          </template>
+          <p v-else-if="!searchBusy && !searchError" class="hint">
+            输入检索词后开始检索，命中片段会显示在这里。
+          </p>
+          </div></div>
+      </section>
+    </div>
 
     <!-- 新建 / 编辑知识库：基础信息 · 检索策略 · 成员文档（知识集能力已并入） -->
     <BaseDrawer
@@ -1468,7 +1628,7 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
       :width="840"
     >
       <div class="ks-drawer">
-        <nav class="ks-tabs" role="tablist">
+        <nav v-if="ksEditing" class="ks-tabs" role="tablist">
           <button type="button" :class="{ on: ksTab === 'basic' }" @click="switchKsTab('basic')">
             基础信息
           </button>
@@ -1486,42 +1646,52 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
         </nav>
 
         <section v-if="ksTab === 'basic'" class="form">
+          <h3 v-if="!ksEditing">基础信息</h3>
           <BaseInput v-model="ksForm.name" label="知识库名称" placeholder="如：运维手册" />
-          <BaseInput
-            v-model="ksForm.category"
-            label="分类（可选）"
-            placeholder="如：运维手册 / 故障案例 / 制度规范"
-          />
           <label class="field-inline">
-            <span class="label">分级</span>
-            <select v-model="ksForm.grade">
-              <option v-for="g in KNOWLEDGE_GRADE_OPTIONS" :key="g.value" :value="g.value">
-                {{ g.label }}
+            <span class="label">分类</span>
+            <select v-model="ksForm.categoryId">
+              <option :value="null">未分类</option>
+              <option v-for="c in categories" :key="c.categoryId" :value="c.categoryId">
+                {{ c.name }}
               </option>
             </select>
           </label>
-          <label v-if="ksEditing" class="field-inline">
-            <span class="label">状态</span>
-            <select v-model="ksForm.status">
-              <option value="ACTIVE">启用</option>
-              <option value="DISABLED">停用（被智能体引用时不允许）</option>
-            </select>
-          </label>
+          <div class="cat-inline">
+            <BaseInput
+              v-model="newCategoryName"
+              label="新建分类"
+              placeholder="分类名称，如：故障案例"
+            />
+            <BaseButton :loading="newCategoryBusy" @click="createCategoryInline">新建并选中</BaseButton>
+          </div>
+          <p class="hint">
+            分类统一在这里维护，避免随手输入产生重复分类；改名会影响所有使用该分类的知识库。
+          </p>
+          <div v-if="ksEditing" class="switch-field">
+            <span>状态</span>
+            <BaseSwitch
+              :model-value="ksForm.status === 'ACTIVE'"
+              :disabled="ksEditing.status === 'ACTIVE' && !!ksEditing.assistantRefCount"
+              label="知识库启用状态"
+              @change="(v: boolean) => (ksForm.status = v ? 'ACTIVE' : 'DISABLED')"
+            />
+            <em>{{ ksForm.status === 'ACTIVE' ? '启用' : '停用' }}</em>
+          </div>
+          <p v-if="ksEditing?.assistantRefCount && ksEditing.status === 'ACTIVE'" class="hint">
+            {{ ksEditing.assistantRefCount }} 个智能体配置正在引用此库。请在
+            <RouterLink to="/assistant-config">智能体发布</RouterLink>中解除知识库绑定并更新发布，再回来停用。
+          </p>
           <p v-if="ksEditing" class="hint">
             引用情况：{{ ksRefText(ksEditing) }}；当前策略：{{ ksPolicySummary(ksEditing) }}。
           </p>
-          <p class="hint">
-            分级只用于标注与筛选；谁能在检索/问答时使用哪个知识库，到「服务授权」按整库勾选。
-            新建后创建者会自动获得该库的数据授权。
-          </p>
+          <p class="hint">谁能使用该库在「服务授权」按整库分配。</p>
           <p v-if="ksError" class="err" role="alert">{{ ksError }}</p>
         </section>
 
-        <section v-else-if="ksTab === 'policy'" class="form">
-          <p class="hint">
-            检索策略按知识库整体生效：问答、检索测试和 Wiki 同步入库都使用这里的召回与重排参数；
-            字段来自后端策略目录，保存时只提交白名单内的键。
-          </p>
+        <section v-if="!ksEditing || ksTab === 'policy'" class="form">
+          <h3>检索策略</h3>
+          <p class="hint">对本知识库的问答与检索测试生效。</p>
           <section v-for="group in ksPolicyGroups" :key="group.title" class="policy-group">
             <header>
               <strong>{{ group.title }}</strong>
@@ -1563,11 +1733,8 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
           <p v-if="ksError" class="err" role="alert">{{ ksError }}</p>
         </section>
 
-        <section v-else class="members-tab">
-          <p class="hint">
-            挂载只决定“哪些文档版本属于这个知识库”；检索、问答与服务授权都按整库生效。
-            移除只解除归属，文档、分段和向量都不变。
-          </p>
+        <section v-if="ksTab === 'members'" class="members-tab">
+          <p class="hint">挂载决定哪些文档版本属于本库；移除只解除归属。</p>
           <div class="add-row">
             <label class="select-field grow">
               <span>挂载文档版本</span>
@@ -1621,16 +1788,73 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
       </template>
     </BaseDrawer>
 
+    <!-- 分类管理：统一维护分类字典（新建/改名/启停/删除），知识库表单只能从这里选 -->
+    <BaseDrawer v-model:open="categoryOpen" title="知识库分类管理" :width="620">
+      <div class="cat-manager">
+        <div class="cat-create">
+          <BaseInput v-model="newCategoryName" label="新建分类" placeholder="如：运维手册 / 故障案例" />
+          <BaseButton type="primary" :loading="newCategoryBusy" @click="addCategory">新建</BaseButton>
+        </div>
+        <p v-if="categoryError" class="err" role="alert">{{ categoryError }}</p>
+        <p v-if="categoryBusy" class="hint">正在加载分类…</p>
+        <p v-else-if="!categories.length" class="hint">还没有分类。分类用于给知识库归类，便于查找与整库授权。</p>
+        <table v-else class="cat-table">
+          <thead>
+            <tr>
+              <th>分类名称</th>
+              <th>知识库</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="c in categories" :key="c.categoryId">
+              <td>
+                <input
+                  v-model="categoryNames[c.categoryId]"
+                  class="cat-name-input"
+                  :aria-label="`分类名称 ${c.name}`"
+                  @keyup.enter="renameCategory(c)"
+                  @blur="renameCategory(c)"
+                />
+              </td>
+              <td class="mono">{{ c.ksCount }}</td>
+              <td>
+                <BaseSwitch
+                  :model-value="c.status === 'ACTIVE'"
+                  :label="`分类 ${c.name} 启用状态`"
+                  @change="toggleCategory(c)"
+                />
+                <em class="cat-status">{{ c.status === 'ACTIVE' ? '启用' : '停用' }}</em>
+              </td>
+              <td>
+                <BaseButton
+                  :disabled="c.ksCount > 0"
+                  :title="c.ksCount > 0 ? '仍有知识库使用该分类，先改分类再删除' : '删除分类'"
+                  @click="removeCategory(c)"
+                >
+                  删除
+                </BaseButton>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <template #footer>
+        <BaseButton @click="categoryOpen = false">关闭</BaseButton>
+      </template>
+    </BaseDrawer>
+
     <!-- 上传（三步向导：分段模式 → 文件 → 确认） -->
-    <BaseDrawer v-model:open="uploadOpen" title="上传知识文档" :width="620">
+    <BaseDrawer v-model:open="uploadOpen" title="上传知识文档" :width="uploadStep === 2 ? 1060 : 620">
       <div class="form">
         <ol class="wizard-steps">
-          <li :class="{ on: uploadStep === 1, done: uploadStep > 1 }"><b>1</b>分段模式</li>
-          <li :class="{ on: uploadStep === 2, done: uploadStep > 2 }"><b>2</b>选择文件</li>
+          <li :class="{ on: uploadStep === 1, done: uploadStep > 1 }"><b>1</b>选择文件</li>
+          <li :class="{ on: uploadStep === 2, done: uploadStep > 2 }"><b>2</b>分段与清洗</li>
           <li :class="{ on: uploadStep === 3 }"><b>3</b>确认上传</li>
         </ol>
 
-        <template v-if="uploadStep === 1">
+        <div v-if="uploadStep === 2" class="upload-preview"><div class="form">
           <p class="hint">先确定这段知识怎么切分。分段方式会随文档版本保存，后续重切沿用同一配置。</p>
           <div class="mode-cards">
             <button
@@ -1739,13 +1963,27 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
               </label>
             </template>
           </div>
-        </template>
+        </div><aside class="preview-pane">
+            <h3>分段预览</h3><p>{{ uploadFile?.name }}</p>
+            <BaseButton :loading="previewBusy" @click="previewChunks">预览分段</BaseButton>
+            <p v-if="previewError" role="alert" class="err">{{ previewError }}</p>
+            <template v-if="previewResult">
+              <p>共 {{ previewResult.total }} 段 · 展示前 {{ previewResult.chunks.length }} 段</p>
+              <p v-for="warning in previewResult.warnings" :key="warning">{{ warning }}</p>
+              <article v-for="(chunk,i) in previewResult.chunks" :key="i">
+                <strong>{{ i+1 }} · {{ chunk.child ? '子段' : chunkForm.mode === 'GENERAL' ? '文本段' : '父段' }} · {{ chunk.chars }} 字</strong>
+                <p>{{ chunk.text }}{{ chunk.chars > 1200 ? '…' : '' }}</p>
+              </article>
+            </template>
+            <p v-else-if="!previewBusy && !previewError">调整参数后点击预览，检查本次文件的切分效果。</p>
+          </aside></div>
 
-        <template v-else-if="uploadStep === 2">
+        <template v-else-if="uploadStep === 1">
           <label class="field-inline">
             <span class="label">文件（md / pdf / docx / xlsx / html / 图片）</span>
             <input type="file" accept=".md,.pdf,.docx,.xlsx,.html,.htm,.png,.jpg,.jpeg,.bmp,.tiff,.webp" @change="pickFile" />
           </label>
+          <span v-if="uploadFile" class="hint">已选择 {{ uploadFile.name }}</span>
           <BaseInput v-model="uploadTitle" label="标题（可选，默认取文件名）" />
           <div class="field-inline">
             <span class="label">归入知识库（可多选，留空表示稍后再归库）</span>
@@ -1784,6 +2022,69 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
         <BaseButton v-if="uploadStep < 3" type="primary" @click="nextUploadStep">下一步</BaseButton>
         <BaseButton v-else type="primary" :loading="uploadBusy" @click="doUpload">上传并处理</BaseButton>
       </template>
+    </BaseDrawer>
+
+    <!-- 清洗结果回看（M4-47） -->
+    <BaseDrawer v-model:open="cleanResultOpen" title="清洗结果回看" :width="920">
+      <div class="form">
+        <p v-if="cleanResultBusy" class="hint">读取中…</p>
+        <ErrorState v-else-if="cleanResultError" :text="cleanResultError" @retry="retryCleanResult" />
+        <template v-else-if="cleanResult">
+          <dl class="confirm">
+            <dt>文档</dt><dd>{{ cleanResultTarget?.title ?? '—' }}</dd>
+            <dt>版本状态</dt><dd>{{ labelOf(DOC_STATUS_LABELS, cleanResult.status) }}</dd>
+            <dt>清洗策略</dt><dd>{{ cleanStrategyText }}</dd>
+            <dt>字符变化</dt>
+            <dd>
+              <template v-if="cleanResult.rawChars != null">
+                {{ cleanResult.rawChars }} → {{ cleanResult.cleanChars }} 字
+                <span v-if="cleanReductionPct != null" class="clean-reduce">减少 {{ cleanReductionPct }}%</span>
+              </template>
+              <template v-else>{{ cleanResult.cleanChars }} 字（旧文档未记录清洗前字数）</template>
+            </dd>
+            <dt>章节 / 父段</dt><dd>{{ cleanResult.sectionCount }} 节 · {{ cleanResult.chunkTotal }} 个父段</dd>
+            <dt>快照时间</dt><dd>{{ cleanResult.savedAt ? fmt(cleanResult.savedAt) : '—' }}</dd>
+          </dl>
+          <p v-if="cleanResult.note" class="hint">{{ cleanResult.note }}</p>
+          <p v-if="cleanResult.truncated" class="hint">
+            正文超过快照上限（约 120 万字），此处只展示前部；检索仍使用完整分段。
+          </p>
+          <p v-if="cleanResult.warnings.length" class="clean-warn">
+            清洗告警：{{ cleanResult.warnings.join('；') }}
+          </p>
+
+          <section v-if="cleanResult.stepTrace?.length" class="clean-trace">
+            <div class="trace-title">执行步骤（{{ cleanResult.stepTrace.length }} 步）</div>
+            <ol>
+              <li v-for="(t, i) in cleanResult.stepTrace" :key="i">{{ t }}</li>
+            </ol>
+          </section>
+
+          <section class="clean-result">
+            <aside class="clean-nav">
+              <button type="button" :class="{ on: cleanSectionIndex < 0 }" @click="cleanSectionIndex = -1">
+                全文 <span>{{ cleanResult.cleanChars }} 字</span>
+              </button>
+              <button
+                v-for="(sec, idx) in cleanResult.sections"
+                :key="idx"
+                type="button"
+                :class="{ on: cleanSectionIndex === idx }"
+                @click="cleanSectionIndex = idx"
+              >
+                {{ sec.sectionPath || `第 ${idx + 1} 节` }} <span>{{ sec.chars }} 字</span>
+              </button>
+            </aside>
+            <div class="clean-body">
+              <header class="clean-body-head">
+                <span>{{ cleanSectionIndex < 0 ? '清洗后全文' : cleanResult.sections[cleanSectionIndex]?.sectionPath }}</span>
+                <BaseButton :disabled="!cleanShownText" @click="copyCleanText">复制正文</BaseButton>
+              </header>
+              <pre class="clean-text">{{ cleanShownText || '（空）' }}</pre>
+            </div>
+          </section>
+        </template>
+      </div>
     </BaseDrawer>
 
     <!-- 分段明细 + 配置查看 / 重切 -->
@@ -1958,58 +2259,6 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
       </template>
     </BaseDrawer>
 
-    <!-- 新建 / 编辑同步源 -->
-    <BaseDrawer
-      v-model:open="sourceOpen"
-      :title="sourceEditing ? `编辑同步源 · ${sourceEditing.name}` : '新建 Wiki 同步源'"
-      :width="620"
-    >
-      <div class="form">
-        <BaseInput v-model="sourceForm.name" label="名称" placeholder="运维知识库" />
-        <BaseInput
-          v-model="sourceForm.baseUrl"
-          label="Base URL"
-          placeholder="https://wiki.example.com"
-        />
-        <BaseInput v-model="sourceForm.spaceKey" label="空间标识 spaceKey" placeholder="OPS" />
-        <div class="field-block">
-          <span class="label">目标知识库（可多选）</span>
-          <BaseCheckList
-            v-model="sourceForm.ksIds"
-            :options="ksOptions"
-            empty-text="还没有知识库，请先在「知识库目录」新建"
-          />
-        </div>
-        <label class="field-inline">
-          <span class="label">凭据（可选，Bearer 注入）</span>
-          <select v-model="sourceForm.credentialRef" class="text-input">
-            <option :value="null">匿名访问（不用凭据）</option>
-            <option
-              v-if="sourceForm.credentialRef && !creds.some((c) => c.credentialId === sourceForm.credentialRef)"
-              :value="sourceForm.credentialRef"
-            >
-              已配置：#{{ sourceForm.credentialRef }}
-            </option>
-            <option v-for="c in creds" :key="c.credentialId" :value="c.credentialId">
-              {{ c.name }}（{{ c.refKey }}）
-            </option>
-          </select>
-        </label>
-        <p class="hint">
-          凭据在「密钥库」中创建后可在这里直接选择；匿名访问只适用于无鉴权的 Wiki。
-        </p>
-        <p class="hint">
-          保存与每次同步都会经 EgressGuard 校验：回环/私网默认拒绝，需在
-          OPS_EGRESS_PRIVATE_ALLOW 的 WIKI 项显式放行网段。
-        </p>
-        <p v-if="sourceFormError" class="err" role="alert">{{ sourceFormError }}</p>
-      </div>
-      <template #footer>
-        <BaseButton @click="sourceOpen = false">取消</BaseButton>
-        <BaseButton type="primary" :loading="sourceBusy" @click="saveSource">保存</BaseButton>
-      </template>
-    </BaseDrawer>
-
     <!-- 案例入库 -->
     <BaseDrawer v-model:open="caseOpen" title="已复核案例入库" :width="560">
       <div class="form">
@@ -2035,9 +2284,7 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
             empty-text="还没有知识库，请先在「知识库目录」新建"
           />
         </div>
-        <p class="hint">
-          写入 doc_type=CASE / source=CASE_REVIEW，外部键 review:{id}：同一复核重复提交不升版本。
-        </p>
+        <p class="hint">同一复核重复提交不会重复入库。</p>
         <pre v-if="caseResult" class="result">{{ caseResult }}</pre>
         <p v-if="caseError" class="err" role="alert">{{ caseError }}</p>
       </div>
@@ -2069,136 +2316,62 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
   flex-wrap: wrap;
   justify-content: flex-end;
 }
-.panel {
-  padding: 16px 18px;
-  border-radius: 16px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  box-shadow: var(--edge), var(--e1);
+/* 低频操作收进「更多」，避免页头一行按钮过多 */
+.more {
+  position: relative;
 }
-.panel-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 12px;
-}
-.panel-title {
-  margin: 0 0 3px;
-  font-size: 14.5px;
-  font-weight: 680;
-  color: var(--txt);
-}
-.panel-desc {
-  margin: 0;
-  max-width: 760px;
-  color: var(--txt-3);
-  font-size: 11.5px;
-  line-height: 1.6;
-}
-.panel-meta {
-  flex: none;
-  font-size: 10px;
-  color: var(--txt-3);
-}
-.card {
-  padding: 16px 18px;
-  border-radius: 16px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  box-shadow: var(--edge), var(--e1);
-}
-.card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 12px;
-}
-.card-title {
-  margin: 0 0 3px;
-  font-size: 14.5px;
-  font-weight: 680;
-  color: var(--txt);
-}
-.doc-filters {
-  flex: none;
-  display: flex;
+.more-btn {
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-}
-.filter-select {
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 9px;
+  height: 32px;
+  padding: 0 12px;
   border: 1px solid var(--line);
-  background: rgba(0, 0, 0, 0.22);
-  color: var(--txt);
-  font-size: 11.5px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--txt-2);
+  font-size: 12.5px;
+  list-style: none;
   cursor: pointer;
 }
-.filter-select:hover {
-  border-color: var(--line-strong);
+.more-btn::-webkit-details-marker {
+  display: none;
 }
-.ghost-action {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.03);
+.more-btn:hover {
+  border-color: var(--line-hi);
+  background: var(--panel-2);
+  color: var(--txt);
+}
+.more-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  min-width: 148px;
+  padding: 5px;
+  border: 1px solid var(--glass-line);
+  border-radius: 10px;
+  background: var(--float-bg);
+  box-shadow: var(--e2);
+}
+.more-pop button {
+  display: block;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
   color: var(--txt-2);
-  font-size: 11.5px;
+  font-size: 12.5px;
+  text-align: left;
 }
-.ghost-action:hover {
-  border-color: var(--line-strong);
+.more-pop button:hover {
   background: rgba(255, 255, 255, 0.06);
   color: var(--txt);
 }
-.hint {
-  color: var(--txt-3);
+.ws-empty {
+  padding: 14px 10px;
+  color: var(--text-muted);
   font-size: 11.5px;
-  line-height: 1.6;
-  margin: 0;
-  max-width: 880px;
-}
-.form {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.row-actions {
-  display: flex;
-  gap: 6px;
-  flex-wrap: nowrap;
-}
-.err-cell {
-  display: inline-block;
-  max-width: 210px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  vertical-align: bottom;
-}
-.err {
-  color: var(--danger, #b91c1c);
-  font-size: 12px;
-}
-.result {
-  background: #f9fafb;
-  border-radius: 6px;
-  padding: 10px;
-  font-size: 12px;
-  white-space: pre-wrap;
-}
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-}
-.search-bar {
-  display: grid;
-  grid-template-columns: minmax(280px, 1fr) 110px;
-  gap: 12px;
-  margin-bottom: 10px;
 }
 .ks-picker {
   display: flex;
@@ -2342,10 +2515,11 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
   margin-top: 10px;
 }
 .cite {
-  border: 1px solid var(--line);
-  border-radius: 11px;
-  padding: 11px 13px;
-  background: rgba(255, 255, 255, 0.022);
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  padding: 12px 0;
+  background: transparent;
 }
 .cite-head {
   display: flex;
@@ -2377,6 +2551,32 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
   margin: 4px 0 0;
   color: var(--txt-2);
   white-space: pre-wrap;
+}
+
+.clean-trace {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+.clean-trace .trace-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--txt);
+  margin-bottom: 8px;
+}
+.clean-trace ol {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.clean-trace li {
+  font-size: 12px;
+  color: var(--txt-2);
+  line-height: 1.5;
 }
 
 /* 上传向导 / 分段配置 */
@@ -2515,6 +2715,60 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
   color: var(--txt-2, #374151);
   font-size: 12px;
   font-weight: 600;
+}
+/* 知识库分类（M4-64）：表单内联新建 + 分类管理抽屉 */
+.cat-inline,
+.cat-create {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+.cat-inline > :first-child,
+.cat-create > :first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.cat-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.cat-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.cat-table th,
+.cat-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line, #e5e7eb);
+  text-align: left;
+  vertical-align: middle;
+}
+.cat-table th {
+  font-weight: 600;
+  color: var(--txt-2, #374151);
+  font-size: 12px;
+}
+.cat-table td.mono {
+  font-variant-numeric: tabular-nums;
+}
+.cat-name-input {
+  width: 100%;
+  min-width: 120px;
+  padding: 6px 9px;
+  border: 1px solid var(--line, #e5e7eb);
+  border-radius: 6px;
+  background: var(--panel, #fff);
+  color: var(--txt, #111827);
+  font: inherit;
+  font-size: 13px;
+}
+.cat-status {
+  margin-left: 8px;
+  font-style: normal;
+  font-size: 12px;
+  color: var(--txt-2, #6b7280);
 }
 .confirm {
   display: grid;
@@ -2706,32 +2960,44 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
 }
 .ks-tabs {
   display: flex;
-  gap: 4px;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: 11px;
-  background: rgba(0, 0, 0, 0.2);
+  gap: 20px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
 }
 .ks-tabs button {
+  position: relative;
   flex: 0 0 auto;
-  height: 30px;
-  padding: 0 14px;
+  height: 34px;
+  padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 0;
   background: transparent;
   color: var(--txt-3);
-  font-size: 12px;
+  font-size: 12.5px;
   cursor: pointer;
-  transition: background 0.18s ease, color 0.18s ease;
+  transition: color 0.18s ease;
 }
 .ks-tabs button:hover {
   color: var(--txt);
-  background: rgba(255, 255, 255, 0.05);
+  background: transparent;
 }
 .ks-tabs button.on {
   color: var(--txt);
-  background: rgba(145, 168, 204, 0.16);
-  box-shadow: inset 0 0 0 1px rgba(145, 168, 204, 0.28);
+  background: transparent;
+  box-shadow: none;
+}
+.ks-tabs button.on::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--acc);
 }
 .tab-count {
   display: inline-block;
@@ -2857,4 +3123,137 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
     flex-wrap: wrap;
   }
 }
+
+/* ---------- 清洗结果回看 ---------- */
+.clean-result {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 4px;
+}
+.clean-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 56vh;
+  overflow: auto;
+  padding-right: 8px;
+  border-right: 1px solid var(--border-subtle);
+}
+.clean-nav button {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.clean-nav button:hover { background: rgba(255, 255, 255, 0.04); }
+.clean-nav button.on { background: var(--l3, rgba(255, 255, 255, 0.08)); color: var(--txt); }
+.clean-nav button span { flex: none; font-size: 11px; color: var(--txt-3); }
+.clean-body { display: flex; flex-direction: column; min-width: 0; }
+.clean-body-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--txt-2);
+}
+.clean-text {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 56vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--txt);
+  background: rgba(0, 0, 0, 0.18);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+.clean-warn { margin: 0; font-size: 12px; color: var(--warning, #e0b06a); }
+.clean-reduce { margin-left: 6px; color: var(--ok, #7acdb0); }
+
+/* M4-58 BM25 索引诊断条 */
+.index-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--txt-dim, #9aa4b2);
+  background: rgba(0, 0, 0, 0.16);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+.index-status .mono { color: var(--txt); }
+.index-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warning, #e0b06a);
+  box-shadow: 0 0 6px rgba(224, 176, 106, 0.6);
+}
+.index-dot.ok {
+  background: var(--ok, #7acdb0);
+  box-shadow: 0 0 6px rgba(122, 205, 176, 0.6);
+}
+.index-warn { color: var(--warning, #e0b06a); }
+@media (max-width: 820px) {
+  .clean-result { grid-template-columns: 1fr; }
+  .clean-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    max-height: none;
+    padding: 0 0 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+}
+
+.kb-directory,.kb-work { background:#212226;color:#e6e7eb;border:1px solid #393b43;border-radius:12px;min-height:55vh }
+.kb-directory,.kb-content { padding:clamp(16px,2vw,32px) }
+.kb-filters,.kb-nav { display:flex;gap:10px;flex-wrap:wrap }
+.kb-filters input,.kb-query textarea { background:#303138;color:inherit;border:1px solid #50535e;border-radius:8px;padding:10px 12px;font:inherit }
+.kb-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(min(220px,100%),1fr));gap:14px;margin-top:22px }
+.kb-card { display:grid;gap:10px;text-align:left;padding:20px;background:#28292f;border:1px solid #404149;border-radius:12px;color:#bcc0cb;cursor:pointer;overflow-wrap:anywhere }
+.kb-card:hover,.kb-card:focus-visible { border-color:#658efa }
+.kb-book { color:#91b2ff;font-size:24px }
+.kb-card strong,.kb-content h2 { color:#f4f5f8 }
+.kb-work { display:grid;grid-template-columns:155px minmax(0,1fr) }
+.kb-nav { background:#1d1e22;align-content:start;flex-direction:column;padding:16px 10px;border-radius:12px }
+.kb-nav button,.kb-back { background:transparent;border:0;color:#b8bbc5;padding:10px;text-align:left;cursor:pointer;font:inherit }
+.kb-nav button[aria-pressed=true] { background:#353840;color:white;border-radius:7px }
+.kb-content { min-width:0;overflow:auto }
+.kb-content h2,.kb-results h3 { margin:0 0 16px }
+.kb-test { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px }
+.kb-query,.kb-results { background:#28292e;border:1px solid #42444d;border-radius:10px;padding:18px;min-width:0 }
+.kb-query { display:grid;align-content:start;gap:14px }
+.kb-weight { display:grid;gap:8px }
+.kb-query textarea { resize:vertical;width:100%;box-sizing:border-box }
+@media(max-width:1050px){.kb-test{grid-template-columns:1fr}.kb-work{grid-template-columns:1fr}.kb-nav{flex-direction:row}}
+
+.kb-item { position:relative }
+.kb-item .kb-card { width:100%;height:100%;padding-bottom:24px }
+.kb-menu { position:absolute;bottom:12px;right:12px }
+.kb-menu summary { list-style:none;cursor:pointer;padding:5px 10px;color:#cbd0dd }
+.kb-menu button { position:absolute;right:0;top:100%;z-index:3;width:max-content;padding:10px 16px;background:#303138;border:1px solid #555861;border-radius:8px;color:#ff9898;cursor:pointer }
+.upload-preview { display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:20px }
+.preview-pane { align-self:start;position:sticky;top:0;max-height:70vh;overflow:auto;background:var(--panel);border:1px solid var(--line-hi);border-radius:12px;padding:16px }
+.preview-pane p { white-space:pre-wrap;overflow-wrap:anywhere }
+.preview-pane article { border-top:1px solid var(--line);padding:12px 0 }
+@media(max-width:760px){.upload-preview{grid-template-columns:1fr}.preview-pane{position:static}}
 </style>

@@ -174,6 +174,8 @@ def test_pipeline_md_publish(sessionmaker_, collection, monkeypatch) -> None:
     assert celery_app.conf.beat_schedule["document.index_consistency"]["options"]["queue"] == "q.maintenance"
     monkeypatch.setattr(pipeline, "resolve_embed_route", lambda: (embed_port, collection))
     s = sessionmaker_()
+    # 全局一致性扫描可能包含其他测试残留的索引版本；用基线差值断言，避免串扰
+    baseline = document_index_consistency()["mismatched"]
     try:
         ks = _new_ks(s, "TESTKN-set-pub")
         vid = _upload(s, ks, "manual.md", MD_DOC)
@@ -219,7 +221,7 @@ def test_pipeline_md_publish(sessionmaker_, collection, monkeypatch) -> None:
         store = MilvusVectorStore(collection)
         assert store.count_by_version(vid) == len(chunks)
         store.delete_by_version(vid)
-        assert document_index_consistency()["mismatched"] == 1
+        assert document_index_consistency()["mismatched"] == baseline + 1
         stale = s.execute(text(
             "SELECT status FROM document_version WHERE doc_version_id = :id"
         ), {"id": vid}).scalar_one()
@@ -233,7 +235,7 @@ def test_pipeline_md_publish(sessionmaker_, collection, monkeypatch) -> None:
             "SELECT status, index_vector_ok FROM document_version WHERE doc_version_id = :id"
         ), {"id": vid}).one()
         assert recovered == ("PUBLISHED", True)
-        assert document_index_consistency()["mismatched"] == 0
+        assert document_index_consistency()["mismatched"] == baseline
     finally:
         s.close()
 

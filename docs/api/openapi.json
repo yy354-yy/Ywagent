@@ -1444,7 +1444,7 @@
           "authorization"
         ],
         "summary": "Service Authorization Catalog",
-        "description": "主体与资源目录（用户/角色、知识集、资产范围、工具集、智能体、维度说明）。",
+        "description": "主体与资源目录（用户/角色、知识集、工具集、智能体、维度说明）。",
         "operationId": "service_authorization_catalog_api_v1_service_authorizations_catalog_get",
         "responses": {
           "200": {
@@ -1520,7 +1520,7 @@
           "authorization"
         ],
         "summary": "Get Service Authorization",
-        "description": "某主体当前服务授权（知识集/资产范围/工具集/智能体）。",
+        "description": "某主体当前服务授权（知识集/工具集/智能体）。",
         "operationId": "get_service_authorization_api_v1_service_authorizations__subject_type___subject_id__get",
         "parameters": [
           {
@@ -1572,7 +1572,7 @@
           "authorization"
         ],
         "summary": "Put Service Authorization",
-        "description": "全量替换主体服务授权：校验资源存在 → 资产范围展开 → 差异替换 → 审计。",
+        "description": "全量替换主体服务授权：校验资源存在 → 差异替换 → 审计。",
         "operationId": "put_service_authorization_api_v1_service_authorizations__subject_type___subject_id__put",
         "parameters": [
           {
@@ -1862,6 +1862,305 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Ingest Alerts Api V1 Ingest Alerts Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ingest/graph": {
+      "post": {
+        "tags": [
+          "topology-ingest"
+        ],
+        "summary": "Ingest Graph",
+        "description": "上游推送图关系 → 构建 → 校验 →（默认）发布激活。",
+        "operationId": "ingest_graph_api_v1_ingest_graph_post",
+        "parameters": [
+          {
+            "name": "X-Request-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Request-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GraphIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Ingest Graph Api V1 Ingest Graph Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/alert-sources": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "List Sources",
+        "operationId": "list_sources_api_v1_alert_sources_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Sources Api V1 Alert Sources Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "Create Source",
+        "operationId": "create_source_api_v1_alert_sources_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Create Source Api V1 Alert Sources Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/alert-sources/{source_id}": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "Get Source",
+        "operationId": "get_source_api_v1_alert_sources__source_id__get",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Source Api V1 Alert Sources  Source Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "Update Source",
+        "operationId": "update_source_api_v1_alert_sources__source_id__patch",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourcePatchIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Source Api V1 Alert Sources  Source Id  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "Delete Source",
+        "operationId": "delete_source_api_v1_alert_sources__source_id__delete",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/alert-sources/{source_id}/rotate-token": {
+      "post": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "Rotate Token",
+        "operationId": "rotate_token_api_v1_alert_sources__source_id__rotate_token_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Rotate Token Api V1 Alert Sources  Source Id  Rotate Token Post"
                 }
               }
             }
@@ -2398,7 +2697,7 @@
           "diagnosis"
         ],
         "summary": "Get Fact Card",
-        "description": "事实卡 DTO（07 §3：故障时间/资产/根因状态/影响/指标数值/工单状态）。",
+        "description": "事实卡 DTO（07 §3：故障时间/对象标识/根因状态/影响/指标数值/处置记录）。",
         "operationId": "get_fact_card_api_v1_analyses__run_id__factcard_get",
         "parameters": [
           {
@@ -2492,316 +2791,13 @@
         }
       }
     },
-    "/api/v1/tickets": {
+    "/api/v1/notify-channels": {
       "get": {
         "tags": [
-          "ticket"
+          "notify"
         ],
-        "summary": "List Tickets",
-        "description": "工单分页列表。",
-        "operationId": "list_tickets_api_v1_tickets_get",
-        "parameters": [
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 16
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Status"
-            }
-          },
-          {
-            "name": "incident_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Incident Id"
-            }
-          },
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "default": 1,
-              "title": "Page"
-            }
-          },
-          {
-            "name": "page_size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 200,
-              "minimum": 1,
-              "default": 20,
-              "title": "Page Size"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response List Tickets Api V1 Tickets Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tickets/{ticket_ref}": {
-      "get": {
-        "tags": [
-          "ticket"
-        ],
-        "summary": "Get Ticket",
-        "description": "工单详情（含 updates 操作流水）。",
-        "operationId": "get_ticket_api_v1_tickets__ticket_ref__get",
-        "parameters": [
-          {
-            "name": "ticket_ref",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Ticket Ref"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Get Ticket Api V1 Tickets  Ticket Ref  Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tickets/{ticket_ref}/status": {
-      "post": {
-        "tags": [
-          "ticket"
-        ],
-        "summary": "Change Status",
-        "description": "状态流转：数据驱动状态机 + CAS（冲突 409）。",
-        "operationId": "change_status_api_v1_tickets__ticket_ref__status_post",
-        "parameters": [
-          {
-            "name": "ticket_ref",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Ticket Ref"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StatusIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Change Status Api V1 Tickets  Ticket Ref  Status Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tickets/{ticket_ref}/append": {
-      "post": {
-        "tags": [
-          "ticket"
-        ],
-        "summary": "Append Evidence",
-        "description": "追加证据（APPEND 键同键幂等；CLOSED/CANCELED 单 WO-1004）。",
-        "operationId": "append_evidence_api_v1_tickets__ticket_ref__append_post",
-        "parameters": [
-          {
-            "name": "ticket_ref",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Ticket Ref"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AppendIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Append Evidence Api V1 Tickets  Ticket Ref  Append Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tickets/{ticket_ref}/close": {
-      "post": {
-        "tags": [
-          "ticket"
-        ],
-        "summary": "Close Ticket",
-        "description": "关单（RESOLVED → CLOSED；同事务写 CLOSE outbox 键，BUILTIN 回写终态）。",
-        "operationId": "close_ticket_api_v1_tickets__ticket_ref__close_post",
-        "parameters": [
-          {
-            "name": "ticket_ref",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Ticket Ref"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StatusIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Close Ticket Api V1 Tickets  Ticket Ref  Close Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/ticket-targets": {
-      "get": {
-        "tags": [
-          "ticket"
-        ],
-        "summary": "List Ticket Targets",
-        "operationId": "list_ticket_targets_api_v1_ticket_targets_get",
+        "summary": "List Channels",
+        "operationId": "list_channels_api_v1_notify_channels_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -2810,7 +2806,7 @@
                 "schema": {
                   "additionalProperties": true,
                   "type": "object",
-                  "title": "Response List Ticket Targets Api V1 Ticket Targets Get"
+                  "title": "Response List Channels Api V1 Notify Channels Get"
                 }
               }
             }
@@ -2819,15 +2815,15 @@
       },
       "post": {
         "tags": [
-          "ticket"
+          "notify"
         ],
-        "summary": "Create Ticket Target",
-        "operationId": "create_ticket_target_api_v1_ticket_targets_post",
+        "summary": "Create Channel",
+        "operationId": "create_channel_api_v1_notify_channels_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/TargetIn"
+                "$ref": "#/components/schemas/ChannelIn"
               }
             }
           },
@@ -2841,7 +2837,7 @@
                 "schema": {
                   "additionalProperties": true,
                   "type": "object",
-                  "title": "Response Create Ticket Target Api V1 Ticket Targets Post"
+                  "title": "Response Create Channel Api V1 Notify Channels Post"
                 }
               }
             }
@@ -2859,21 +2855,21 @@
         }
       }
     },
-    "/api/v1/ticket-targets/{target_id}": {
+    "/api/v1/notify-channels/{channel_id}": {
       "get": {
         "tags": [
-          "ticket"
+          "notify"
         ],
-        "summary": "Get Ticket Target",
-        "operationId": "get_ticket_target_api_v1_ticket_targets__target_id__get",
+        "summary": "Get Channel",
+        "operationId": "get_channel_api_v1_notify_channels__channel_id__get",
         "parameters": [
           {
-            "name": "target_id",
+            "name": "channel_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Target Id"
+              "title": "Channel Id"
             }
           }
         ],
@@ -2885,7 +2881,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Get Ticket Target Api V1 Ticket Targets  Target Id  Get"
+                  "title": "Response Get Channel Api V1 Notify Channels  Channel Id  Get"
                 }
               }
             }
@@ -2904,18 +2900,18 @@
       },
       "patch": {
         "tags": [
-          "ticket"
+          "notify"
         ],
-        "summary": "Update Ticket Target",
-        "operationId": "update_ticket_target_api_v1_ticket_targets__target_id__patch",
+        "summary": "Update Channel",
+        "operationId": "update_channel_api_v1_notify_channels__channel_id__patch",
         "parameters": [
           {
-            "name": "target_id",
+            "name": "channel_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Target Id"
+              "title": "Channel Id"
             }
           }
         ],
@@ -2924,7 +2920,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/TargetPatchIn"
+                "$ref": "#/components/schemas/ChannelPatchIn"
               }
             }
           }
@@ -2937,7 +2933,51 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Update Ticket Target Api V1 Ticket Targets  Target Id  Patch"
+                  "title": "Response Update Channel Api V1 Notify Channels  Channel Id  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/notify-channels/test": {
+      "post": {
+        "tags": [
+          "notify"
+        ],
+        "summary": "Test Channel",
+        "description": "存前试发：真实 POST 一次测试报文，返回状态；不写 outbox、不落库。",
+        "operationId": "test_channel_api_v1_notify_channels_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/backend__core__api__v1__notify_channels__TestIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Test Channel Api V1 Notify Channels Test Post"
                 }
               }
             }
@@ -3780,7 +3820,7 @@
           "task"
         ],
         "summary": "List Jobs",
-        "description": "任务分页列表（任务中心）。",
+        "description": "任务分页列表（任务中心）：默认排除软删除记录。",
         "operationId": "list_jobs_api_v1_jobs_get",
         "parameters": [
           {
@@ -3856,6 +3896,18 @@
               "default": 20,
               "title": "Page Size"
             }
+          },
+          {
+            "name": "deleted",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "true=只看已删除（可恢复）",
+              "default": false,
+              "title": "Deleted"
+            },
+            "description": "true=只看已删除（可恢复）"
           }
         ],
         "responses": {
@@ -3912,6 +3964,49 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Get Job Api V1 Jobs  Job Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "task"
+        ],
+        "summary": "Delete Job",
+        "description": "删除单条任务记录：仅 PENDING/终态；软删除（M4-63），可在「已删除」视图恢复。",
+        "operationId": "delete_job_api_v1_jobs__job_id__delete",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Job Api V1 Jobs  Job Id  Delete"
                 }
               }
             }
@@ -4091,6 +4186,95 @@
         }
       }
     },
+    "/api/v1/jobs/{job_id}/restore": {
+      "post": {
+        "tags": [
+          "task"
+        ],
+        "summary": "Restore Job",
+        "description": "恢复已软删除的任务记录（M4-63）。",
+        "operationId": "restore_job_api_v1_jobs__job_id__restore_post",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Restore Job Api V1 Jobs  Job Id  Restore Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/batch-delete": {
+      "post": {
+        "tags": [
+          "task"
+        ],
+        "summary": "Batch Delete Jobs",
+        "description": "批量删除任务记录：逐条校验状态，部分成功语义（rejected 带原因）。",
+        "operationId": "batch_delete_jobs_api_v1_jobs_batch_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchDeleteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Batch Delete Jobs Api V1 Jobs Batch Delete Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/outbox/{outbox_id}/reconcile": {
       "post": {
         "tags": [
@@ -4204,7 +4388,7 @@
           "metric"
         ],
         "summary": "Query Metric",
-        "description": "按资产 + 时间窗 + 归一口径查询样本（缺失按 missing_policy 填充）。",
+        "description": "按对象标识 + 时间窗 + 归一口径查询样本（缺失按 missing_policy 填充）。",
         "operationId": "query_metric_api_v1_metrics_query_get",
         "parameters": [
           {
@@ -6309,360 +6493,13 @@
         }
       }
     },
-    "/api/v1/assets": {
-      "get": {
-        "tags": [
-          "asset"
-        ],
-        "summary": "List Assets",
-        "description": "资产列表：配置页选择器用（名称/ID/外部键模糊搜索）。",
-        "operationId": "list_assets_api_v1_assets_get",
-        "parameters": [
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "default": 1,
-              "title": "Page"
-            }
-          },
-          {
-            "name": "page_size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 200,
-              "minimum": 1,
-              "default": 50,
-              "title": "Page Size"
-            }
-          },
-          {
-            "name": "keyword",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 128
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Keyword"
-            }
-          },
-          {
-            "name": "asset_type",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 32
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Asset Type"
-            }
-          },
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 16
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Status"
-            }
-          },
-          {
-            "name": "origin",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 32
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Origin"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response List Assets Api V1 Assets Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "asset"
-        ],
-        "summary": "Create Asset",
-        "description": "登记资产与跨源别名（UX(source_type, external_key, environment)）。",
-        "operationId": "create_asset_api_v1_assets_post",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AssetCreateIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Create Asset Api V1 Assets Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/assets/{asset_id}": {
-      "patch": {
-        "tags": [
-          "asset"
-        ],
-        "summary": "Update Asset",
-        "description": "修正资产；unlock=true 清空人工锁定，恢复自动同步。",
-        "operationId": "update_asset_api_v1_assets__asset_id__patch",
-        "parameters": [
-          {
-            "name": "asset_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Asset Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AssetUpdateIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Update Asset Api V1 Assets  Asset Id  Patch"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/assets/resolve": {
-      "post": {
-        "tags": [
-          "asset"
-        ],
-        "summary": "Resolve Asset",
-        "description": "唯一命中返回 asset_id；MULTI/ZERO 写待处理队列并返回 asset_id=null。",
-        "operationId": "resolve_asset_api_v1_assets_resolve_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ResolveIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Resolve Asset Api V1 Assets Resolve Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/asset-match-pending": {
-      "get": {
-        "tags": [
-          "asset"
-        ],
-        "summary": "List Pending",
-        "description": "待人工绑定列表（PENDING）。",
-        "operationId": "list_pending_api_v1_asset_match_pending_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response List Pending Api V1 Asset Match Pending Get"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/asset-match-pending/{pending_id}/bind": {
-      "post": {
-        "tags": [
-          "asset"
-        ],
-        "summary": "Bind Pending",
-        "description": "人工绑定待处理项（PENDING → RESOLVED）。",
-        "operationId": "bind_pending_api_v1_asset_match_pending__pending_id__bind_post",
-        "parameters": [
-          {
-            "name": "pending_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Pending Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BindIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Bind Pending Api V1 Asset Match Pending  Pending Id  Bind Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/topology/import-yaml": {
       "post": {
         "tags": [
           "topology"
         ],
         "summary": "Import Yaml",
-        "description": "导入资产与 DEPENDS_ON 等关系 → 构建 → 校验 →（可选）发布激活。",
+        "description": "导入对象与 DEPENDS_ON 等关系 → 构建 → 校验 →（可选）发布激活。",
         "operationId": "import_yaml_api_v1_topology_import_yaml_post",
         "requestBody": {
           "content": {
@@ -6706,7 +6543,7 @@
           "topology"
         ],
         "summary": "Preview Yaml",
-        "description": "五 Tab 预览：数据预览/资产匹配/关系预览（只读，不写库不写图）。",
+        "description": "五 Tab 预览：数据预览/节点对象/关系预览（只读，不写库不写图）。",
         "operationId": "preview_yaml_api_v1_topology_preview_post",
         "requestBody": {
           "content": {
@@ -7528,7 +7365,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/TestIn"
+                "$ref": "#/components/schemas/backend__core__api__v1__graph_connections__TestIn"
               }
             }
           },
@@ -7769,6 +7606,49 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Test Saved Connection Api V1 Graph Connections  Connection Id  Test Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/documents/preview": {
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Preview Upload",
+        "operationId": "preview_upload_api_v1_knowledge_documents_preview_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_preview_upload_api_v1_knowledge_documents_preview_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Preview Upload Api V1 Knowledge Documents Preview Post"
                 }
               }
             }
@@ -8318,6 +8198,51 @@
         }
       }
     },
+    "/api/v1/knowledge/documents/{doc_version_id}/clean-result": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Get Document Clean Result",
+        "description": "清洗结果回看：章节文本快照（旧文档回落为父段拼接）。",
+        "operationId": "get_document_clean_result_api_v1_knowledge_documents__doc_version_id__clean_result_get",
+        "parameters": [
+          {
+            "name": "doc_version_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Doc Version Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Document Clean Result Api V1 Knowledge Documents  Doc Version Id  Clean Result Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/knowledge/userdict": {
       "get": {
         "tags": [
@@ -8770,6 +8695,235 @@
         }
       }
     },
+    "/api/v1/knowledge/vector-index/status": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Vector Index Status",
+        "description": "向量集合诊断：是否存在、BM25 是否就绪、Milvus 行数与库里 DONE 分段是否漂移。",
+        "operationId": "vector_index_status_api_v1_knowledge_vector_index_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Vector Index Status Api V1 Knowledge Vector Index Status Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/vector-index/upgrade": {
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Upgrade Vector Index",
+        "description": "旧集合升级：删集合重建 BM25 schema，并把该集合内版本全部重新入队。",
+        "operationId": "upgrade_vector_index_api_v1_knowledge_vector_index_upgrade_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Upgrade Vector Index Api V1 Knowledge Vector Index Upgrade Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/vector-index/snapshots": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "List Vector Snapshots",
+        "description": "列出集合快照；不带 collection 参数时列出全部。",
+        "operationId": "list_vector_snapshots_api_v1_knowledge_vector_index_snapshots_get",
+        "parameters": [
+          {
+            "name": "collection",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "title": "Collection"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Vector Snapshots Api V1 Knowledge Vector Index Snapshots Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Create Vector Snapshot",
+        "description": "创建集合快照（body = {collection, name?, description?}；name 缺省自动生成）。",
+        "operationId": "create_vector_snapshot_api_v1_knowledge_vector_index_snapshots_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Vector Snapshot Api V1 Knowledge Vector Index Snapshots Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/vector-index/snapshots/restore": {
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Restore Vector Snapshot",
+        "description": "快照恢复到目标集合（异步作业；body = {snapshot, source_collection, target_collection}）。",
+        "operationId": "restore_vector_snapshot_api_v1_knowledge_vector_index_snapshots_restore_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Restore Vector Snapshot Api V1 Knowledge Vector Index Snapshots Restore Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/vector-index/snapshots/{name}": {
+      "delete": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Drop Vector Snapshot",
+        "description": "删除快照。",
+        "operationId": "drop_vector_snapshot_api_v1_knowledge_vector_index_snapshots__name__delete",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Drop Vector Snapshot Api V1 Knowledge Vector Index Snapshots  Name  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/knowledge/documents/{doc_id}/deprecate": {
       "post": {
         "tags": [
@@ -8945,6 +9099,192 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/categories": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "List Knowledge Categories",
+        "description": "知识库分类字典（M4-64）：新建/编辑知识库时从这里选，不允许随手输入。",
+        "operationId": "list_knowledge_categories_api_v1_knowledge_categories_get",
+        "parameters": [
+          {
+            "name": "include_disabled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Disabled"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Knowledge Categories Api V1 Knowledge Categories Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Create Knowledge Category",
+        "description": "新建分类：名称唯一（重复 409 COMMON-0409）。",
+        "operationId": "create_knowledge_category_api_v1_knowledge_categories_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeCategoryIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Knowledge Category Api V1 Knowledge Categories Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/categories/{category_id}": {
+      "patch": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Update Knowledge Category",
+        "description": "改名/排序/启停；改名会同步刷新知识库上的分类名快照。",
+        "operationId": "update_knowledge_category_api_v1_knowledge_categories__category_id__patch",
+        "parameters": [
+          {
+            "name": "category_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Category Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeCategoryPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Knowledge Category Api V1 Knowledge Categories  Category Id  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Delete Knowledge Category",
+        "description": "删除分类：仍被知识库引用时 409 COMMON-0409（先改分类再删）。",
+        "operationId": "delete_knowledge_category_api_v1_knowledge_categories__category_id__delete",
+        "parameters": [
+          {
+            "name": "category_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Category Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Knowledge Category Api V1 Knowledge Categories  Category Id  Delete"
+                }
               }
             }
           },
@@ -9210,7 +9550,7 @@
           "knowledge"
         ],
         "summary": "Delete Knowledge Set",
-        "description": "删除知识集：有 ACTIVE 成员或仍被助手/Wiki 源引用时 409。",
+        "description": "删除知识集：有 ACTIVE 成员或仍被智能体引用时 409。",
         "operationId": "delete_knowledge_set_api_v1_knowledge_sets__ks_id__delete",
         "parameters": [
           {
@@ -9384,277 +9724,6 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Remove Knowledge Set Member Api V1 Knowledge Sets  Ks Id  Members  Document Version Id  Delete"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/knowledge/wiki-sources": {
-      "get": {
-        "tags": [
-          "knowledge"
-        ],
-        "summary": "List Wiki Sources",
-        "operationId": "list_wiki_sources_api_v1_knowledge_wiki_sources_get",
-        "parameters": [
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 16
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Status"
-            }
-          },
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "default": 1,
-              "title": "Page"
-            }
-          },
-          {
-            "name": "page_size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 200,
-              "minimum": 1,
-              "default": 20,
-              "title": "Page Size"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response List Wiki Sources Api V1 Knowledge Wiki Sources Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "knowledge"
-        ],
-        "summary": "Create Wiki Source",
-        "description": "新建 Wiki 源：保存前 EgressGuard 出站校验；名称唯一。",
-        "operationId": "create_wiki_source_api_v1_knowledge_wiki_sources_post",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/WikiSourceIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Create Wiki Source Api V1 Knowledge Wiki Sources Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/knowledge/wiki-sources/{source_id}": {
-      "put": {
-        "tags": [
-          "knowledge"
-        ],
-        "summary": "Update Wiki Source",
-        "description": "更新源；传 expected_revision 时做乐观锁（冲突 409 COMMON-1409）。",
-        "operationId": "update_wiki_source_api_v1_knowledge_wiki_sources__source_id__put",
-        "parameters": [
-          {
-            "name": "source_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Source Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/WikiSourcePatch"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Update Wiki Source Api V1 Knowledge Wiki Sources  Source Id  Put"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/knowledge/wiki-sources/{source_id}/status": {
-      "post": {
-        "tags": [
-          "knowledge"
-        ],
-        "summary": "Set Wiki Source Status",
-        "operationId": "set_wiki_source_status_api_v1_knowledge_wiki_sources__source_id__status_post",
-        "parameters": [
-          {
-            "name": "source_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Source Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/WikiStatusIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Set Wiki Source Status Api V1 Knowledge Wiki Sources  Source Id  Status Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/knowledge/wiki-sources/{source_id}/sync": {
-      "post": {
-        "tags": [
-          "knowledge"
-        ],
-        "summary": "Sync Wiki Source",
-        "description": "按水位增量同步：只取严格新于水位的页面，重复内容不升版本。",
-        "operationId": "sync_wiki_source_api_v1_knowledge_wiki_sources__source_id__sync_post",
-        "parameters": [
-          {
-            "name": "source_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Source Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Sync Wiki Source Api V1 Knowledge Wiki Sources  Source Id  Sync Post"
                 }
               }
             }
@@ -9992,98 +10061,25 @@
         }
       }
     },
-    "/api/v1/assistant/asset-scopes": {
-      "get": {
+    "/api/v1/assistant/configs/{config_id}": {
+      "delete": {
         "tags": [
           "assistant"
         ],
-        "summary": "List Asset Scopes",
-        "operationId": "list_asset_scopes_api_v1_assistant_asset_scopes_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response List Asset Scopes Api V1 Assistant Asset Scopes Get"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "assistant"
-        ],
-        "summary": "Create Asset Scope",
-        "operationId": "create_asset_scope_api_v1_assistant_asset_scopes_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AssetScopeIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Create Asset Scope Api V1 Assistant Asset Scopes Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/assistant/asset-scopes/{scope_id}": {
-      "put": {
-        "tags": [
-          "assistant"
-        ],
-        "summary": "Update Asset Scope",
-        "operationId": "update_asset_scope_api_v1_assistant_asset_scopes__scope_id__put",
+        "summary": "Delete Config",
+        "description": "删除智能体草稿；已有发布记录时 409（发布快照不可变）。",
+        "operationId": "delete_config_api_v1_assistant_configs__config_id__delete",
         "parameters": [
           {
-            "name": "scope_id",
+            "name": "config_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Scope Id"
+              "title": "Config Id"
             }
           }
         ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AssetScopePatch"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -10092,7 +10088,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Update Asset Scope Api V1 Assistant Asset Scopes  Scope Id  Put"
+                  "title": "Response Delete Config Api V1 Assistant Configs  Config Id  Delete"
                 }
               }
             }
@@ -10235,6 +10231,7 @@
           "conversation"
         ],
         "summary": "List Conversations",
+        "description": "当前用户的会话列表（按最近活跃倒序）。\n\n每项含 `conversation_id`、`created_at`、`last_active_at`、`message_count`，\n以及 `title`（取该会话首条用户提问，连续空白压缩为单个空格，超过 40 字截断加省略号；\n没有任何提问的会话 `title` 为空串）。",
         "operationId": "list_conversations_api_v1_conversations_get",
         "parameters": [
           {
@@ -10337,6 +10334,7 @@
           "conversation"
         ],
         "summary": "List Messages",
+        "description": "会话消息（仅本人可读）。\n\n按 `message_id` 倒序返回（最新在前）；前端按时间正序渲染前需自行反转。\nassistant 消息仅在 `perm_version` 与当前用户权限版本一致时返回，权限变更后旧回答隐藏。",
         "operationId": "list_messages_api_v1_conversations__conversation_id__messages_get",
         "parameters": [
           {
@@ -10974,7 +10972,7 @@
           "report"
         ],
         "summary": "Compute Metric",
-        "description": "单项口径计算（03 §18；结果按资产范围 + perm_version 缓存）。",
+        "description": "单项口径计算（03 §18；结果按对象范围 + perm_version 缓存）。",
         "operationId": "compute_metric_api_v1_reports__code__get",
         "parameters": [
           {
@@ -12690,6 +12688,30 @@
         }
       }
     },
+    "/api/v1/model-capability-specs": {
+      "get": {
+        "tags": [
+          "model"
+        ],
+        "summary": "Capability Specs",
+        "description": "按能力返回模型配置字段规格（M4-43）。\n\n前端用它渲染「先选模型类型、再显示该类型专属字段」的表单；\n后端 create/update 用同一份定义校验，避免前后端两套字段。",
+        "operationId": "capability_specs_api_v1_model_capability_specs_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Capability Specs Api V1 Model Capability Specs Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/model-routes/{route_id}": {
       "patch": {
         "tags": [
@@ -14177,33 +14199,6 @@
         ],
         "title": "ApiKeyIn"
       },
-      "AppendIn": {
-        "properties": {
-          "analysis_version": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Analysis Version"
-          },
-          "payload": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Payload"
-          }
-        },
-        "type": "object",
-        "required": [
-          "analysis_version"
-        ],
-        "title": "AppendIn",
-        "description": "追加证据请求体（APPEND:{...}:analysis_v{N}，同键幂等）。"
-      },
       "ApprovalIn": {
         "properties": {
           "approval_id": {
@@ -14236,315 +14231,6 @@
         ],
         "title": "ApprovalIn"
       },
-      "AssetCreateIn": {
-        "properties": {
-          "asset_type": {
-            "type": "string",
-            "maxLength": 32,
-            "title": "Asset Type"
-          },
-          "name": {
-            "type": "string",
-            "maxLength": 256,
-            "title": "Name"
-          },
-          "source_type": {
-            "type": "string",
-            "maxLength": 64,
-            "title": "Source Type"
-          },
-          "external_key": {
-            "type": "string",
-            "maxLength": 256,
-            "title": "External Key"
-          },
-          "environment": {
-            "type": "string",
-            "maxLength": 64,
-            "title": "Environment",
-            "default": "default"
-          },
-          "business": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Business"
-          },
-          "managed_by": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Managed By"
-          },
-          "located_in": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Located In"
-          },
-          "aliases": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Aliases"
-          }
-        },
-        "type": "object",
-        "required": [
-          "asset_type",
-          "name",
-          "source_type",
-          "external_key"
-        ],
-        "title": "AssetCreateIn",
-        "description": "资产登记（asset_type 限首期六类）。"
-      },
-      "AssetScopeIn": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Name"
-          },
-          "business": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Business"
-          },
-          "environments": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Environments"
-          },
-          "asset_ids": {
-            "items": {
-              "type": "integer"
-            },
-            "type": "array",
-            "title": "Asset Ids"
-          }
-        },
-        "type": "object",
-        "required": [
-          "name"
-        ],
-        "title": "AssetScopeIn",
-        "description": "资产范围（M3-05）。"
-      },
-      "AssetScopePatch": {
-        "properties": {
-          "name": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "business": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Business"
-          },
-          "environments": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Environments"
-          },
-          "asset_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Asset Ids"
-          },
-          "status": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 16
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Status"
-          },
-          "expected_revision": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expected Revision"
-          }
-        },
-        "type": "object",
-        "title": "AssetScopePatch"
-      },
-      "AssetUpdateIn": {
-        "properties": {
-          "name": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 256
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "asset_type": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 32
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Asset Type"
-          },
-          "environment": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Environment"
-          },
-          "business": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Business"
-          },
-          "managed_by": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Managed By"
-          },
-          "located_in": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Located In"
-          },
-          "status": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 16
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Status"
-          },
-          "unlock": {
-            "type": "boolean",
-            "title": "Unlock",
-            "default": false
-          }
-        },
-        "type": "object",
-        "title": "AssetUpdateIn",
-        "description": "人工修正资产（写入字段会锁定，自动同步不再覆盖）。"
-      },
       "AssistantConfigIn": {
         "properties": {
           "name": {
@@ -14566,17 +14252,6 @@
             },
             "type": "array",
             "title": "Knowledge Set Ids"
-          },
-          "asset_scope_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Asset Scope Id"
           },
           "rule_set_id": {
             "anyOf": [
@@ -14739,18 +14414,47 @@
         ],
         "title": "BackfillIn"
       },
-      "BindIn": {
+      "BatchDeleteIn": {
         "properties": {
-          "asset_id": {
-            "type": "integer",
-            "title": "Asset Id"
+          "job_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Job Ids"
           }
         },
         "type": "object",
         "required": [
-          "asset_id"
+          "job_ids"
         ],
-        "title": "BindIn"
+        "title": "BatchDeleteIn"
+      },
+      "Body_preview_upload_api_v1_knowledge_documents_preview_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          },
+          "chunk_config": {
+            "type": "string",
+            "title": "Chunk Config",
+            "default": ""
+          },
+          "clean_config": {
+            "type": "string",
+            "title": "Clean Config",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_preview_upload_api_v1_knowledge_documents_preview_post"
       },
       "Body_upload_document_api_v1_knowledge_documents_post": {
         "properties": {
@@ -14829,6 +14533,135 @@
         "type": "object",
         "title": "CaseIngestIn",
         "description": "已复核案例入库（可选知识集）。"
+      },
+      "ChannelIn": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Code"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Url"
+          },
+          "headers": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Headers"
+          },
+          "secret_ref": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret Ref"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "name",
+          "url"
+        ],
+        "title": "ChannelIn"
+      },
+      "ChannelPatchIn": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "headers": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Headers"
+          },
+          "secret_ref": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret Ref"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Expected Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "expected_revision"
+        ],
+        "title": "ChannelPatchIn"
       },
       "ChunkConfigBody": {
         "properties": {
@@ -15080,7 +14913,7 @@
           },
           "capability": {
             "type": "string",
-            "pattern": "^(CHAT|EMBEDDING|RERANK|OCR)$",
+            "pattern": "^(CHAT|EMBEDDING|RERANK|OCR|OTHER)$",
             "title": "Capability"
           },
           "model_name": {
@@ -15114,6 +14947,18 @@
               }
             ],
             "title": "Temperature"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Params"
           },
           "enabled": {
             "type": "boolean",
@@ -15170,7 +15015,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^(CHAT|EMBEDDING|RERANK|OCR)$"
+                "pattern": "^(CHAT|EMBEDDING|RERANK|OCR|OTHER)$"
               },
               {
                 "type": "null"
@@ -15216,6 +15061,18 @@
               }
             ],
             "title": "Temperature"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Params"
           },
           "enabled": {
             "anyOf": [
@@ -15885,6 +15742,33 @@
         ],
         "title": "FinishIn"
       },
+      "GraphIn": {
+        "properties": {
+          "assets": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Assets"
+          },
+          "relations": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Relations"
+          },
+          "publish": {
+            "type": "boolean",
+            "title": "Publish",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "GraphIn"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -16044,15 +15928,32 @@
         "title": "IngestAlertsIn",
         "description": "批量接收请求体：items 为准（07 §2.4 deliveries 为兼容别名）。"
       },
-      "KnowledgeSetIn": {
+      "KnowledgeCategoryIn": {
         "properties": {
           "name": {
             "type": "string",
-            "maxLength": 256,
+            "maxLength": 64,
             "minLength": 1,
             "title": "Name"
           },
-          "category": {
+          "sort_order": {
+            "type": "integer",
+            "maximum": 9999.0,
+            "minimum": 0.0,
+            "title": "Sort Order",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "KnowledgeCategoryIn",
+        "description": "新建知识库分类（字典项）。"
+      },
+      "KnowledgeCategoryPatch": {
+        "properties": {
+          "name": {
             "anyOf": [
               {
                 "type": "string",
@@ -16062,13 +15963,57 @@
                 "type": "null"
               }
             ],
-            "title": "Category"
+            "title": "Name"
           },
-          "grade": {
+          "sort_order": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9999.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sort Order"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "title": "KnowledgeCategoryPatch",
+        "description": "更新分类：改名/排序/启停（仅提交字段生效）。"
+      },
+      "KnowledgeSetIn": {
+        "properties": {
+          "name": {
             "type": "string",
-            "maxLength": 16,
-            "title": "Grade",
-            "default": "INTERNAL"
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "category_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Id"
           },
           "retriever_config": {
             "anyOf": [
@@ -16088,7 +16033,7 @@
           "name"
         ],
         "title": "KnowledgeSetIn",
-        "description": "新建知识库：名称 + 分类/分级 + 检索策略（策略键见 GET /sets/policy-fields）。"
+        "description": "新建知识库：名称 + 分类（字典引用）+ 检索策略（策略键见 GET /sets/policy-fields）。"
       },
       "KnowledgeSetMemberIn": {
         "properties": {
@@ -16119,29 +16064,17 @@
             ],
             "title": "Name"
           },
-          "category": {
+          "category_id": {
             "anyOf": [
               {
-                "type": "string",
-                "maxLength": 64
+                "type": "integer",
+                "minimum": 1.0
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Category"
-          },
-          "grade": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 16
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Grade"
+            "title": "Category Id"
           },
           "retriever_config": {
             "anyOf": [
@@ -17844,45 +17777,6 @@
         ],
         "title": "ReportsIn"
       },
-      "ResolveIn": {
-        "properties": {
-          "source_type": {
-            "type": "string",
-            "maxLength": 64,
-            "title": "Source Type"
-          },
-          "external_key": {
-            "type": "string",
-            "maxLength": 256,
-            "title": "External Key"
-          },
-          "environment": {
-            "type": "string",
-            "maxLength": 64,
-            "title": "Environment",
-            "default": "default"
-          },
-          "raw": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw"
-          }
-        },
-        "type": "object",
-        "required": [
-          "source_type",
-          "external_key"
-        ],
-        "title": "ResolveIn",
-        "description": "映射解析（方案 §4.2 三分支）。"
-      },
       "ReviewIn": {
         "properties": {
           "actual_root_cause": {
@@ -18236,7 +18130,7 @@
         "properties": {
           "capability": {
             "type": "string",
-            "pattern": "^(CHAT|EMBEDDING|RERANK|OCR)$",
+            "pattern": "^(CHAT|EMBEDDING|RERANK|OCR|OTHER)$",
             "title": "Capability"
           },
           "config_id": {
@@ -18374,6 +18268,19 @@
             "minimum": 1.0,
             "title": "Top K",
             "default": 8
+          },
+          "keyword_weight": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keyword Weight"
           }
         },
         "type": "object",
@@ -18430,6 +18337,92 @@
           "client_message_id"
         ],
         "title": "SendMessageRequest"
+      },
+      "SourceIn": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Code"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "source_type": {
+            "type": "string",
+            "title": "Source Type",
+            "description": "WEBHOOK/POLLING/PROBE/MONITOR_ADAPTER",
+            "default": "WEBHOOK"
+          },
+          "rate_limit_per_min": {
+            "type": "integer",
+            "maximum": 1000000.0,
+            "minimum": 1.0,
+            "title": "Rate Limit Per Min",
+            "default": 1000
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "name"
+        ],
+        "title": "SourceIn"
+      },
+      "SourcePatchIn": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "rate_limit_per_min": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1000000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate Limit Per Min"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Expected Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "expected_revision"
+        ],
+        "title": "SourcePatchIn"
       },
       "SplitIn": {
         "properties": {
@@ -18808,28 +18801,6 @@
         "type": "object",
         "title": "StartIn"
       },
-      "StatusIn": {
-        "properties": {
-          "to": {
-            "type": "string",
-            "maxLength": 16,
-            "minLength": 4,
-            "title": "To"
-          },
-          "expected_revision": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Expected Revision"
-          }
-        },
-        "type": "object",
-        "required": [
-          "to",
-          "expected_revision"
-        ],
-        "title": "StatusIn",
-        "description": "状态流转请求体（04 §9 主状态机；CAS expected_revision）。"
-      },
       "SubjectGrantsIn": {
         "properties": {
           "knowledge_set_ids": {
@@ -18838,13 +18809,6 @@
             },
             "type": "array",
             "title": "Knowledge Set Ids"
-          },
-          "asset_scope_ids": {
-            "items": {
-              "type": "integer"
-            },
-            "type": "array",
-            "title": "Asset Scope Ids"
           },
           "tool_set_ids": {
             "items": {
@@ -18884,96 +18848,6 @@
         "title": "SyncIn",
         "description": "增量同步请求：stream_key 缺省取 params_json.sync.stream_key 或 default。"
       },
-      "TargetIn": {
-        "properties": {
-          "target_code": {
-            "type": "string",
-            "maxLength": 64,
-            "minLength": 1,
-            "title": "Target Code"
-          },
-          "name": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Name"
-          },
-          "channel": {
-            "type": "string",
-            "pattern": "^(BUILTIN|HTTP)$",
-            "title": "Channel",
-            "default": "BUILTIN"
-          },
-          "params": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Params"
-          }
-        },
-        "type": "object",
-        "required": [
-          "target_code",
-          "name"
-        ],
-        "title": "TargetIn"
-      },
-      "TargetPatchIn": {
-        "properties": {
-          "name": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Enabled"
-          },
-          "params": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Params"
-          },
-          "expected_revision": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Expected Revision"
-          }
-        },
-        "type": "object",
-        "required": [
-          "expected_revision"
-        ],
-        "title": "TargetPatchIn"
-      },
       "TemplateIn": {
         "properties": {
           "code": {
@@ -19005,63 +18879,6 @@
           "code"
         ],
         "title": "TemplateIn"
-      },
-      "TestIn": {
-        "properties": {
-          "uri": {
-            "type": "string",
-            "maxLength": 256,
-            "minLength": 1,
-            "title": "Uri"
-          },
-          "username": {
-            "type": "string",
-            "maxLength": 128,
-            "title": "Username",
-            "default": "neo4j"
-          },
-          "password": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 512
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Password"
-          },
-          "credential_ref": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Credential Ref"
-          },
-          "database": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Database"
-          }
-        },
-        "type": "object",
-        "required": [
-          "uri"
-        ],
-        "title": "TestIn"
       },
       "ToolSetIn": {
         "properties": {
@@ -19378,161 +19195,6 @@
         ],
         "title": "VersionIn"
       },
-      "WikiSourceIn": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Name"
-          },
-          "base_url": {
-            "type": "string",
-            "maxLength": 512,
-            "minLength": 1,
-            "title": "Base Url"
-          },
-          "space_key": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Space Key"
-          },
-          "knowledge_set_ids": {
-            "items": {
-              "type": "integer"
-            },
-            "type": "array",
-            "title": "Knowledge Set Ids"
-          },
-          "credential_ref": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Credential Ref"
-          }
-        },
-        "type": "object",
-        "required": [
-          "name",
-          "base_url",
-          "space_key"
-        ],
-        "title": "WikiSourceIn",
-        "description": "Wiki 同步源新建（M3-04）。"
-      },
-      "WikiSourcePatch": {
-        "properties": {
-          "name": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "base_url": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 512
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Base Url"
-          },
-          "space_key": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 128
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Space Key"
-          },
-          "knowledge_set_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Knowledge Set Ids"
-          },
-          "credential_ref": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Credential Ref"
-          },
-          "expected_revision": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expected Revision"
-          }
-        },
-        "type": "object",
-        "title": "WikiSourcePatch",
-        "description": "Wiki 同步源更新（仅提交的字段生效；expected_revision 做 CAS）。"
-      },
-      "WikiStatusIn": {
-        "properties": {
-          "status": {
-            "type": "string",
-            "maxLength": 16,
-            "title": "Status"
-          },
-          "expected_revision": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expected Revision"
-          }
-        },
-        "type": "object",
-        "required": [
-          "status"
-        ],
-        "title": "WikiStatusIn",
-        "description": "Wiki 源启停。"
-      },
       "backend__core__api__v1__analyses__ReplayBody": {
         "properties": {
           "start": {
@@ -19591,6 +19253,78 @@
         },
         "type": "object",
         "title": "RollbackIn"
+      },
+      "backend__core__api__v1__graph_connections__TestIn": {
+        "properties": {
+          "uri": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Uri"
+          },
+          "username": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Username",
+            "default": "neo4j"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "credential_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Ref"
+          },
+          "database": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database"
+          }
+        },
+        "type": "object",
+        "required": [
+          "uri"
+        ],
+        "title": "TestIn"
+      },
+      "backend__core__api__v1__notify_channels__TestIn": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "TestIn"
       },
       "backend__core__api__v1__rules__ReplayBody": {
         "properties": {

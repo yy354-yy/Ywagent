@@ -2,6 +2,11 @@
 
 - document.process：领取 job → 调管道 process_document（parse→chunk→embed→
   index→publish）；终态 SUCCEEDED（PUBLISHED 或 KN-1001 等待配置的 INDEXING）/ FAILED。
+  执行期两件取消/租约保障：
+  ① 领取时若 cancel_requested 已置位 → 直接 CANCELED（不再白跑一遍管道）；
+  ② 管道跑动期间由 `_LeaseKeeper` 线程周期续租（默认 600s 租约、200s 心跳），
+     避免 LLM 清洗/大批量 embedding 超过租约后被失租回收、出现"同一版本被两个
+     worker 同时索引"；收尾前再检查一次 cancel_requested，命中则落 CANCELED。
 - document.vector_purge：VECTOR_PURGE outbox dispatcher（02 §9.4）——领取
   PENDING 行 → Milvus 按 version_id 删除 → CONFIRMED；失败留 PENDING 重试。
 """
@@ -10,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 
 from sqlalchemy import text
 
@@ -17,6 +23,71 @@ from backend.core.workers.base import ContextTask
 from backend.core.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+
+# 文档管道领取租约（长：含 LLM 清洗/embedding/Milvus 写）
+LEASE_S = 600
+_MIN_HEARTBEAT_S = 15
+
+
+class _LeaseKeeper:
+    """执行期续租线程：周期刷新 job.lease_until / heartbeat_at。
+
+    续租判断口径与 TaskEngine.heartbeat 一致（RUNNING + execution_token 匹配 +
+    租约未过）；线程内自开短事务，不干扰业务事务。
+    """
+
+    def __init__(self, job_id: int, token: int, lease_s: int = LEASE_S) -> None:
+        self.job_id = job_id
+        self.token = token
+        self.lease_s = lease_s
+        self.interval_s = max(_MIN_HEARTBEAT_S, lease_s // 3)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop, name=f"lease-keeper-{job_id}", daemon=True)
+
+    def start(self) -> _LeaseKeeper:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5)
+
+    def beat(self) -> bool:
+        from backend.core.engines.task.engine import TaskEngine
+        from backend.shared.persistence.base import transactional
+
+        @transactional()
+        def _beat() -> bool:
+            from backend.shared.persistence.base import current_session
+
+            return TaskEngine(current_session()).heartbeat(
+                self.job_id, self.token, lease_s=self.lease_s, commit=False)
+
+        return _beat()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            try:
+                self.beat()
+            except Exception:  # noqa: BLE001
+                logger.debug("document.process heartbeat failed job=%s",
+                             self.job_id, exc_info=True)
+
+
+def _cancel_requested(job_id: int) -> bool:
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> bool:
+        from backend.shared.persistence.base import current_session
+
+        return bool(current_session().execute(
+            text("SELECT cancel_requested FROM job WHERE job_id = :j"),
+            {"j": job_id}).scalar())
+
+    return _run()
 
 
 @celery_app.task(base=ContextTask, name="document.index_consistency")
@@ -57,7 +128,7 @@ def document_index_consistency() -> dict[str, int]:
 
 
 def _claim_specific(session, job_id: int, worker: str, task_type: str = "document.process",
-                    lease_s: int = 600):
+                    lease_s: int = LEASE_S):
     """按 job_id 原子领取（同 TaskEngine.claim 口径：SKIP LOCKED + token+attempts）。"""
     from backend.core.engines.task.models import JobAttempt
 
@@ -81,7 +152,7 @@ def _claim_specific(session, job_id: int, worker: str, task_type: str = "documen
               AND (lease_until IS NULL OR lease_until < now())
               AND (next_retry_at IS NULL OR next_retry_at <= now())
               AND attempts < max_attempts
-            RETURNING job_id, execution_token, attempts, payload_json
+            RETURNING job_id, execution_token, attempts, payload_json, cancel_requested
             """
         ),
         {"worker": worker, "lease_s": lease_s, "jid": job_id, "ttype": task_type},
@@ -97,7 +168,7 @@ def _claim_specific(session, job_id: int, worker: str, task_type: str = "documen
 @celery_app.task(base=ContextTask, name="document.process")
 def document_process(job_id: int) -> str:
     """q.document 消费：领取 job 并跑单版本入库管道；返回终态。"""
-    from backend.core.engines.task.engine import TaskEngine
+    from backend.core.engines.task.engine import CANCELED, TaskEngine
     from backend.core.modules.knowledge.pipeline import process_document
     from backend.shared.persistence.base import transactional
 
@@ -110,12 +181,42 @@ def document_process(job_id: int) -> str:
 
         return _claim_specific(current_session(), job_id, worker)
 
+    @transactional()
+    def _transition(to_status: str, **kwargs) -> bool:
+        from backend.shared.persistence.base import current_session
+
+        return TaskEngine(current_session()).transition(job_id, to_status, **kwargs)
+
     claimed = _claim()
     if claimed is None:
         return "SKIPPED"
+    if claimed.cancel_requested:
+        # 领取即认取消（点在"待执行/重试中"的取消已直接 CANCELED；这里覆盖
+        # lease_recover 回收回来的 cancel_requested 残留，避免白跑一遍管道）
+        try:
+            _transition(CANCELED)
+        except Exception:  # noqa: BLE001 — 已被他人收敛（revision 冲突）视为完成
+            logger.info("document.process job=%s already canceled elsewhere", job_id)
+        return "CANCELED"
     doc_version_id = int((claimed.payload_json or {}).get("doc_version_id") or 0)
+    payload = claimed.payload_json or {}
+    from time import perf_counter
+
+    started = perf_counter()
+    logger.info("document.process start job=%s doc_version=%s mode=%s attempt=%s",
+                job_id, doc_version_id, payload.get("mode") or "full", claimed.attempts)
+    keeper = _LeaseKeeper(job_id, int(claimed.execution_token)).start()
     try:
-        final = process_document(doc_version_id, rebuild_collection=(claimed.payload_json or {}).get("rebuild_collection"))
+        if payload.get("mode") == "vectors":
+            from backend.core.modules.knowledge.pipeline import reindex_vectors
+
+            final = reindex_vectors(
+                doc_version_id,
+                rebuild_collection=payload.get("rebuild_collection"))
+        else:
+            final = process_document(
+                doc_version_id,
+                rebuild_collection=payload.get("rebuild_collection"))
     except Exception as exc:  # noqa: BLE001 — 管道异常 → job FAILED（retryable）
         logger.error("document.process failed job=%s: %s", job_id, exc)
         reason = f"{type(exc).__name__}: {exc}"[:500]
@@ -129,6 +230,8 @@ def document_process(job_id: int) -> str:
 
         _fail()
         return "FAILED"
+    finally:
+        keeper.stop()
     if final == "FAILED":
         @transactional()
         def _fail2():
@@ -140,7 +243,18 @@ def document_process(job_id: int) -> str:
                 retryable=True)
 
         _fail2()
+        logger.info("document.process end job=%s final=FAILED elapsed=%.1fs",
+                    job_id, perf_counter() - started)
         return "FAILED"
+    # 收尾检查点：管道期间用户点了取消 → 落 CANCELED（文档状态由管道自身决定）
+    if _cancel_requested(job_id):
+        try:
+            _transition(CANCELED)
+            logger.info("document.process end job=%s final=CANCELED(gil) elapsed=%.1fs",
+                        job_id, perf_counter() - started)
+            return "CANCELED"
+        except Exception:  # noqa: BLE001 — 已被他人收敛
+            logger.info("document.process job=%s canceled at finish checkpoint", job_id)
     # PUBLISHED 或 KN-1001 等待配置的 INDEXING → job SUCCEEDED（等待配置由重试接口续跑）
     @transactional()
     def _finish():
@@ -150,6 +264,8 @@ def document_process(job_id: int) -> str:
         })
 
     _finish()
+    logger.info("document.process end job=%s final=SUCCEEDED(%s) elapsed=%.1fs",
+                job_id, final, perf_counter() - started)
     return "SUCCEEDED"
 
 

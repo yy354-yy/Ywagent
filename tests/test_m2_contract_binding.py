@@ -28,7 +28,7 @@ from tests import m2ac_common
 pytestmark = pytest.mark.usefixtures("kingbase_engine")
 
 PERMS = [
-    "incident:read", "tool:incident:read", "diagnosis:read", "ticket:read",
+    "incident:read", "tool:incident:read", "diagnosis:read",
     "metric:read", "tool:metric:read", "rule:read", "tool:rule:read",
 ]
 
@@ -138,7 +138,7 @@ def test_incident_contract_search_and_get(db, user, incident, bound):
 
     detail = adapter.get_incident(incident["public_id"], token)["incident"]
     assert detail["biz_no"] == incident["biz_no"]
-    assert detail["episodes"] == [] and detail["tickets"] == []
+    assert detail["episodes"] == [] and detail["dispositions"] == []
     # 子表可追溯字段存在
     assert "parent_incident_id" in detail and "split_children" in detail
 

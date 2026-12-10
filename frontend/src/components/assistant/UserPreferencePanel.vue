@@ -120,10 +120,7 @@ onMounted(load)
     <header class="card-head">
       <div>
         <h3 class="card-title">我的长期偏好</h3>
-        <p class="hint">
-          长期记忆只保存你显式设置的偏好，不向量化历史对话。仅在会话生效策略开启
-          「长期记忆」时随上下文装载；删除后立即停止装载。
-        </p>
+        <p class="hint">仅在会话开启「长期记忆」时生效。</p>
       </div>
       <BaseButton @click="open()">新增偏好</BaseButton>
     </header>

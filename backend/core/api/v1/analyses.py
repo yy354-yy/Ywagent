@@ -68,7 +68,7 @@ def list_evidence(run_id: int,
 @router.get("/analyses/{run_id}/factcard")
 def get_fact_card(run_id: int,
                   user: AuthContext = Depends(require_permission("diagnosis:read"))) -> dict:
-    """事实卡 DTO（07 §3：故障时间/资产/根因状态/影响/指标数值/工单状态）。"""
+    """事实卡 DTO（07 §3：故障时间/对象标识/根因状态/影响/指标数值/处置记录）。"""
 
     @transactional()
     def _run() -> dict:

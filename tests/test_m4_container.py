@@ -28,6 +28,7 @@ from backend.core.modules.container.service import (
     ContainerService,
 )
 from backend.shared.common.errors import ApiError
+from backend.shared.identity.object_key import object_id
 from backend.shared.persistence.base import transactional
 from backend.shared.security import perm_cache
 from backend.shared.security.deps import set_authorization_resolver
@@ -56,14 +57,8 @@ def _sess():
 
 
 def _mk_asset(session) -> int:
-    return int(session.execute(text(
-        "INSERT INTO asset (public_id, asset_type, name, environment, business, "
-        "source_type, external_key, status, created_by, updated_by) "
-        "VALUES (:p, 'Host', :n, 'TESTCTR-env', NULL, 'TESTCTR', :k, 'ACTIVE', :by, :by) "
-        "RETURNING asset_id"
-    ), {"p": f"TESTCTR{uuid.uuid4().hex[:16]}",
-        "n": f"TESTCTR-host-{uuid.uuid4().hex[:8]}",
-        "k": f"TESTCTR-{uuid.uuid4().hex[:10]}", "by": OPERATOR}).scalar_one())
+    """M4-56：资产表已下线，对象标识按外部键哈希生成。"""
+    return object_id(f"TESTCTR-{uuid.uuid4().hex[:10]}", source_type="TESTCTR")
 
 
 def _stack(session, *, registry: str = "https://registry.example.com",
@@ -134,12 +129,7 @@ def test_registry_and_uniqueness() -> None:
                 session, code=st["env"]["code"], name="dup",
                 executor_identity="x", operator=OPERATOR)
         assert exc.value.code == "COMMON-0409"
-        with pytest.raises(ApiError) as exc:
-            svc.create_project(
-                session, code=f"TESTCTR-P-{uuid.uuid4().hex[:8]}", name="bad",
-                registry_url="https://registry.example.com", asset_id=99999999,
-                operator=OPERATOR)
-        assert exc.value.code == "COMMON-0404"
+        # M4-56：资产域下线，容器不再校验 asset_id 是否存在
         assert len(svc.list_projects(session)) >= 1
         assert svc.list_versions(session, st["project"]["project_id"])[0][
             "image_digest"] == st["version"]["image_digest"]

@@ -7,6 +7,8 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
+import DataSourceTabs from '@/components/datasource/DataSourceTabs.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import { GRAPH_CONNECTION_STATUS_LABELS, labelOf } from '@/utils/labels'
@@ -260,12 +262,13 @@ async function remove(row: GraphConnectionDto): Promise<void> {
   <div class="page">
     <header class="page-head">
       <div>
-        <p class="page-kicker">通用配置 · 图谱连接</p>
-        <h1 class="page-title">图谱管理</h1>
-        <p class="page-desc">维护 Neo4j 连接并指定运行期默认连接；密码只保存为密钥库引用，切换后新请求即时生效。</p>
-      </div>
+        <p class="page-kicker">数据源管理 · 图数据库</p>
+        <h1 class="page-title">图数据库连接</h1>
+              </div>
       <BaseButton type="primary" @click="openCreate">新建连接</BaseButton>
     </header>
+
+    <DataSourceTabs active="graph" />
 
     <div class="toolbar">
       <BaseButton :disabled="loading" @click="load">刷新</BaseButton>
@@ -339,7 +342,7 @@ async function remove(row: GraphConnectionDto): Promise<void> {
         <label class="select-field">
           <span>默认图谱（拓扑浏览使用，可选）</span>
           <select v-model="form.defaultBuildId">
-            <option value="">不指定（使用活动发布指针）</option>
+            <option value="">不指定（使用当前发布版本）</option>
             <option v-for="build in builds" :key="build.buildId" :value="String(build.buildId)">
               #{{ build.buildId }} · {{ build.publicId }} · {{ build.nodeCount }} 节点
             </option>
@@ -350,13 +353,15 @@ async function remove(row: GraphConnectionDto): Promise<void> {
           <input v-model="form.makeDefault" type="checkbox" />
           <span>创建后设为运行期默认连接</span>
         </label>
-        <label v-else class="select-field">
+        <div v-else class="switch-field">
           <span>状态</span>
-          <select v-model="form.status">
-            <option value="ACTIVE">启用</option>
-            <option value="DISABLED">停用</option>
-          </select>
-        </label>
+          <BaseSwitch
+            :model-value="form.status === 'ACTIVE'"
+            label="图谱连接启用状态"
+            @change="(v: boolean) => (form.status = v ? 'ACTIVE' : 'DISABLED')"
+          />
+          <em>{{ form.status === 'ACTIVE' ? '启用' : '停用' }}</em>
+        </div>
 
         <p class="hint">
           当前运行期连接：{{ items.find((i) => i.isDefault)?.name ?? '未设置（回落环境变量）' }}；
@@ -394,11 +399,8 @@ async function remove(row: GraphConnectionDto): Promise<void> {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 11px 14px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.028);
-  box-shadow: var(--edge);
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .total,
 .muted {

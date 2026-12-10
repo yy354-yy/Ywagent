@@ -15,7 +15,7 @@ import json
 import logging
 import re
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
@@ -24,7 +24,6 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from backend.core.modules.audit.service import AuditRecorder
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.datasource.models import (
     Datasource,
     DatasourceSyncState,
@@ -53,8 +52,6 @@ from backend.shared.security.egress import EgressDenied, EgressGuard, guard_from
 logger = logging.getLogger(__name__)
 
 UNIFIED_DENY_MSG = "目标不可达或不被允许"
-UNDEFINED_IDENTIFIER_MSG = (
-    "表或字段不存在：请检查表名与游标字段拼写；PG/金仓的标识符区分大小写（通常为全小写）")
 PREVIEW_MAX_ROWS = 20
 HTTP_TIMEOUT_S = 10.0
 TABLE_PROBE_TIMEOUT_S = 5
@@ -79,14 +76,10 @@ SYNC_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SYNC_DEFAULT_PAGE = 200
 SYNC_MAX_PAGE = 1000
 SYNC_SUPPORTED_DRIVERS = ("postgresql", "kingbase", "mysql")
-# 对象存储（MinIO/S3）没有表概念：游标固定为「最后修改时间 + 文件名」，
-# 列表按 S3 语义只能按 key 排序，因此这里在进程内按 (last_modified, name) 排序后过滤。
-OBJECT_CURSOR_FIELDS = ("last_modified", "name")
-OBJECT_SYNC_SCAN_MAX = 20000
 
 
 def _guard() -> EgressGuard:
-    """按配置构造 EgressGuard（与 Wiki 同步共用 guard_from_settings，M3-04）。"""
+    """按配置构造 EgressGuard。"""
     return guard_from_settings()
 
 
@@ -122,6 +115,53 @@ def free_query_policy(ds: Datasource) -> dict[str, Any]:
         "max_rows": max(1, min(max_rows, FREE_QUERY_MAX_ROWS_CAP)),
         "timeout_s": max(1, min(timeout_s, FREE_QUERY_TIMEOUT_CAP)),
     }
+
+
+def _check_alert_pull_params(cfg: Any) -> None:
+    """校验 params_json.alert_pull（TABLE 数据源定时拉取告警的配置）。"""
+    if cfg is None:
+        return
+    if not isinstance(cfg, dict):
+        raise ApiError("COMMON-0422", details={
+            "field": "params_json.alert_pull", "reason": "must_be_object"})
+    enabled = cfg.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ApiError("COMMON-0422", details={
+            "field": "params_json.alert_pull.enabled", "reason": "must_be_bool"})
+    if not enabled:
+        return
+    source_code = str(cfg.get("source_code") or "").strip()
+    if not source_code or len(source_code) > 64:
+        raise ApiError("COMMON-0422", details={
+            "field": "params_json.alert_pull.source_code", "reason": "required"})
+    sql = str(cfg.get("sql") or "").strip()
+    if not sql:
+        raise ApiError("COMMON-0422", details={
+            "field": "params_json.alert_pull.sql", "reason": "required"})
+    mapping = cfg.get("mapping") or {}
+    if not isinstance(mapping, dict):
+        raise ApiError("COMMON-0422", details={
+            "field": "params_json.alert_pull.mapping", "reason": "must_be_object"})
+    allowed = {"delivery_key", "alert_type", "occurred_at", "environment",
+               "asset_key", "is_recovery", "message"}
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ApiError("COMMON-0422", details={
+            "field": "params_json.alert_pull.mapping", "reason": "unknown_keys",
+            "unknown": unknown, "allowed": sorted(allowed)})
+    for key, value in mapping.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ApiError("COMMON-0422", details={
+                "field": f"params_json.alert_pull.mapping.{key}",
+                "reason": "column_name_required"})
+    try:
+        limit = int(cfg.get("batch_limit") or 200)
+    except (TypeError, ValueError):
+        limit = 0
+    if not 1 <= limit <= FREE_QUERY_MAX_ROWS_CAP:
+        raise ApiError("COMMON-0422", details={
+            "field": "params_json.alert_pull.batch_limit",
+            "allowed": [1, FREE_QUERY_MAX_ROWS_CAP]})
 
 
 def _check_free_query_params(cfg: Any) -> None:
@@ -249,8 +289,6 @@ class DataSourceService:
         )
         session.add(ds)
         session.flush()
-        # M4-27：数据源即数据库实例的发现来源，自动登记资产（人工修正不被覆盖）
-        cls._sync_db_asset(session, ds, created_by)
         AuditRecorder.record(
             session, event_code="DATASOURCE_CREATE",
             object_type="datasource", object_id=str(ds.datasource_id),
@@ -280,8 +318,6 @@ class DataSourceService:
         )}
         guarded_update(session, Datasource, datasource_id, expected_revision, allowed)
         session.flush()
-        if "params_json" in allowed or "name" in allowed:
-            cls._sync_db_asset(session, cls.get(session, datasource_id), updated_by)
         AuditRecorder.record(
             session, event_code="DATASOURCE_UPDATE",
             object_type="datasource", object_id=str(datasource_id),
@@ -289,30 +325,6 @@ class DataSourceService:
         )
         session.flush()
         return cls.get(session, datasource_id)
-
-    @staticmethod
-    def _sync_db_asset(session: Any, ds: Datasource, actor: str) -> dict | None:
-        """TABLE 数据源 → DatabaseInstance 资产（键：host:port/database）。"""
-        if ds.type != "TABLE":
-            return None
-        params = ds.params_json or {}
-        host = str(params.get("host") or "").strip()
-        if not host:
-            return None
-        port = str(params.get("port") or "").strip()
-        database = str(params.get("database") or "").strip()
-        key = f"{host}:{port}/{database}" if (port or database) else host
-        name = f"{database}@{host}" if database else ds.name
-        attrs = {
-            "host": host, "port": port, "database": database,
-            "driver": params.get("driver"),
-            "datasource_id": int(ds.datasource_id),
-        }
-        return AssetService().ingest_discovered(
-            asset_type="DatabaseInstance", name=name, source_type="DATASOURCE",
-            external_key=key, environment="default", origin="DATASOURCE",
-            attrs=attrs, operator=f"datasource.{actor}",
-        )
 
     @staticmethod
     def delete(session: Any, datasource_id: int, *, deleted_by: str = "api") -> None:
@@ -485,8 +497,6 @@ class DataSourceService:
         started = time.monotonic()
         if ds.type == "HTTP":
             result = cls._sync_http(ds, sync_cfg, fields, cursor, previous, page_size)
-        elif ds.type == "OBJECT":
-            result = cls._sync_object(ds, sync_cfg, cursor, previous, page_size)
         else:
             result = cls._sync_table(ds, sync_cfg, fields, cursor, previous, page_size)
 
@@ -574,54 +584,12 @@ class DataSourceService:
         if not table:
             raise ApiError("COMMON-0422", details={
                 "field": "params_json.sync.table", "reason": "required"})
-        sql, bound = _build_table_sync_sql(table, fields, cursor, page_size, driver)
+        sql, bound = _build_table_sync_sql(table, fields, cursor, page_size)
         raw = _execute_table_query(
             ds, sql, tuple(bound),
             int(sync_cfg.get("timeout_s") or DEFAULT_TIMEOUT_S), page_size,
         )
         return _sync_result(raw["rows"][:page_size], fields, cursor, previous, page_size)
-
-    @classmethod
-    def _sync_object(
-        cls, ds: Datasource, sync_cfg: dict, cursor: dict,
-        previous: dict, page_size: int,
-    ) -> dict:
-        """对象存储（MinIO/S3）增量：rows 是本页对象清单。
-
-        S3 只能按 key 排序，因此这里拉取（可按 `sync.prefix` 限目录）后在进程内
-        按 (last_modified, name) 排序并做 keyset 过滤，游标字段固定不可配。
-        """
-        params = ds.params_json or {}
-        bucket = str(sync_cfg.get("bucket") or params.get("bucket") or "")
-        if not bucket:
-            raise ApiError("COMMON-0422", details={
-                "field": "params_json.bucket", "reason": "required"})
-        prefix = str(sync_cfg.get("prefix") or "")
-        timeout_s = int(sync_cfg.get("timeout_s") or DEFAULT_TIMEOUT_S)
-        fields = list(OBJECT_CURSOR_FIELDS)
-        client = _object_client(params, ds.credential_ref, timeout_s)
-        rows: list[dict] = []
-        try:
-            for item in client.list_objects(bucket, prefix=prefix, recursive=True):
-                if getattr(item, "is_dir", False):
-                    continue
-                rows.append({
-                    "name": item.object_name,
-                    "size": int(item.size or 0),
-                    "etag": str(item.etag or "").strip('"'),
-                    "last_modified": _iso_utc(item.last_modified),
-                })
-                if len(rows) >= OBJECT_SYNC_SCAN_MAX:
-                    logger.warning("object sync scan capped ds=%s at %s",
-                                   ds.datasource_id, OBJECT_SYNC_SCAN_MAX)
-                    break
-        except ApiError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — 统一对外文案，细节只留日志
-            logger.info("object sync failed ds=%s: %s", ds.datasource_id, type(exc).__name__)
-            raise ApiError("DS-1001") from None
-        page = _filter_object_rows(rows, fields, cursor)[:page_size]
-        return _sync_result(page, fields, cursor, previous, page_size)
 
     @staticmethod
     def _validate_cursor_fields(fields: Any) -> list[str]:
@@ -709,6 +677,7 @@ class DataSourceService:
             raise ApiError("COMMON-0422", details={
                 "field": "params_json.port", "reason": "not_integer"}) from exc
         _check_free_query_params(values.get("free_query"))
+        _check_alert_pull_params(values.get("alert_pull"))
         _assert_not_platform_db(values)
         try:
             _guard().check_host(str(values["host"]), port,
@@ -1083,6 +1052,38 @@ class DataSourceService:
         )
         return result
 
+    @classmethod
+    def run_ingest_sql(
+        cls, session: Any, datasource_id: int, sql_text: str,
+        *, actor: str = "system", max_rows: int = 200, timeout_s: int = 20,
+    ) -> dict:
+        """定时拉取告警用的只读 SQL（M1-DS-02）。
+
+        与智能体自由查询的区别：不要求 `free_query.enabled`，但仍强制单条 SELECT、
+        只读会话、行数/超时上限；SQL 来源是管理员在数据源上配置的 `alert_pull.sql`。
+        """
+        ds = cls.get(session, int(datasource_id))
+        if ds.type != "TABLE" or ds.status != "ACTIVE":
+            raise ApiError("DS-1001", details={"reason": "datasource_not_queryable",
+                                               "datasource_id": int(datasource_id)})
+        driver = str((ds.params_json or {}).get("driver") or "postgresql").lower()
+        dialect = {"kingbase": "postgres", "dameng": "oracle"}.get(driver, driver)
+        sql = validate_free_sql(
+            sql_text, [], dialect=dialect if dialect in ("postgres", "mysql", "oracle")
+            else "postgres")
+        raw = _execute_table_query(
+            ds, sql, {}, max(1, min(int(timeout_s), FREE_QUERY_TIMEOUT_CAP)),
+            max(1, min(int(max_rows), FREE_QUERY_MAX_ROWS_CAP)))
+        rows = [mask_row(row) for row in raw["rows"]]
+        return {
+            "datasource_id": int(ds.datasource_id),
+            "columns": raw["columns"],
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": bool(raw["truncated"]),
+            "actor": actor,
+        }
+
     @staticmethod
     def _validate_template_fields(
         *, code: str, sql_text: str, params_schema_json: dict | None,
@@ -1143,10 +1144,6 @@ def _check_table_target(ds: Datasource) -> None:
     except EgressDenied as exc:
         logger.warning("table egress denied ds=%s: %s", ds.datasource_id, exc.reason)
         raise ApiError("DS-1002", message=UNIFIED_DENY_MSG) from None
-
-
-def _credential_password(ds: Datasource) -> str | None:
-    return _credential_password_by_ref(ds.credential_ref)
 
 
 def _credential_password_by_ref(credential_ref: int | None) -> str | None:
@@ -1216,16 +1213,8 @@ def _digest_rows(rows: list[dict]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _ident_quote(driver: str) -> str:
-    """标识符引号按方言：MySQL 只认反引号，ANSI/PG/金仓用双引号。
-
-    之前统一用双引号，MySQL 会直接 `ERROR 1064`。"""
-    return "`" if str(driver or "").lower() == "mysql" else '"'
-
-
 def _build_table_sync_sql(
     table: str, fields: list[str], cursor: dict, page_size: int,
-    driver: str = "postgresql",
 ) -> tuple[str, list[Any]]:
     """构造复合游标 keyset SQL（标识符白名单 + 值参数绑定）。"""
     parts = table.split(".")
@@ -1237,11 +1226,10 @@ def _build_table_sync_sql(
             raise ApiError("COMMON-0422", details={
                 "field": "params_json.sync.cursor_fields",
                 "reason": f"invalid_identifier:{field}"})
-    quote = _ident_quote(driver)
-    quoted_table = ".".join(f"{quote}{p}{quote}" for p in parts)
+    quoted_table = ".".join(f'"{p}"' for p in parts)
     if not fields:
         return f"SELECT * FROM {quoted_table} LIMIT %s", [page_size]
-    quoted_cols = ", ".join(f"{quote}{f}{quote}" for f in fields)
+    quoted_cols = ", ".join(f'"{f}"' for f in fields)
     if all(cursor.get(f) is not None for f in fields):
         placeholders = ", ".join(["%s"] * len(fields))
         sql = (f"SELECT * FROM {quoted_table} "
@@ -1321,10 +1309,6 @@ def _execute_table_query(
     except Exception as exc:
         if _is_timeout_error(exc):
             raise ApiError("DS-1003") from exc
-        if _is_undefined_identifier(exc):
-            logger.info("table query identifier missing ds=%s type=%s",
-                        ds.datasource_id, type(exc).__name__)
-            raise ApiError("DS-1001", message=UNDEFINED_IDENTIFIER_MSG) from exc
         logger.warning("table query failed ds=%s type=%s",
                        ds.datasource_id, type(exc).__name__)
         raise ApiError("DS-1001") from exc
@@ -1343,16 +1327,6 @@ def _is_timeout_error(exc: Exception) -> bool:
             or "canceling statement" in message or "max_execution_time" in message)
 
 
-def _is_undefined_identifier(exc: Exception) -> bool:
-    """表/字段不存在（PG 42P01/42703、MySQL 1146/1054、金仓同类）——不是连接问题。"""
-    text = str(exc).lower()
-    if "unknown column" in text or "unknown table" in text:
-        return True
-    if "doesn't exist" in text or "no such table" in text:
-        return True
-    return "does not exist" in text and ("relation" in text or "column" in text)
-
-
 # ── 连通性探测（试连与已保存测试共用）──────────────────────────────────────
 def _reason_text(reason: str) -> str:
     """把内部失败原因映射为可展示文案（不含主机/账号等敏感信息）。"""
@@ -1360,8 +1334,6 @@ def _reason_text(reason: str) -> str:
         return "连接失败"
     if reason.startswith("non-2xx"):
         return "目标返回非 2xx 状态"
-    if reason.startswith("driver_not_available:"):
-        return "服务端未安装该数据库驱动"
     if reason.startswith("egress denied"):
         return "目标地址不被出站策略允许"
     if reason.startswith("error:"):
@@ -1403,8 +1375,7 @@ def _probe_target(
         _probe_table(params, credential_ref, purpose, timeout_s=TABLE_PROBE_TIMEOUT_S)
         return True, ""
     except ApiError as exc:
-        # 保留 details.reason（如 driver_not_available:dameng），审计里才能看出真因
-        return False, str(exc.details.get("reason") or exc.code)
+        return False, exc.code
     except Exception as exc:  # noqa: BLE001
         return False, f"error: {type(exc).__name__}"
 
@@ -1453,26 +1424,8 @@ def _probe_table(
         conn.close()
 
 
-def _iso_utc(value: datetime) -> str:
-    """统一成 UTC ISO 串，保证游标可做字典序比较。"""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
-
-
-def _filter_object_rows(rows: list[dict], fields: list[str], cursor: dict) -> list[dict]:
-    """对象清单按 (last_modified, name) 排序并做 keyset 过滤（游标缺值则全量）。"""
-    key = lambda row: tuple(_sort_key(row.get(f)) for f in fields)  # noqa: E731
-    ordered = sorted(rows, key=key)
-    if not fields or any(cursor.get(f) is None for f in fields):
-        return ordered
-    current = tuple(_sort_key(cursor[f]) for f in fields)
-    return [row for row in ordered
-            if all(row.get(f) is not None for f in fields) and key(row) > current]
-
-
-def _object_client(params: dict, credential_ref: int | None, timeout_s: int):
-    """构造 MinIO / S3 客户端（secret 运行时解密，不落日志）。"""
+def _probe_object(params: dict, credential_ref: int | None, timeout_s: int) -> None:
+    """MinIO / S3 连通性：有 bucket 则 bucket_exists，否则 list_buckets。"""
     try:
         import urllib3
         from minio import Minio
@@ -1488,18 +1441,13 @@ def _object_client(params: dict, credential_ref: int | None, timeout_s: int):
     http_client = urllib3.PoolManager(
         timeout=urllib3.Timeout(connect=timeout_s, read=timeout_s)
     )
-    return Minio(
+    client = Minio(
         host,
         access_key=str(params.get("access_key") or ""),
         secret_key=secret,
         secure=(parsed.scheme == "https"),
         http_client=http_client,
     )
-
-
-def _probe_object(params: dict, credential_ref: int | None, timeout_s: int) -> None:
-    """MinIO / S3 连通性：有 bucket 则 bucket_exists，否则 list_buckets。"""
-    client = _object_client(params, credential_ref, timeout_s)
     bucket = params.get("bucket")
     if bucket:
         if not client.bucket_exists(str(bucket)):

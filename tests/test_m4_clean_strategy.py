@@ -300,6 +300,62 @@ def test_preview_requires_steps_and_text() -> None:
         preview_clean_text("   ", RULES)
 
 
+def test_llm_clean_calls_model_without_name_error(monkeypatch) -> None:
+    """回归：模块里只有 `global _llm_call_count` 却没有定义，首个 LLM 步骤必抛
+    NameError，被兜底策略吞成「该段保留规则清洗结果：name '_llm_call_count'
+    is not defined」。修复后应真正调用模型并正确计数。"""
+    from backend.core.engines.model_gateway.engine import ModelGateway
+    from backend.core.modules.knowledge.pipeline import Section, apply_clean_strategy
+
+    seen: list[list[dict]] = []
+
+    def fake_chat(self, messages, **kwargs):  # noqa: ANN001, ANN003
+        seen.append(messages)
+        return {"content": "清洗后正文"}
+
+    monkeypatch.setattr(ModelGateway, "chat", fake_chat)
+
+    out = preview_clean_text("原始正文内容" * 10, [
+        {"type": CLEAN_STEP_LLM_CLEAN, "max_chars": 3000},
+    ])
+    assert out["warnings"] == []
+    assert out["after"] == "清洗后正文"
+    assert len(seen) == 1
+
+    trace: list[str] = []
+    cleaned, warns = apply_clean_strategy(
+        [Section(section_path="预览原文", text="原始正文内容" * 10)],
+        [{"type": CLEAN_STEP_LLM_CLEAN, "max_chars": 3000}], trace=trace)
+    assert warns == []
+    assert [sec.text for sec in cleaned] == ["清洗后正文"]
+    assert any("实际调用大模型 1 次" in line for line in trace)
+
+
+def test_llm_split_calls_model_and_counts(monkeypatch) -> None:
+    from backend.core.engines.model_gateway.engine import ModelGateway
+    from backend.core.modules.knowledge.pipeline import (
+        LLM_SPLIT_MARKER,
+        Section,
+        apply_clean_strategy,
+    )
+
+    calls = {"n": 0}
+
+    def fake_chat(self, messages, **kwargs):  # noqa: ANN001, ANN003
+        calls["n"] += 1
+        return {"content": f"{'甲' * 700}{LLM_SPLIT_MARKER}{'乙' * 700}"}
+
+    monkeypatch.setattr(ModelGateway, "chat", fake_chat)
+    trace: list[str] = []
+    sections, warns = apply_clean_strategy(
+        [Section(section_path="章", text="原" * 1500)],
+        [{"type": CLEAN_STEP_LLM_SPLIT, "target_chars": 600}], trace=trace)
+    assert warns == []
+    assert len(sections) == 2
+    assert calls["n"] == 1
+    assert any("实际调用大模型 1 次" in line for line in trace)
+
+
 # ---------------------------------------------------------------- 集成：策略库
 
 def test_strategy_crud_cas_and_reference(kingbase_engine, sessionmaker_) -> None:
@@ -410,8 +466,71 @@ def test_strategy_crud_cas_and_reference(kingbase_engine, sessionmaker_) -> None
         assert changed["clean_config"]["strategy"] == "STANDARD"
         assert s.execute(text("SELECT count(*) FROM chunk WHERE document_version_id = :i"),
                          {"i": vid}).scalar_one() == 0
-        assert s.execute(text("SELECT count(*) FROM job WHERE business_key = :k"),
-                         {"k": f"knowledge:{vid}"}).scalar_one() >= 2
+        # 单活（INC-P1）：改清洗策略复用同一在途 job（不堆叠），payload 走全量管道
+        assert s.execute(text(
+            "SELECT count(*) FROM job WHERE business_key = :k "
+            "AND status IN ('PENDING', 'RETRYING', 'RUNNING', 'UNKNOWN')"),
+            {"k": f"knowledge:{vid}"}).scalar_one() == 1
+        payload = s.execute(text(
+            "SELECT payload_json FROM job WHERE business_key = :k "
+            "AND status IN ('PENDING', 'RETRYING', 'RUNNING', 'UNKNOWN')"),
+            {"k": f"knowledge:{vid}"}).scalar_one()
+        assert isinstance(payload, dict) and "mode" not in payload
+    finally:
+        _cleanup(s)
+        s.close()
+
+
+def test_clean_result_snapshot_and_chunk_fallback(kingbase_engine, sessionmaker_) -> None:
+    """M4-47：清洗结果快照可回看；旧文档无快照时回落为父段拼接。"""
+    from backend.core.modules.knowledge.pipeline import (
+        Section,
+        _save_clean_result,
+    )
+    from backend.core.modules.knowledge.service import KnowledgeService
+
+    svc = KnowledgeService()
+    s = sessionmaker_()
+    suffix = uuid.uuid4().hex[:8]
+    try:
+        _cleanup(s)
+        out = svc.upload_document(
+            s, filename=f"TESTCLEANRESULT-{suffix}.md",
+            data=b"# title\n\nbody text", created_by="pytest-clean",
+        )
+        s.commit()
+        vid = out["doc_version_id"]
+
+        # 还没有分段和快照：回落为空 chunks，并给出提示
+        before = svc.get_clean_result(s, vid)
+        assert before["source"] == "chunks"
+        assert before["sections"] == []
+        assert "重新索引" in before["note"]
+
+        _save_clean_result(
+            vid,
+            [Section(section_path="1 引言", text="清洗后的正文", page_no=None)],
+            raw_chars=30,
+            clean_cfg={"strategy": "STANDARD", "strategy_id": None,
+                       "steps": [], "custom_rules": [], "exclude_patterns": []},
+            warnings=["示例告警"],
+        )
+        s.expire_all()
+        after = svc.get_clean_result(s, vid)
+        assert after["source"] == "snapshot"
+        assert after["raw_chars"] == 30
+        assert after["clean_chars"] == len("清洗后的正文")
+        assert after["sections"][0]["section_path"] == "1 引言"
+        assert after["sections"][0]["text"] == "清洗后的正文"
+        assert after["warnings"] == ["示例告警"]
+        assert after["truncated"] is False
+
+        # 快照与既有 chunk_config 共存，不互相覆盖
+        meta = s.execute(text(
+            "SELECT parse_meta_json FROM document_version WHERE doc_version_id = :i"),
+            {"i": vid}).scalar_one()
+        assert "chunk_config" in meta and "clean_config" in meta
+        assert meta["clean_result"]["strategy"] == "STANDARD"
     finally:
         _cleanup(s)
         s.close()

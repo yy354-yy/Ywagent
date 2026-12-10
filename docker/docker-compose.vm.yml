@@ -39,32 +39,52 @@ services:
     mem_limit: 900m
     networks: [ywops]
     restart: unless-stopped
+  milvus-volume-init:
+    image: &milvus_image dockerproxy.net/milvusdb/milvus:v3.0.7
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        owner="$$(id -u milvus):$$(id -g milvus)"
+        marker="/var/lib/milvus/.milvus-volume-owner-$$owner"
+        if [ ! -f "$$marker" ]; then
+          chown -R "$$owner" /var/lib/milvus
+          touch "$$marker"
+        fi
+    volumes:
+      - "ywops_milvus_v3:/var/lib/milvus"
+    network_mode: none
   milvus:
-    image: milvusdb/milvus:v2.4.15
+    image: *milvus_image
     container_name: ywops-milvus
     command: ["milvus","run","standalone"]
     environment:
       - ETCD_USE_EMBED=true
+      - DEPLOY_MODE=STANDALONE
       - ETCD_DATA_DIR=/var/lib/milvus/etcd
       - ETCD_CONFIG_PATH=/milvus/configs/embedEtcd.yaml
       - COMMON_STORAGETYPE=remote
       - MINIO_ADDRESS=ywops-minio:9000
       - MINIO_ACCESSKEYID=${YWOPS_MINIO_USER:-ywops}
       - MINIO_SECRETACCESSKEY=${YWOPS_MINIO_PASSWORD:-ywops-minio-2026}
-      - MINIO_BUCKETNAME=ywops-milvus
+      - MINIO_BUCKETNAME=ywops-milvus-v3
       - MINIO_ROOTPATH=ywops
       - MINIO_ACCESS_KEY_ID=${YWOPS_MINIO_USER:-ywops}
       - MINIO_SECRET_ACCESS_KEY=${YWOPS_MINIO_PASSWORD:-ywops-minio-2026}
-      - MINIO_BUCKET_NAME=ywops-milvus
+      - MINIO_BUCKET_NAME=ywops-milvus-v3
       - MINIO_USE_SSL=false
     ports: ["${YWOPS_MILVUS_PORT:-19530}:19530","${YWOPS_MILVUS_METRICS_PORT:-19091}:9091"]
     volumes:
-      - "ywops_milvus:/var/lib/milvus"
+      - "ywops_milvus_v3:/var/lib/milvus"
       # 仓库自带 docker/configs/embedEtcd.yaml；老部署可用 YWOPS_ETCD_CONFIG 指到自己的文件
       - "${YWOPS_ETCD_CONFIG:-./configs/embedEtcd.yaml}:/milvus/configs/embedEtcd.yaml:ro"
     mem_limit: 2g
     networks: [ywops]
-    depends_on: [minio]
+    depends_on:
+      minio:
+        condition: service_started
+      milvus-volume-init:
+        condition: service_completed_successfully
     restart: unless-stopped
   # 可选：没有现成 PG/金仓时，用 profile=db 起一个 PostgreSQL 16。
   #   docker compose -f docker/docker-compose.vm.yml --profile db up -d
@@ -90,7 +110,7 @@ volumes:
   ywops_redis: {}
   ywops_minio: {}
   ywops_neo4j: {}
-  ywops_milvus: {}
+  ywops_milvus_v3: {}
   ywops_pg: {}
 networks:
   ywops: { driver: bridge }

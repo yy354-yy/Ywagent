@@ -4,7 +4,7 @@ import_assets_yaml 全流程（同事务 + Neo4j 批次写）：
 1. YAML 解析与校验（asset_type 首期六类、关系白名单 DEPENDS_ON/CALLS/
    DEPLOYED_ON/CONTAINS/CONNECTS_TO、端点存在性）；
 2. 业务库建 graph_build(BUILDING) 记录（分配 build_id）；
-3. 资产登记（复用 asset.service；已存在按唯一键复用）；
+3. 对象标识（M4-56：资产表已下线，按外部键稳定哈希得到 asset_id 供 Neo4j 使用）；
 4. Neo4j 写入带 build_id 的节点与关系（GraphAdapter，MERGE ON CREATE）；
 5. 状态机 BUILDING → VALIDATING，计数校验（节点/边 vs 输入）；
 6. 校验通过 → READY；失败 → FAILED + cleanup_build（未清干净置 orphan_flag）；
@@ -27,13 +27,13 @@ from backend.core.engines.graph.engine import (
     RELATION_TYPES,
     GraphEngine,
 )
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.audit.service import record
 from backend.core.modules.release.service import ReleaseService
 from backend.core.modules.topology.models import GraphBuild
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
+from backend.shared.identity.object_key import object_id
 from backend.shared.persistence.base import current_session, transactional
 from backend.shared.persistence.biz_no import next_biz_no
 
@@ -139,33 +139,22 @@ class TopologyService:
         session.flush()
         build_id = int(build.build_id)
 
-        # 步骤 3：资产登记（已存在复用；否则经 AssetService 公开接口登记）
-        asset_service = AssetService()
-        key_to_asset: dict[tuple[str, str], dict] = {}
+        # 步骤 3：对象标识（M4-56：不再登记资产，按外部键哈希得到稳定 id）
+        key_to_object: dict[tuple[str, str], dict] = {}
         for item in assets_spec:
             key = (str(item["external_key"]), str(item.get("environment") or "default"))
-            existing = asset_service.find_asset(
-                str(item["source_type"]), key[0], environment=key[1])
-            if existing is not None:
-                view = existing
-            else:
-                view = asset_service.register_asset(
-                    str(item["asset_type"]), str(item["name"]),
-                    str(item["source_type"]), str(item["external_key"]),
-                    environment=key[1], business=item.get("business"),
-                    managed_by=item.get("managed_by"),
-                    located_in=item.get("located_in"),
-                    aliases=item.get("aliases"), build_id=build_id,
-                    origin="CMDB", operator=operator,
-                )
-            key_to_asset[key] = view
+            key_to_object[key] = {
+                "asset_id": object_id(
+                    key[0], source_type=str(item.get("source_type") or "")),
+                "asset_type": str(item["asset_type"]),
+            }
 
         # 步骤 4：Neo4j 写入带 build_id 的批次
         engine = GraphEngine()
         nodes = []
         for spec in assets_spec:
-            view = key_to_asset[(str(spec["external_key"]),
-                                 str(spec.get("environment") or "default"))]
+            view = key_to_object[(str(spec["external_key"]),
+                                  str(spec.get("environment") or "default"))]
             nodes.append({
                 "asset_type": view["asset_type"],
                 "asset_id": int(view["asset_id"]),
@@ -176,9 +165,9 @@ class TopologyService:
             })
         edges = [{
             "rel_type": str(rel["type"]),
-            "from_asset_id": key_to_asset[
+            "from_asset_id": key_to_object[
                 (str(rel["from"]), str(rel.get("environment") or "default"))]["asset_id"],
-            "to_asset_id": key_to_asset[
+            "to_asset_id": key_to_object[
                 (str(rel["to"]), str(rel.get("environment") or "default"))]["asset_id"],
             "fault_propagate": bool(rel.get("fault_propagate", False)),
         } for rel in relations_spec]
@@ -230,9 +219,9 @@ class TopologyService:
     # ------------------------------------------------------------ 五 Tab 预览（M3-03）
     @transactional()
     def preview_yaml(self, yaml_text: str, *, operator: str = "system") -> dict:
-        """数据预览/资产匹配/关系预览（只读，不建 build、不写 Neo4j）。
+        """数据预览/对象标识/关系预览（只读，不建 build、不写 Neo4j）。
 
-        返回 assets（含匹配结果 REUSE/NEW）、relations（含端点校验）、summary 与 issues。
+        返回 assets（含稳定对象标识）、relations（含端点校验）、summary 与 issues。
         """
         doc = self._parse_yaml(yaml_text)
         assets_spec = doc.get("assets") or []
@@ -247,9 +236,9 @@ class TopologyService:
                            "message": "relations 必须是数组"})
             relations_spec = []
 
-        asset_service = AssetService()
         keys: set[tuple[str, str]] = set()
         assets_view: list[dict] = []
+        env_by_key: dict[str, str] = {}
         for idx, item in enumerate(assets_spec):
             try:
                 self._validate_asset_spec(item, keys)
@@ -263,16 +252,22 @@ class TopologyService:
             else:
                 key = (str(item["external_key"]),
                        str(item.get("environment") or "default"))
-            existing = asset_service.find_asset(
-                str(item.get("source_type") or ""), key[0], environment=key[1])
+            source_type = str(item.get("source_type") or "")
+            prev_env = env_by_key.get(key[0])
+            if prev_env is not None and prev_env != key[1]:
+                issues.append({
+                    "code": "TOPO-DUP-OBJECT", "path": f"assets[{idx}]",
+                    "message": f"外部唯一键 {key[0]} 同时出现在环境 {prev_env} 与 "
+                               f"{key[1]}，将共用同一对象标识",
+                    "level": "warning",
+                })
+            env_by_key.setdefault(key[0], key[1])
             assets_view.append({
                 "external_key": key[0], "environment": key[1],
                 "asset_type": item.get("asset_type"), "name": item.get("name"),
                 "source_type": item.get("source_type"),
                 "business": item.get("business"),
-                "matched": existing is not None,
-                "asset_id": int(existing["asset_id"]) if existing else None,
-                "action": "REUSE" if existing else "NEW",
+                "object_id": object_id(key[0], source_type=source_type),
             })
 
         relations_view: list[dict] = []
@@ -294,15 +289,12 @@ class TopologyService:
                 "valid": valid,
             })
 
-        matched = sum(1 for a in assets_view if a["matched"])
         return {
             "assets": assets_view,
             "relations": relations_view,
             "summary": {
                 "asset_count": len(assets_view),
                 "relation_count": len(relations_view),
-                "matched_count": matched,
-                "new_count": len(assets_view) - matched,
                 "issue_count": len(issues),
             },
             "issues": issues,

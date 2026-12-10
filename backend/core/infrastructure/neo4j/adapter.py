@@ -29,7 +29,7 @@ RELATION_TYPES: tuple[str, ...] = (
     "DEPENDS_ON", "CALLS", "DEPLOYED_ON", "CONTAINS", "CONNECTS_TO",
 )
 
-# 节点标签白名单（首期六类，方案 §4.1；与 backend.core.modules.asset.models.ASSET_TYPES 一致）
+# 节点标签白名单（首期六类，方案 §4.1；只作为图谱节点类型校验，不再对应资产表）
 NODE_LABELS: tuple[str, ...] = (
     "BusinessSystem", "Application", "Service",
     "Host", "DatabaseInstance", "Middleware",

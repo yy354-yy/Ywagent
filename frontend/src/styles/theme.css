@@ -84,6 +84,52 @@
   --font-mono: 'Fira Code', 'Cascadia Code', Consolas, ui-monospace, monospace;
 }
 
+/* ============================================================
+   全局设计令牌 v2（2026-12-08 UI 全局重构方案）
+   原则：层级靠明暗、材质与留白建立，不再层层堆叠卡片。
+   旧变量名全部保留；新布局组件只引用 --l0~--l4 / --text-* / --space-*，
+   如要回滚，移除本块并还原布局组件即可。
+   ============================================================ */
+:root {
+  /* 五级材质（方案给定色值） */
+  --l0: #11141b;
+  --l1: #1c212a;
+  --l2: #292f3a;
+  --l3: #363f4e;
+  --l4: #c5d0e5;
+
+  --bg-base: var(--l0);
+  --bg-workspace: var(--l1);
+  --bg-surface: var(--l2);
+  --bg-selected: var(--l3);
+  --accent: var(--l4);
+  --accent-text: #263145;
+
+  --text-primary: #edf0f7;
+  --text-secondary: #aab6c7;
+  --text-muted: #8997aa;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --status-success: #8dc8b0;
+  --status-warning: #d5b17c;
+  --status-error: #e38c7e;
+
+  /* 间距 / 圆角（控件 6、面板 8、弹窗 14） */
+  --space-page: 28px;
+  --space-section: 24px;
+  --space-block: 16px;
+  --radius-control: 6px;
+  --radius-panel: 8px;
+  --radius-dialog: 14px;
+
+  /* 排版与密度 */
+  --fs-page-title: 26px;
+  --fs-section-title: 16px;
+  --fs-body: 13px;
+  --fs-meta: 12px;
+  --row-height: 52px;
+}
+
 /* ── 四种玻璃配方 + 近实色阅读面（材质类，页面/组件可直接引用） ── */
 /* 1. 导航轨：几乎实色的深面，只留一点通透 */
 .m-rail {
@@ -223,13 +269,14 @@ textarea {
   outline-offset: 1px;
 }
 .btn.pri {
-  background: var(--acc);
-  border-color: var(--acc);
-  color: #0a0e14;
-  font-weight: 500;
+  background: linear-gradient(150deg, #e2e7f0 0%, #c5d0e5 46%, #aebbd2 100%);
+  border-color: transparent;
+  color: #1a2333;
+  font-weight: 560;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.7);
 }
 .btn.pri:hover {
-  filter: brightness(1.08);
+  filter: brightness(1.05);
 }
 .chip {
   display: inline-flex;

@@ -4,6 +4,7 @@ import { useToastStore } from '@/stores/toast'
 import ListPageTemplate from '@/views/templates/ListPageTemplate.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
@@ -43,7 +44,7 @@ const columns: TableColumn[] = [
   { key: 'status', title: '状态', width: '100px' },
   { key: 'resource', title: '服务器指标', width: '230px' },
   { key: 'lastHeartbeatAt', title: '最近心跳', width: '170px', mono: true },
-  { key: 'actions', title: '操作', width: '320px' },
+  { key: 'actions', title: '操作', width: '130px' },
 ]
 const value = (row: AdminRow, key: string) => row[key]
 const idOf = (row: AdminRow) => Number(row.probeId ?? row.probe_id ?? row.id)
@@ -299,6 +300,10 @@ const snapshotProcesses = computed<Array<{ name: string; alive: boolean }>>(() =
 const credential = computed<Record<string, unknown>>(
   () => (detail.value?.credential as Record<string, unknown> | null | undefined) ?? {},
 )
+const pendingToken = computed<Record<string, unknown> | null>(() => {
+  const value = credential.value.pendingToken
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : null
+})
 
 async function loadReports(page = 1): Promise<void> {
   if (!detailProbeId.value) return
@@ -898,14 +903,10 @@ async function submitReinstall(): Promise<void> {
         <BaseButton type="primary" @click="chooserOpen = true">接入探针</BaseButton>
       </div>
     </template>
-    <template #filters><BaseButton @click="load">刷新</BaseButton><span class="caption">服务器登记、注册凭证、心跳状态和版本升级</span></template>
-    <div class="access-guide">
-      <span><b>A 登记令牌</b> 单台或批量登记，平台签发一次性令牌，运维登录服务器执行安装命令</span>
-      <span><b>B 部署包 / Ansible</b> 跳板机批量安装，适合成规模新机器</span>
-      <span><b>C SSH 直装</b> 平台临时连一次装完即断开，作为紧急通道</span>
-    </div>
+    <template #filters><BaseButton @click="load">刷新</BaseButton></template>
+    
     <ErrorState v-if="error" :text="error" @retry="load" />
-    <BaseTable v-else :columns="columns" :rows="rows" row-key="probeId" :loading="loading">
+    <BaseTable v-else :columns="columns" :rows="rows" row-key="probeId" :loading="loading" min-width="860px">
       <template #cell-status="{ value: status, row }"><StatusTag :tone="tone(statusOf(row as AdminRow))" :text="labelOf(PROBE_STATUS_LABELS, statusOf(row as AdminRow))" /></template>
       <template #cell-resource="{ row }">
         <div v-if="rowSnapshot(row as AdminRow)" class="resource-cell">
@@ -924,24 +925,14 @@ async function submitReinstall(): Promise<void> {
       <template #cell-actions="{ row }">
         <div class="actions">
           <BaseButton @click="openDetail(row as AdminRow)">查看</BaseButton>
-          <BaseButton
-            v-if="['PENDING_REGISTER', 'EXPIRED'].includes(statusOf(row as AdminRow))"
-            @click="openRenew(row as AdminRow)"
-          >重签凭证</BaseButton>
-          <BaseButton
-            v-if="['ACTIVE', 'OFFLINE', 'UPGRADING'].includes(statusOf(row as AdminRow))"
-            @click="openUpgrade(row as AdminRow)"
-          >升级</BaseButton>
-          <BaseButton
-            v-if="['ACTIVE', 'OFFLINE', 'UPGRADING'].includes(statusOf(row as AdminRow))"
-            type="danger"
-            @click="revoke(row as AdminRow)"
-          >吊销</BaseButton>
-          <BaseButton
-            v-if="['PENDING_REGISTER', 'EXPIRED', 'REVOKED'].includes(statusOf(row as AdminRow))"
-            type="danger"
-            @click="remove(row as AdminRow)"
-          >删除</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '重签凭证', hidden: !['PENDING_REGISTER', 'EXPIRED'].includes(statusOf(row as AdminRow)), onClick: () => openRenew(row as AdminRow) },
+              { label: '升级', hidden: !['ACTIVE', 'OFFLINE', 'UPGRADING'].includes(statusOf(row as AdminRow)), onClick: () => openUpgrade(row as AdminRow) },
+              { label: '吊销', danger: true, hidden: !['ACTIVE', 'OFFLINE', 'UPGRADING'].includes(statusOf(row as AdminRow)), onClick: () => revoke(row as AdminRow) },
+              { label: '删除', danger: true, hidden: !['PENDING_REGISTER', 'EXPIRED', 'REVOKED'].includes(statusOf(row as AdminRow)), onClick: () => remove(row as AdminRow) },
+            ]"
+          />
         </div>
       </template>
     </BaseTable>
@@ -1043,17 +1034,14 @@ async function submitReinstall(): Promise<void> {
           <div class="actions">
             <BaseButton type="primary" :loading="savingConfig" @click="saveConfig">保存采集频率</BaseButton>
           </div>
-          <p class="hint">
-            周期范围 10 ~ 3600 秒。保存后探针在下一个心跳（最长约 {{ String(detail.heartbeatPeriodS ?? 30) }} 秒）
-            热更新配置并写回 probe.yaml；页面「服务器信息」会按新周期刷新。
-          </p>
+          <p class="hint">周期 10 ~ 3600 秒，下一个心跳生效（最长约 {{ String(detail.heartbeatPeriodS ?? 30) }} 秒）。</p>
         </section>
 
         <section class="panel">
           <header><strong>注册凭证</strong></header>
           <div v-if="detail.credential" class="kv">
             <div><span>凭证状态</span>
-              <b>{{ credential.revokedAt ? '已作废' : credential.consumedAt ? '已使用' : '待使用' }}</b>
+              <b>{{ credential.active ? '当前生效' : credential.revokedAt ? '已作废' : credential.consumedAt ? '已使用' : '待使用' }}</b>
             </div>
             <div><span>签发时间</span><b class="mono">{{ fmt(credential.issuedAt) }}</b></div>
             <div><span>过期时间</span><b class="mono">{{ fmt(credential.expiresAt) }}</b></div>
@@ -1061,6 +1049,11 @@ async function submitReinstall(): Promise<void> {
             <div><span>身份凭证</span><b>{{ credential.identityIssued ? '已下发' : '未下发' }}</b></div>
           </div>
           <p v-else class="hint">没有凭证记录。</p>
+          <p v-if="pendingToken" class="hint">
+            另有 1 条未使用的令牌（{{ fmt(pendingToken.issuedAt) }} 签发，
+            {{ pendingToken.expired ? '已过期' : `过期于 ${fmt(pendingToken.expiresAt)}` }}），
+            通常是重装没有跑通留下的，不影响当前上报；重新安装会再签一条并作废旧的。
+          </p>
           <p class="hint">为安全起见，注册令牌只在签发当次显示，这里不提供明文回看；遗失请用「重签凭证」。</p>
         </section>
 
@@ -1113,8 +1106,7 @@ async function submitReinstall(): Promise<void> {
 
     <BaseDrawer v-model:open="chooserOpen" title="接入探针" :width="720">
       <div class="form">
-        <p class="hint">先选接入方式：A 适合能登录服务器执行命令；B 适合跳板机批量；C 是平台代连的紧急通道。</p>
-        <div class="access-cards">
+                <div class="access-cards">
           <button type="button" class="access-card" @click="openSingle">
             <b>A1 单台登记</b>
             <span>登记一台，拿一次性令牌，手动在服务器执行安装命令</span>
@@ -1384,10 +1376,7 @@ async function submitReinstall(): Promise<void> {
 
     <BaseDrawer v-model:open="revokeOpen" title="吊销探针" :width="560">
       <div class="form">
-        <p class="hint">
-          吊销会立即作废该探针的身份凭证。默认同时登录服务器卸载探针程序
-          （停服务，删除 systemd unit、/usr/local/bin/ywprobe、/opt/ywprobe 与配置/缓冲）。
-        </p>
+        <p class="hint">吊销会立即作废该探针凭证；勾选后同时卸载服务器上的探针程序。</p>
         <div v-if="revokeTarget" class="kv">
           <div><span>探针</span><b>{{ String(revokeTarget.name ?? '—') }} · {{ String(revokeTarget.hostIp ?? '—') }}</b></div>
         </div>
@@ -1417,10 +1406,7 @@ async function submitReinstall(): Promise<void> {
 
     <BaseDrawer v-model:open="reinstallOpen" title="重新安装探针" :width="640">
       <div class="form">
-        <p class="hint">
-          复用当前探针记录，把平台最新部署包推到该服务器：安装 → 注册 → 重启 → 采集自检，
-          同一台服务器始终一条记录。
-        </p>
+        <p class="hint">复用当前探针记录，推送最新部署包并自动安装、注册、重启。</p>
         <div class="grid">
           <BaseInput v-model="reinstallForm.host" label="服务器地址" placeholder="192.168.27.129" />
           <BaseInput v-model="reinstallForm.port" label="SSH 端口" placeholder="22" />
@@ -1480,12 +1466,12 @@ async function submitReinstall(): Promise<void> {
 .access-guide {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: 4px 24px;
   margin: 0 0 14px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel-2);
+  padding: 0 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
   font-size: 12px;
   color: var(--txt-3);
   line-height: 1.6;
@@ -1553,14 +1539,15 @@ async function submitReinstall(): Promise<void> {
   font-size: 12px;
   line-height: 1.6;
 }
-.access-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.access-cards { display: flex; flex-direction: column; border-top: 1px solid var(--border-subtle); }
 .access-card {
-  display: flex; flex-direction: column; gap: 6px; padding: 14px 16px;
-  text-align: left; border: 1px solid var(--line); border-radius: 12px;
-  background: var(--panel-2); color: var(--txt); cursor: pointer;
-  transition: border-color 150ms ease, background 150ms ease;
+  display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 16px; align-items: baseline;
+  padding: 14px 4px; text-align: left; border: 0; border-bottom: 1px solid var(--border-subtle);
+  background: transparent; color: var(--txt); cursor: pointer;
+  transition: background 150ms ease;
 }
-.access-card:hover { border-color: var(--acc); background: var(--active); }
+.access-card:hover { background: rgba(255, 255, 255, 0.04); }
+.access-card:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .access-card b { font-size: 13.5px; font-weight: 600; }
 .access-card span { color: var(--txt-3); font-size: 12px; line-height: 1.6; }
 .row-head, .row-line { display: grid; align-items: center; gap: 8px; }
@@ -1587,9 +1574,10 @@ async function submitReinstall(): Promise<void> {
 .detail-head .mono { color: var(--txt-3); font-size: 12px; }
 .panel {
   display: flex; flex-direction: column; gap: 10px;
-  padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px;
-  background: var(--panel-2);
+  padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
 }
+.panel:last-child { padding-bottom: 0; border-bottom: 0; }
 .panel header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .panel header strong { font-size: 13px; font-weight: 600; }
 .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px; }
@@ -1615,7 +1603,7 @@ async function submitReinstall(): Promise<void> {
   .report-row { grid-template-columns: 120px 80px 50px 50px minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
-  .access-cards { grid-template-columns: 1fr; }
+  .access-card { grid-template-columns: 1fr; gap: 4px; }
   .batch-row, .ssh-row { grid-template-columns: 1fr 1fr; }
   .row-head { display: none; }
 }

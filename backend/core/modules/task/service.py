@@ -17,10 +17,11 @@ class TaskService:
 
     @transactional()
     def list_jobs(self, *, status: str | None = None, job_type: str | None = None,
-                  queue: str | None = None, page: int = 1, page_size: int = 20) -> dict:
+                  queue: str | None = None, page: int = 1, page_size: int = 20,
+                  deleted: bool = False) -> dict:
         return TaskEngine().list_jobs(
             status=status, job_type=job_type, queue=queue,
-            page=page, page_size=page_size,
+            page=page, page_size=page_size, deleted=deleted,
         )
 
     @transactional()
@@ -36,6 +37,21 @@ class TaskService:
     def cancel_job(self, job_id: int, reason: str, operator: str) -> dict:
         result = TaskEngine().request_cancel(job_id, reason, operator)
         return {"job_id": job_id, "status": result}
+
+    @transactional()
+    def delete_job(self, job_id: int, operator: str) -> dict:
+        """删除单条任务记录（仅 PENDING/终态；软删除，可恢复）。"""
+        return TaskEngine().delete_job(job_id, operator)
+
+    @transactional()
+    def restore_job(self, job_id: int, operator: str) -> dict:
+        """恢复软删除的任务记录（M4-63）。"""
+        return TaskEngine().restore_job(job_id, operator)
+
+    @transactional()
+    def delete_jobs(self, job_ids: list[int], operator: str) -> dict:
+        """批量删除任务记录（逐条校验，部分成功语义）。"""
+        return TaskEngine().delete_jobs(job_ids, operator)
 
     @transactional()
     def reconcile_job(self, job_id: int, *, expected_revision: int, conclusion: str,

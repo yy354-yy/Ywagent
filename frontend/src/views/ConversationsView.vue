@@ -22,7 +22,7 @@ import type { ConversationPolicyViewDto } from '@/api/types'
 const rows = ref<AdminRow[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = 10
 const loading = ref(false)
 const error = ref('')
 const filters = reactive({ keyword: '' })
@@ -153,10 +153,6 @@ const policySource = computed(() => {
       <div>
         <p class="page-kicker">系统配置 · 审计留存</p>
         <h1 class="page-title">历史会话</h1>
-        <p class="page-desc">
-          跨用户的会话留存日志，仅审计只读查看；不会修改或删除任何会话。
-          普通用户自己的工作会话在「新建对话」中继续，这里用于追溯其他用户的对话记录。
-        </p>
       </div>
       <div class="head-actions">
         <span class="total">共 {{ total }} 条</span>
@@ -236,8 +232,7 @@ const policySource = computed(() => {
             </span>
           </header>
           <p class="policy-summary mono">{{ policySummary(policy) }}</p>
-          <p class="hint">策略只读展示；调整请到「智能体配置」修改对应智能体后重新发布。</p>
-        </section>
+                  </section>
 
         <div class="message-list">
           <article
@@ -284,11 +279,8 @@ const policySource = computed(() => {
   align-items: flex-end;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 10px 12px;
-  border-radius: 13px;
-  border: 1px solid var(--glass-line-soft);
-  background: rgba(255, 255, 255, 0.024);
-  box-shadow: var(--edge);
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .filters :deep(.ui-field) { width: 280px; }
 .actions { display: flex; gap: 8px; }

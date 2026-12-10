@@ -53,7 +53,7 @@ def test_private_allowed_only_for_configured_purpose() -> None:
     assert target.ips == ("192.168.27.129",)
     assert target.allow_private is True
     with pytest.raises(EgressDenied):
-        guard.check_url("http://192.168.27.129:19000/objects", purpose="WIKI")
+        guard.check_url("http://192.168.27.129:19000/objects", purpose="CONTAINER_REGISTRY")
 
 
 def test_public_only_purpose_denies_private_even_if_allowlisted() -> None:
@@ -93,7 +93,7 @@ def test_public_hostname_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
         "backend.shared.security.egress.socket.getaddrinfo",
         lambda *a, **k: _addrinfo("93.184.216.34"),
     )
-    target = EgressGuard().check_url("https://example.com/docs", purpose="WIKI")
+    target = EgressGuard().check_url("https://example.com/docs", purpose="DATASOURCE")
     assert target.host == "example.com" and target.port == 443
     assert target.ips == ("93.184.216.34",)
 
@@ -104,7 +104,7 @@ def test_unresolvable_host_denied(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("backend.shared.security.egress.socket.getaddrinfo", _fail)
     with pytest.raises(EgressDenied):
-        EgressGuard().check_url("https://missing.example.com/", purpose="WIKI")
+        EgressGuard().check_url("https://missing.example.com/", purpose="DATASOURCE")
 
 
 # ---------------------------------------------------------------- 规则 4：不跟随重定向

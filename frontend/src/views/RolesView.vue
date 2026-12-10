@@ -6,6 +6,8 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import { COMMON_STATUS_LABELS, labelOf } from '@/utils/labels'
@@ -284,7 +286,6 @@ async function savePerms(): Promise<void> {
       <div>
         <p class="page-kicker">系统配置 · 权限矩阵</p>
         <h1 class="page-title">角色与权限</h1>
-        <p class="page-desc">按功能模块勾选权限，保存前确认新增/移除项；保存后即时重算成员权限。</p>
       </div>
       <div class="head-actions">
         <BaseButton @click="refresh">刷新</BaseButton>
@@ -308,11 +309,11 @@ async function savePerms(): Promise<void> {
         <span class="ops">
           <BaseButton @click.stop="openPerms(row as AdminRow)">权限</BaseButton>
           <BaseButton @click.stop="beginEdit(row as AdminRow)">编辑</BaseButton>
-          <BaseButton
-            type="danger"
-            :disabled="Boolean((row as AdminRow).isBuiltin)"
-            @click.stop="remove(row as AdminRow)"
-          >删除</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '删除', danger: true, disabled: Boolean((row as AdminRow).isBuiltin), onClick: () => remove(row as AdminRow) },
+            ]"
+          />
         </span>
       </template>
     </BaseTable>
@@ -331,13 +332,16 @@ async function savePerms(): Promise<void> {
             />
           </div>
           <BaseInput v-model="meta.description" label="说明" placeholder="职责范围（可选）" />
-          <label v-if="editing" class="select-field">
+          <div v-if="editing" class="switch-field">
             <span>状态</span>
-            <select v-model="meta.status" :disabled="Boolean(editing.isBuiltin)">
-              <option value="ACTIVE">启用</option>
-              <option value="DISABLED">停用</option>
-            </select>
-          </label>
+            <BaseSwitch
+              :model-value="meta.status === 'ACTIVE'"
+              :disabled="Boolean(editing.isBuiltin)"
+              label="角色启用状态"
+              @change="(v: boolean) => (meta.status = v ? 'ACTIVE' : 'DISABLED')"
+            />
+            <em>{{ meta.status === 'ACTIVE' ? '启用' : '停用' }}</em>
+          </div>
         </section>
         <p v-if="editing?.isBuiltin" class="hint">内置角色不可停用或删除，但可以调整权限。</p>
       </div>
@@ -431,11 +435,12 @@ async function savePerms(): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 13px 14px;
-  border-radius: 13px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.022);
+  padding: 0 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
 }
+.form-sec:last-of-type { padding-bottom: 0; border-bottom: 0; }
 .fs-title { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--txt-3); }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .select-field { display: flex; flex-direction: column; gap: 5px; }

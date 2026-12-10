@@ -19,7 +19,7 @@ const rows = ref<AdminRow[]>([])
 const eventCodes = ref<string[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = 10
 const loading = ref(false)
 const error = ref('')
 
@@ -126,8 +126,7 @@ const detailJson = computed(() => {
       <div>
         <p class="page-kicker">系统配置 · 审计</p>
         <h1 class="page-title">操作日志</h1>
-        <p class="page-desc">查询登录、配置变更、发布与外部写操作的审计记录（只读，时间倒序）。</p>
-      </div>
+              </div>
       <div class="head-actions">
         <span class="total">共 {{ total }} 条</span>
       </div>
@@ -225,11 +224,8 @@ const detailJson = computed(() => {
   align-items: flex-end;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 10px 12px;
-  border-radius: 13px;
-  border: 1px solid var(--glass-line-soft);
-  background: rgba(255, 255, 255, 0.024);
-  box-shadow: var(--edge);
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .filters :deep(.ui-field) { width: 150px; }
 .select-field, .time-field { display: flex; flex-direction: column; gap: 5px; }

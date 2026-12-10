@@ -112,8 +112,28 @@ class ChunkTerm(KnowledgeBase):
     term_kind: Mapped[str] = mapped_column(String(16), default="OTHER")
 
 
+class KnowledgeCategory(KnowledgeBase):
+    """知识库分类字典（M4-64）：分类只能从字典里选，不能随手输入新分类。"""
+
+    __tablename__ = "knowledge_category"
+
+    category_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")
+
+
 class KnowledgeSet(KnowledgeBase):
-    """knowledge_set（06 §8.4；name unique，检索策略收口 retriever_config_json）。"""
+    """knowledge_set（06 §8.4；name unique，检索策略收口 retriever_config_json）。
+
+    M4-64：分类改为字典引用（category_id → knowledge_category）；`category`
+    保留为分类名的冗余快照（列表/搜索少一次 join）。`grade` 列已废弃，
+    不再读写（历史值保留，避免无意义的数据丢失）。
+    """
 
     __tablename__ = "knowledge_set"
 
@@ -121,6 +141,7 @@ class KnowledgeSet(KnowledgeBase):
     public_id: Mapped[str] = mapped_column(String(26), unique=True)
     name: Mapped[str] = mapped_column(String(256), unique=True)
     category: Mapped[str | None] = mapped_column(String(64))
+    category_id: Mapped[int | None] = mapped_column(BigInteger)
     grade: Mapped[str] = mapped_column(String(16), default="INTERNAL")
     retriever_config_json: Mapped[dict | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
@@ -166,29 +187,6 @@ class KnowledgeCleanStrategy(KnowledgeBase):
     llm_failure_policy: Mapped[str] = mapped_column(String(16), default="FALLBACK")
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE/DISABLED
     revision: Mapped[int] = mapped_column(BigInteger, default=1)
-    created_at: Mapped[datetime] = mapped_column(default=utcnow)
-    created_by: Mapped[str] = mapped_column(default="system")
-    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
-    updated_by: Mapped[str] = mapped_column(default="system")
-
-
-class KnowledgeWikiSource(KnowledgeBase):
-    """knowledge_wiki_source（M3-04；Wiki 增量同步源与水位）。"""
-
-    __tablename__ = "knowledge_wiki_source"
-
-    source_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    public_id: Mapped[str] = mapped_column(String(26), unique=True)
-    name: Mapped[str] = mapped_column(String(128), unique=True)
-    base_url: Mapped[str] = mapped_column(String(512))
-    space_key: Mapped[str] = mapped_column(String(128))
-    knowledge_set_ids: Mapped[list | None] = mapped_column(JSON, default=list)
-    credential_ref: Mapped[int | None] = mapped_column(BigInteger)
-    cursor_json: Mapped[dict | None] = mapped_column(JSON, default=dict)
-    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE/DISABLED
-    revision: Mapped[int] = mapped_column(BigInteger, default=1)
-    last_sync_at: Mapped[datetime | None] = mapped_column()
-    last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     created_by: Mapped[str] = mapped_column(default="system")
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)

@@ -15,10 +15,8 @@
 from __future__ import annotations
 
 import hashlib
-import html as html_lib
+import json
 import logging
-import re
-import time
 from typing import Any
 
 from sqlalchemy import delete, func, select, text
@@ -28,6 +26,7 @@ from backend.core.modules.authorization.service import AuthorizationService
 from backend.core.modules.knowledge.pipeline import (
     ERR_DOC_NOT_FOUND,
     ERR_DOC_STATE,
+    ERR_VECTOR_UNAVAILABLE,
     CLEAN_STRATEGY_STRATEGY,
     CLEAN_SEPARATOR_PRESETS,
     LLM_FAILURE_FALLBACK,
@@ -52,24 +51,13 @@ logger = logging.getLogger(__name__)
 
 QUEUE_DOCUMENT = "q.document"
 
-# ---- Wiki 增量同步（M3-04）----------------------------------------------------
-WIKI_PURPOSE = "WIKI"           # EgressGuard purpose 允许列表键（02 §11）
-WIKI_PAGE_LIMIT = 50            # 单次请求页数（Confluence limit 上限 100）
-WIKI_MAX_PAGES = 10             # 单次同步最多翻 10 页（500 页），其余留待下次水位续拉
-WIKI_TIMEOUT_S = 30.0
-WIKI_DENY_MSG = "目标不可达或不被允许"   # 02 §11 规则 6：对外统一文案
-
-WIKI_ALLOWED_STATUSES = ("ACTIVE", "DISABLED")
-_TAG_RE = re.compile(r"<[^>]+>")
-_BLANK_LINE_RE = re.compile(r"\n{3,}")
-
 # ---- 知识集检索策略（06 §8.4 retrieval_policy_json）---------------------------
 # 字段白名单与默认值：前端表单、后端校验、检索引擎三处同源（改这里即生效）。
 RETRIEVER_POLICY_FIELDS: dict[str, dict[str, Any]] = {
     "vector_top_k": {"type": "int", "default": 8, "min": 1, "max": 100},
     "keyword_top_k": {"type": "int", "default": 8, "min": 1, "max": 100},
     "rrf_k": {"type": "int", "default": 60, "min": 1, "max": 100},
-    "rerank_enabled": {"type": "bool", "default": False},
+    "rerank_enabled": {"type": "bool", "default": True},
     "rerank_top_n": {"type": "int", "default": 8, "min": 0, "max": 100},
     "min_score": {"type": "float", "default": 0.0, "min": 0.0, "max": 1.0},
     "parent_expand": {"type": "bool", "default": True},
@@ -110,9 +98,11 @@ class KnowledgeService:
             return False
         TaskEngine(session).submit(
             "document.process", business_key=f"knowledge:{version_id}",
-            payload={"doc_version_id": version_id, "rebuild_collection": collection},
+            payload={"doc_version_id": version_id, "rebuild_collection": collection,
+                     "mode": "vectors"},
             idempotency_key=f"document.process:{version_id}",
             queue=QUEUE_DOCUMENT, session=session,
+            single_active=True,
         )
         record(session, event_code="knowledge_index_stale", subject_type="SYSTEM",
                subject_id="document.index_consistency", object_type="document_version",
@@ -120,10 +110,51 @@ class KnowledgeService:
         return True
 
     def search(self, session: Any, user_id: int, knowledge_set_ids: list[int],
-               query: str, top_k: int) -> dict:
+               query: str, top_k: int, keyword_weight: float | None = None) -> dict:
         allowed = AuthorizationService.granted_resource_ids(
             session, user_id, "KNOWLEDGE_SET", knowledge_set_ids)
-        return KnowledgeSearchService().search(session, allowed, query, top_k=top_k)
+        rerank_enabled, rerank_top_n = self.effective_rerank_policy(session, allowed)
+        return KnowledgeSearchService().search(
+            session, allowed, query, top_k=top_k,
+            rerank_enabled=rerank_enabled if keyword_weight is None else False,
+            rerank_top_n=rerank_top_n, keyword_weight=keyword_weight)
+
+    @staticmethod
+    def effective_rerank_policy(
+        session: Any, ks_ids: list[int],
+    ) -> tuple[bool | None, int | None]:
+        """多库同检时的生效重排策略：任一库开启即开启，top_n 取开启库最大值。
+
+        单库查询时等价于该库自己的检索策略；库配置缺失时返回 (None, None)，
+        由检索服务回落到全局默认（settings 默认开启）。返回 None 表示交给默认值，
+        这样「字段没存过」和「显式关闭」能区分开。
+        """
+        if not ks_ids:
+            return None, None
+        rows = session.execute(
+            text("SELECT retriever_config_json FROM knowledge_set WHERE ks_id = ANY(:ids)"),
+            {"ids": ks_ids},
+        ).scalars().all()
+        if not rows:
+            return None, None
+        enabled = False
+        top_ns: list[int] = []
+        for cfg in rows:
+            if isinstance(cfg, str):
+                try:
+                    cfg = json.loads(cfg)
+                except ValueError:
+                    cfg = {}
+            cfg = cfg if isinstance(cfg, dict) else {}
+            if bool(cfg.get("rerank_enabled", True)):
+                enabled = True
+                try:
+                    top_ns.append(int(cfg.get("rerank_top_n", 8)))
+                except (TypeError, ValueError):
+                    top_ns.append(8)
+        if not enabled:
+            return False, None
+        return True, max(top_ns) if top_ns else None
 
     def read_attachment(self, session: Any, user_id: int, attachment_id: int) -> bytes:
         """按活动文档版本和当前知识集授权读取原件。"""
@@ -216,6 +247,7 @@ class KnowledgeService:
             payload={"doc_version_id": version.doc_version_id},
             idempotency_key=f"document.process:{version.doc_version_id}",
             queue=QUEUE_DOCUMENT,
+            single_active=True,
             session=session,
         )
         return {
@@ -225,8 +257,13 @@ class KnowledgeService:
             "chunk_config": chunk_cfg,
         }
 
-    # ---- 重试（从 process_step 续跑；04 §8 FAILED/MANUAL_REVIEW → PROCESSING）--
+    # ---- 重试/重建索引（从 process_step 续跑；04 §8 FAILED/MANUAL_REVIEW → PROCESSING）
     def reprocess(self, session: Any, doc_id: int, *, created_by: str = "api") -> dict:
+        """失败重试；已发布/索引过期版本则触发整版重建（含 BM25 稀疏索引）。
+
+        PUBLISHED / INDEX_STALE 走显式重建：先转 INDEX_STALE（revision+1，压过
+        存量任务），再以 rebuild_collection 入队，重写向量与 text 字段。
+        """
         from backend.core.engines.task.engine import TaskEngine
         from backend.core.modules.knowledge.models import DocumentVersion
 
@@ -236,24 +273,178 @@ class KnowledgeService:
         ).scalar_one_or_none()
         if version is None:
             raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_id": doc_id})
-        if version.status not in ("FAILED", "MANUAL_REVIEW", "INDEXING"):
+        retryable = ("FAILED", "MANUAL_REVIEW", "INDEXING")
+        rebuildable = ("PUBLISHED", "INDEX_STALE")
+        if version.status not in retryable + rebuildable:
             raise ApiError(ERR_DOC_STATE, details={
                 "doc_id": doc_id, "status": version.status})
+        has_chunks = int(session.execute(text(
+            "SELECT count(*) FROM chunk WHERE document_version_id = :i"),
+            {"i": int(version.doc_version_id)}).scalar() or 0) > 0
+        # 分段已落库且失败发生在 CHUNK/INDEX 之后 → 只重建向量/BM25，
+        # 避免重跑 LLM 清洗造成分段漂移（KN-1003 chunk_layout_changed）。
+        # 反例（必须走全量）：INDEX_STALE 但分段已被「改分段配置/改清洗策略」清空，
+        # 此时只重建向量必然撞 no_chunks_to_reindex，永远修不好——见 P0 修复说明。
+        vector_only = has_chunks and (
+            version.status in rebuildable
+            or version.process_step in ("CHUNK", "INDEX")
+        )
+        action = "rebuild" if vector_only else "retry"
         payload = {"doc_version_id": version.doc_version_id}
+        if vector_only:
+            payload["mode"] = "vectors"
         if version.embedding_collection:
             payload["rebuild_collection"] = version.embedding_collection
+        if action == "rebuild":
+            session.execute(
+                text("UPDATE document_version SET status = 'INDEX_STALE', "
+                     "process_step = 'INDEX', index_vector_ok = FALSE, "
+                     "revision = revision + 1, updated_at = now(), updated_by = :op "
+                     "WHERE doc_version_id = :i"),
+                {"op": created_by, "i": int(version.doc_version_id)},
+            )
+            record(session, event_code="knowledge_reindex_queued",
+                   subject_type="KNOWLEDGE", subject_id=str(version.doc_version_id),
+                   object_type="document_version",
+                   object_id=str(version.doc_version_id),
+                   detail={"collection": version.embedding_collection,
+                           "from_status": version.status},
+                   created_by=created_by)
         TaskEngine(session).submit(
             "document.process",
             business_key=f"knowledge:{version.doc_version_id}",
             payload=payload,
             idempotency_key=f"document.process:{version.doc_version_id}",
             queue=QUEUE_DOCUMENT,
+            single_active=True,
             session=session,
-            requeue=True,
         )
-        return {"doc_version_id": version.doc_version_id, "from_step": version.process_step}
+        return {"doc_version_id": version.doc_version_id,
+                "from_step": version.process_step, "action": action}
+
+    # ---- 向量索引 / BM25 运维（诊断 + 旧集合升级）--------------------------------
+    def vector_index_status(self, session: Any) -> dict:
+        """当前 embedding 集合的结构与数据一致性快照（BM25 是否就绪）。"""
+        from backend.core.infrastructure.milvus import MilvusVectorStore
+        from backend.core.modules.knowledge.pipeline import resolve_embed_route
+        from backend.settings import get_settings
+
+        try:
+            _, collection = resolve_embed_route()
+        except ApiError as exc:
+            return {"collection": None, "exists": False, "bm25_ready": False,
+                    "bm25_enabled": get_settings().retrieval_bm25_enabled,
+                    "reason": exc.code}
+        status = MilvusVectorStore(collection).collection_status()
+        db_chunks = int(session.execute(text(
+            "SELECT count(*) FROM chunk WHERE embedding_collection = :c "
+            "AND vector_state = 'DONE'"), {"c": collection}).scalar() or 0)
+        db_versions = int(session.execute(text(
+            "SELECT count(*) FROM document_version WHERE embedding_collection = :c "
+            "AND status IN ('PUBLISHED', 'INDEX_STALE')"),
+            {"c": collection}).scalar() or 0)
+        settings = get_settings()
+        return {
+            "collection": collection,
+            "exists": bool(status.get("exists")),
+            "bm25_ready": bool(status.get("bm25_ready")),
+            "bm25_enabled": bool(settings.retrieval_bm25_enabled),
+            "bm25_drop_ratio_search": settings.retrieval_bm25_drop_ratio_search,
+            "dim": status.get("dim"),
+            "rows": int(status.get("rows") or 0),
+            "db_chunks": db_chunks,
+            "db_versions": db_versions,
+            "drift": int(status.get("rows") or 0) != db_chunks,
+            "fields": status.get("fields", []),
+            "indexes": status.get("indexes", []),
+        }
+
+    def upgrade_vector_index(self, session: Any, *,
+                             created_by: str = "api") -> dict:
+        """把旧集合升级为 BM25 schema，并重排该集合内所有已发布版本。
+
+        Milvus 不支持改 schema：缺 text/sparse 时只能删集合重建，向量本体
+        不落库，因此必须把 embedding_collection 指向该集合的全部
+        PUBLISHED / INDEX_STALE 版本重新入队；重建期间检索会缺少向量通道，
+        BM25 通道同样为空，完成后自动恢复。
+        """
+        from backend.core.engines.task.engine import TaskEngine
+        from backend.core.infrastructure.milvus import MilvusVectorStore
+        from backend.core.modules.knowledge.pipeline import resolve_embed_route
+
+        _, collection = resolve_embed_route()
+        store = MilvusVectorStore(collection)
+        status = store.collection_status()
+        if not status.get("exists"):
+            return {"collection": collection, "action": "none",
+                    "reason": "collection_absent", "queued": 0,
+                    "message": "集合尚不存在；下次索引会按 BM25 schema 自动创建"}
+        if status.get("bm25_ready"):
+            return {"collection": collection, "action": "already_ready",
+                    "queued": 0, "rows": int(status.get("rows") or 0)}
+        dim = int(status.get("dim") or 0)
+        if dim <= 0:
+            raise ApiError(ERR_VECTOR_UNAVAILABLE, details={
+                "collection": collection, "reason": "dim_unknown"})
+        rows_before = int(status.get("rows") or 0)
+        store.ensure_collection(dim=dim, upgrade=True)
+
+        version_ids = [int(v) for v in session.execute(text(
+            "SELECT doc_version_id FROM document_version "
+            "WHERE embedding_collection = :c AND status IN ('PUBLISHED', 'INDEX_STALE') "
+            "ORDER BY doc_version_id"), {"c": collection}).scalars().all()]
+        for vid in version_ids:
+            session.execute(
+                text("UPDATE document_version SET status = 'INDEX_STALE', "
+                     "process_step = 'INDEX', index_vector_ok = FALSE, "
+                     "revision = revision + 1, updated_at = now(), updated_by = :op "
+                     "WHERE doc_version_id = :i"),
+                {"op": created_by, "i": vid},
+            )
+            TaskEngine(session).submit(
+                "document.process", business_key=f"knowledge:{vid}",
+                payload={"doc_version_id": vid, "rebuild_collection": collection,
+                         "mode": "vectors"},
+                idempotency_key=f"document.process:{vid}",
+                queue=QUEUE_DOCUMENT, session=session,
+                single_active=True,
+            )
+        record(session, event_code="knowledge_vector_index_upgraded",
+               subject_type="SYSTEM", subject_id="knowledge.bm25",
+               object_type="milvus_collection", object_id=collection,
+               detail={"rows_before": rows_before, "dim": dim,
+                       "queued_versions": len(version_ids)},
+               created_by=created_by)
+        return {"collection": collection, "action": "rebuilt",
+                "rows_before": rows_before, "dim": dim,
+                "queued": len(version_ids), "version_ids": version_ids}
 
     # ---- 知识加工策略（M4-39）：可维护的清洗 / 语义分段步骤 ------------------
+    def preview_upload(self, session: Any, filename: str, data: bytes,
+                       chunk_config: dict | None, clean_config: dict | None) -> dict:
+        from .pipeline import (
+            apply_clean_strategy, chunk_sections, clean_sections, ocr_request_from_steps,
+            parse_document,
+        )
+
+        cfg = self.resolve_clean_config(session, clean_config)
+        kind = doc_type_for(filename)
+        steps = cfg.get("steps") if cfg["strategy"] == CLEAN_STRATEGY_STRATEGY else None
+        sections = parse_document(kind, data, filename=filename,
+                                  ocr=ocr_request_from_steps(steps) if steps else None)
+        warnings = []
+        if steps:
+            sections, warnings = apply_clean_strategy(
+                sections, steps, llm_failure_policy=cfg["llm_failure_policy"], doc_type=kind)
+        else:
+            sections = clean_sections(sections, strategy=cfg["strategy"],
+                                      custom_rules=cfg["custom_rules"],
+                                      exclude_patterns=cfg["exclude_patterns"])
+        drafts = chunk_sections(sections, chunk_config)
+        return {"total": len(drafts), "warnings": warnings, "chunks": [
+            {"text": d.content[:1200], "chars": len(d.content), "section": d.section_path,
+             "child": d.parent is not None} for d in drafts[:20]]}
+
     def resolve_clean_config(self, session: Any, raw: Any) -> dict[str, Any]:
         """归一化清洗配置；引用策略库时把步骤快照进版本元数据（可复现）。"""
         from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
@@ -678,6 +869,7 @@ class KnowledgeService:
             version_id=int(version.doc_version_id),
             chunk_seq=int(chunk.seq),
             vector=vector,
+            text=text_body,
         )])
         chunk.vector_state = "DONE"
         chunk.embedding_collection = collection
@@ -764,6 +956,7 @@ class KnowledgeService:
             idempotency_key=(
                 f"document.process:{version.doc_version_id}:chunk:{version.revision}"),
             queue=QUEUE_DOCUMENT,
+            single_active=True,
             session=session,
         )
         record(
@@ -781,6 +974,64 @@ class KnowledgeService:
     def chunk_options() -> dict:
         """分段模式/分隔符预设/默认值与约束（前端向导单一来源）。"""
         return chunk_options()
+
+    # ---- 清洗结果回看（M4-47） ------------------------------------------------
+    def get_clean_result(self, session: Any, doc_version_id: int) -> dict:
+        """返回清洗后的章节文本快照；旧文档没有快照时回落为父段拼接。"""
+        from backend.core.modules.knowledge.models import Chunk, DocumentVersion
+
+        version = session.get(DocumentVersion, int(doc_version_id))
+        if version is None:
+            raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
+        meta = version.parse_meta_json if isinstance(version.parse_meta_json, dict) else {}
+        chunk_total = int(session.execute(
+            select(func.count(Chunk.chunk_id)).where(
+                Chunk.document_version_id == int(doc_version_id))
+        ).scalar() or 0)
+
+        snapshot = meta.get("clean_result")
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("sections"), list):
+            return {
+                "doc_version_id": int(doc_version_id),
+                "status": version.status,
+                "source": "snapshot",
+                "chunk_total": chunk_total,
+                **snapshot,
+            }
+
+        cfg = normalize_clean_config(meta.get("clean_config"))
+        rows = session.execute(
+            select(Chunk.section_path, Chunk.page_no, Chunk.content)
+            .where(Chunk.document_version_id == int(doc_version_id),
+                   Chunk.parent_chunk_id.is_(None))
+            .order_by(Chunk.seq)
+        ).all()
+        sections = [{
+            "section_path": row[0] or "（未标注章节）",
+            "page_no": row[1],
+            "chars": len(row[2] or ""),
+            "text": row[2] or "",
+        } for row in rows]
+        clean_chars = sum(item["chars"] for item in sections)
+        return {
+            "doc_version_id": int(doc_version_id),
+            "status": version.status,
+            "source": "chunks",
+            "strategy": cfg.get("strategy"),
+            "strategy_id": cfg.get("strategy_id"),
+            "step_summary": (clean_steps_summary(cfg.get("steps"))
+                             if cfg.get("strategy") == CLEAN_STRATEGY_STRATEGY else ""),
+            "raw_chars": None,
+            "clean_chars": clean_chars,
+            "section_count": len(sections),
+            "warnings": [],
+            "truncated": False,
+            "saved_at": None,
+            "sections": sections,
+            "chunk_total": chunk_total,
+            "note": "该版本未保存清洗快照（旧文档），以下由已落库父段按顺序拼接；"
+                    "重新索引一次即可生成完整快照。",
+        }
 
     # ---- 清洗配置（M4-39：已失败/可重切版本改策略后重跑） --------------------
     def get_clean_config(self, session: Any, doc_version_id: int) -> dict:
@@ -848,6 +1099,7 @@ class KnowledgeService:
             idempotency_key=(
                 f"document.process:{version.doc_version_id}:clean:{version.revision}"),
             queue=QUEUE_DOCUMENT,
+            single_active=True,
             session=session,
         )
         record(
@@ -906,6 +1158,133 @@ class KnowledgeService:
         return {"items": items, "page": page,
                 "page_size": page_size, "total": int(total)}
 
+    # ---- 知识库分类字典（M4-64；分类只能从字典选，不能随手输入） ------------
+    def list_categories(
+        self, session: Any, *, include_disabled: bool = False,
+    ) -> list[dict]:
+        """分类字典列表（带引用数，供管理页与新建知识库下拉复用）。"""
+        from backend.core.modules.knowledge.models import KnowledgeCategory
+
+        stmt = select(KnowledgeCategory)
+        if not include_disabled:
+            stmt = stmt.where(KnowledgeCategory.status == "ACTIVE")
+        rows = session.execute(
+            stmt.order_by(KnowledgeCategory.sort_order, KnowledgeCategory.category_id)
+        ).scalars().all()
+        counts: dict[int, int] = {}
+        for cid, cnt in session.execute(
+            select(KnowledgeSet.category_id, func.count())
+            .where(KnowledgeSet.category_id.is_not(None))
+            .group_by(KnowledgeSet.category_id)
+        ).all():
+            counts[int(cid)] = int(cnt)
+        return [self._category_view(r, counts) for r in rows]
+
+    def _category_view(self, row: Any, counts: dict[int, int]) -> dict:
+        return {
+            "category_id": int(row.category_id), "name": row.name,
+            "sort_order": int(row.sort_order or 0), "status": row.status,
+            "ks_count": counts.get(int(row.category_id), 0),
+            "created_at": row.created_at, "updated_at": row.updated_at,
+        }
+
+    def create_category(
+        self, session: Any, *, name: str, sort_order: int | None = None,
+        created_by: str = "api",
+    ) -> dict:
+        """新建分类：名称唯一（去空白、≤64 字符）。"""
+        from backend.core.modules.knowledge.models import KnowledgeCategory
+
+        clean = _require_category_name(name)
+        exists = session.scalar(
+            select(KnowledgeCategory).where(KnowledgeCategory.name == clean))
+        if exists is not None:
+            raise ApiError("COMMON-0409", details={
+                "resource": "knowledge_category", "reason": "name_exists",
+                "name": clean})
+        row = KnowledgeCategory(
+            name=clean, sort_order=int(sort_order or 0), status="ACTIVE",
+            created_by=created_by, updated_by=created_by)
+        session.add(row)
+        session.flush()
+        record(session, event_code="knowledge_category_created",
+               subject_type="knowledge", subject_id=str(row.category_id),
+               object_type="knowledge_category", object_id=str(row.category_id),
+               detail={"name": row.name}, created_by=created_by)
+        return self._category_view(row, {})
+
+    def update_category(
+        self, session: Any, category_id: int, values: dict, *,
+        updated_by: str = "api",
+    ) -> dict:
+        """改名/排序/启停；改名时同步刷新知识库上的名称快照。"""
+        from backend.core.modules.knowledge.models import KnowledgeCategory
+
+        row = _get_category(session, category_id)
+        changed: dict[str, Any] = {}
+        if "name" in values and values["name"] is not None:
+            clean = _require_category_name(values["name"])
+            if clean != row.name:
+                dup = session.scalar(
+                    select(KnowledgeCategory).where(KnowledgeCategory.name == clean))
+                if dup is not None:
+                    raise ApiError("COMMON-0409", details={
+                        "resource": "knowledge_category", "reason": "name_exists",
+                        "name": clean})
+                changed["name"] = clean
+        if "sort_order" in values and values["sort_order"] is not None:
+            changed["sort_order"] = int(values["sort_order"])
+        if "status" in values and values["status"] is not None:
+            status = str(values["status"]).strip().upper()
+            if status not in ("ACTIVE", "DISABLED"):
+                raise ApiError("COMMON-0422", details={
+                    "field": "status", "allowed": ["ACTIVE", "DISABLED"]})
+            changed["status"] = status
+        if not changed:
+            raise ApiError("COMMON-0422", details={
+                "field": "knowledge_category", "reason": "empty"})
+        changed["updated_at"] = utcnow()
+        changed["updated_by"] = updated_by
+        for key, val in changed.items():
+            setattr(row, key, val)
+        if "name" in changed:
+            # 名称快照同步（列表/搜索不 join 也能显示最新分类名）
+            session.execute(
+                text("UPDATE knowledge_set SET category = :n WHERE category_id = :i"),
+                {"n": changed["name"], "i": int(category_id)})
+        session.flush()
+        record(session, event_code="knowledge_category_updated",
+               subject_type="knowledge", subject_id=str(category_id),
+               object_type="knowledge_category", object_id=str(category_id),
+               detail={"fields": sorted(k for k in changed if k not in (
+                   "updated_at", "updated_by"))}, created_by=updated_by)
+        counts = {int(cid): int(cnt) for cid, cnt in session.execute(
+            select(KnowledgeSet.category_id, func.count())
+            .where(KnowledgeSet.category_id == int(category_id))
+            .group_by(KnowledgeSet.category_id)).all()}
+        return self._category_view(row, counts)
+
+    def delete_category(
+        self, session: Any, category_id: int, *, deleted_by: str = "api",
+    ) -> dict:
+        """删除分类：仍被知识库引用时拒绝，避免把已有分类改成孤立引用。"""
+        row = _get_category(session, category_id)
+        used = int(session.scalar(
+            select(func.count()).select_from(KnowledgeSet)
+            .where(KnowledgeSet.category_id == int(category_id))) or 0)
+        if used:
+            raise ApiError("COMMON-0409", details={
+                "resource": "knowledge_category", "category_id": int(category_id),
+                "reason": "in_use", "ks_count": used})
+        name = row.name
+        session.delete(row)
+        session.flush()
+        record(session, event_code="knowledge_category_deleted",
+               subject_type="knowledge", subject_id=str(category_id),
+               object_type="knowledge_category", object_id=str(category_id),
+               detail={"name": name}, created_by=deleted_by)
+        return {"category_id": int(category_id), "deleted": True}
+
     # ---- 知识集 CRUD（06 §8.4；检索策略收口 retriever_config_json） ------------
     def list_knowledge_sets(
         self, session: Any, *, status: str | None = "ACTIVE",
@@ -942,9 +1321,12 @@ class KnowledgeService:
     def create_knowledge_set(
         self, session: Any, *, name: str, retriever_config: dict | None = None,
         created_by: str = "api", owner_user_id: int | None = None,
-        category: str | None = None, grade: str = "INTERNAL",
+        category_id: int | None = None,
     ) -> dict:
         """新建知识库（目录）：名称唯一（COMMON-0409），检索策略按白名单校验。
+
+        分类只能引用 `knowledge_category` 里已启用的字典项（M4-64），
+        同时把分类名写入 `category` 快照列，列表/搜索无需 join。
 
         创建者自动获得本知识库的 DATA 维度授权（resource_grant）：检索/问答按
         用户授权裁剪，若不自动授权，创建者本人也检索不到自己刚建的库。
@@ -952,9 +1334,10 @@ class KnowledgeService:
 
         clean_name = _require_ks_name(name)
         _assert_ks_name_unique(session, clean_name)
+        cat_id, cat_name = _resolve_category(session, category_id)
         ks = KnowledgeSet(
             public_id=new_public_id(), name=clean_name,
-            category=_normalize_category(category), grade=_normalize_grade(grade),
+            category=cat_name, category_id=cat_id,
             retriever_config_json=_normalize_retriever_config(retriever_config),
             status="ACTIVE", revision=1, created_by=created_by,
             updated_by=created_by,
@@ -1016,10 +1399,10 @@ class KnowledgeService:
             if status == "DISABLED":
                 _assert_ks_not_in_use_by_assistant(session, ks_id)
             allowed["status"] = status
-        if "category" in values:
-            allowed["category"] = _normalize_category(values["category"])
-        if "grade" in values and values["grade"] is not None:
-            allowed["grade"] = _normalize_grade(values["grade"])
+        if "category_id" in values:
+            cat_id, cat_name = _resolve_category(session, values["category_id"])
+            allowed["category_id"] = cat_id
+            allowed["category"] = cat_name
 
         if not allowed:
             raise ApiError("COMMON-0422", details={
@@ -1044,7 +1427,7 @@ class KnowledgeService:
     def delete_knowledge_set(
         self, session: Any, ks_id: int, *, deleted_by: str = "api",
     ) -> dict:
-        """删除知识集：有 ACTIVE 成员或仍被助手/Wiki 源引用时拒绝（COMMON-0409）。"""
+        """删除知识集：有 ACTIVE 成员或仍被智能体引用时拒绝（COMMON-0409）。"""
         from backend.core.modules.knowledge.models import (
             DocumentVersion, KnowledgeSetMember)
 
@@ -1065,7 +1448,6 @@ class KnowledgeService:
                 "resource": "knowledge_set", "ks_id": ks_id,
                 "reason": "has_active_members", "active_members": active_members})
         _assert_ks_not_in_use_by_assistant(session, ks_id)
-        _assert_ks_not_in_use_by_wiki(session, ks_id)
 
         public_id = ks.public_id
         name = ks.name
@@ -1176,341 +1558,16 @@ class KnowledgeService:
         count = counts.get(int(ks.ks_id), {})
         return {
             "ks_id": int(ks.ks_id), "public_id": ks.public_id, "name": ks.name,
-            "category": ks.category, "grade": ks.grade or "INTERNAL",
+            "category": ks.category, "category_id": (
+                int(ks.category_id) if ks.category_id is not None else None),
             "status": ks.status, "revision": int(ks.revision or 1),
             "retriever_config": dict(ks.retriever_config_json or {}),
             "member_count": int(count.get("member_count", 0)),
             "document_count": int(count.get("document_count", 0)),
             "assistant_ref_count": _assistant_ref_count(session, int(ks.ks_id)),
-            "wiki_ref_count": _wiki_ref_count(session, int(ks.ks_id)),
             "created_at": ks.created_at, "updated_at": ks.updated_at,
         }
 
-    # ---- Wiki 增量同步（M3-04；04 §8 / 03 §6.5）--------------------------------
-    def list_wiki_sources(
-        self, session: Any, *, status: str | None = None, page: int = 1,
-        page_size: int = 20,
-    ) -> dict:
-        from backend.core.modules.knowledge.models import KnowledgeWikiSource
-
-        stmt = select(KnowledgeWikiSource)
-        if status:
-            stmt = stmt.where(KnowledgeWikiSource.status == status)
-        total = int(session.scalar(
-            select(func.count()).select_from(stmt.subquery())) or 0)
-        rows = session.execute(
-            stmt.order_by(KnowledgeWikiSource.source_id)
-            .limit(page_size).offset((page - 1) * page_size)
-        ).scalars().all()
-        return {"items": [self._wiki_view(r) for r in rows], "page": page,
-                "page_size": page_size, "total": total}
-
-    def create_wiki_source(
-        self, session: Any, *, name: str, base_url: str, space_key: str,
-        knowledge_set_ids: list[int] | None = None,
-        credential_ref: int | None = None, created_by: str = "api",
-    ) -> dict:
-        """新建 Wiki 同步源：保存前 EgressGuard 出站校验（02 §11）。"""
-        from backend.core.modules.knowledge.models import KnowledgeWikiSource
-
-        name, base_url, space_key = _require_wiki_fields(name, base_url, space_key)
-        _check_wiki_egress(base_url)
-        dup = session.scalar(
-            select(KnowledgeWikiSource.source_id)
-            .where(KnowledgeWikiSource.name == name)
-        )
-        if dup is not None:
-            raise ApiError("COMMON-0409", details={
-                "field": "name", "value": name, "reason": "duplicate"})
-        src = KnowledgeWikiSource(
-            public_id=new_public_id(), name=name, base_url=base_url,
-            space_key=space_key, knowledge_set_ids=_ks_ids(knowledge_set_ids),
-            credential_ref=credential_ref, cursor_json={}, status="ACTIVE",
-            created_by=created_by, updated_by=created_by,
-        )
-        session.add(src)
-        session.flush()
-        record(session, event_code="knowledge_wiki_source_created",
-               subject_type="knowledge", subject_id=src.public_id,
-               object_type="knowledge_wiki_source",
-               object_id=str(src.source_id),
-               detail={"space_key": space_key}, created_by=created_by)
-        return self._wiki_view(src)
-
-    def update_wiki_source(
-        self, session: Any, source_id: int, values: dict, *,
-        expected_revision: int | None = None, updated_by: str = "api",
-    ) -> dict:
-        """更新名称/地址/空间/知识集/凭据；base_url 变更时重新做出站校验。"""
-        from backend.core.modules.knowledge.models import KnowledgeWikiSource
-        from backend.shared.persistence.base import guarded_update
-
-        src = _get_wiki_source(session, source_id)
-        allowed = {k: v for k, v in values.items() if k in (
-            "name", "base_url", "space_key", "knowledge_set_ids", "credential_ref")}
-        if not allowed:
-            raise ApiError("COMMON-0422", details={"field": "wiki_source", "reason": "empty"})
-        if "name" in allowed:
-            allowed["name"] = str(allowed["name"] or "").strip()
-            if not allowed["name"]:
-                raise ApiError("COMMON-0422", details={"field": "name"})
-            dup = session.scalar(
-                select(KnowledgeWikiSource.source_id).where(
-                    KnowledgeWikiSource.name == allowed["name"],
-                    KnowledgeWikiSource.source_id != source_id)
-            )
-            if dup is not None:
-                raise ApiError("COMMON-0409", details={
-                    "field": "name", "value": allowed["name"], "reason": "duplicate"})
-        if "base_url" in allowed:
-            allowed["base_url"] = str(allowed["base_url"] or "").strip()
-            if not allowed["base_url"]:
-                raise ApiError("COMMON-0422", details={"field": "base_url"})
-            _check_wiki_egress(allowed["base_url"])
-        if "space_key" in allowed:
-            allowed["space_key"] = str(allowed["space_key"] or "").strip()
-            if not allowed["space_key"]:
-                raise ApiError("COMMON-0422", details={"field": "space_key"})
-        if "knowledge_set_ids" in allowed:
-            allowed["knowledge_set_ids"] = _ks_ids(allowed["knowledge_set_ids"])
-        allowed["updated_at"] = utcnow()
-        allowed["updated_by"] = updated_by
-        if expected_revision is None:
-            for key, val in allowed.items():
-                setattr(src, key, val)
-            src.revision = int(src.revision or 1) + 1
-            session.flush()
-        else:
-            guarded_update(session, KnowledgeWikiSource, source_id,
-                           expected_revision, allowed)
-            session.expire(src)
-        record(session, event_code="knowledge_wiki_source_updated",
-               subject_type="knowledge", subject_id=src.public_id,
-               object_type="knowledge_wiki_source", object_id=str(source_id),
-               detail={"fields": sorted(k for k in allowed if k not in (
-                   "updated_at", "updated_by"))}, created_by=updated_by)
-        return self._wiki_view(_get_wiki_source(session, source_id))
-
-    def set_wiki_source_status(
-        self, session: Any, source_id: int, status: str, *,
-        expected_revision: int | None = None, actor: str = "api",
-    ) -> dict:
-        """启停：DISABLED 后 /sync 拒绝（COMMON-0409），水位保留可再启用。"""
-        from backend.core.modules.knowledge.models import KnowledgeWikiSource
-        from backend.shared.persistence.base import guarded_update
-
-        if status not in WIKI_ALLOWED_STATUSES:
-            raise ApiError("COMMON-0422", details={
-                "field": "status", "allowed": list(WIKI_ALLOWED_STATUSES)})
-        src = _get_wiki_source(session, source_id)
-        values = {"status": status, "updated_at": utcnow(), "updated_by": actor}
-        if expected_revision is None:
-            src.status = status
-            src.updated_at = values["updated_at"]
-            src.updated_by = actor
-            src.revision = int(src.revision or 1) + 1
-            session.flush()
-        else:
-            guarded_update(session, KnowledgeWikiSource, source_id,
-                           expected_revision, values)
-            session.expire(src)
-        record(session, event_code="knowledge_wiki_source_status",
-               subject_type="knowledge", subject_id=src.public_id,
-               object_type="knowledge_wiki_source", object_id=str(source_id),
-               detail={"status": status}, created_by=actor)
-        return self._wiki_view(_get_wiki_source(session, source_id))
-
-    def sync_wiki(self, session: Any, source_id: int, *,
-                  actor: str = "wiki.sync") -> dict:
-        """按水位增量拉取 Wiki 页面 → 建文档/版本 → 入 q.document 管道。
-
-        - 水位 `cursor_json.last_updated_at/last_page_id`：只处理严格大于水位的页面；
-          空页/无新页时原样保留水位；失败保留原水位并把 last_error 写独立事务。
-        - `external_ref = "{space_key}:{page_id}"` + (source, external_ref) 唯一索引，
-          重复抓取只更新内容变化的页面（同 file_hash 视为 unchanged）。
-        - 上游 trashed/deleted 页面 → 文档下架（reason=WIKI_DELETED）。
-        """
-        from backend.shared.security.egress import EgressDenied, guard_from_settings
-
-        src = _get_wiki_source(session, source_id)
-        if src.status != "ACTIVE":
-            raise ApiError("COMMON-0409", details={
-                "resource": "knowledge_wiki_source", "source_id": source_id,
-                "reason": "not_active"})
-        cursor_before = dict(src.cursor_json or {})
-        watermark = str(cursor_before.get("last_updated_at") or "")
-        page_id_watermark = str(cursor_before.get("last_page_id") or "")
-        headers = _wiki_headers(src)
-        url = src.base_url.rstrip("/") + "/rest/api/content"
-        started = time.monotonic()
-        counts = {"fetched": 0, "created": 0, "updated": 0,
-                  "unchanged": 0, "skipped": 0, "deprecated": 0}
-        latest = (watermark, page_id_watermark)
-        page_size = WIKI_PAGE_LIMIT
-        start = 0
-        try:
-            with guard_from_settings().client(
-                    purpose=WIKI_PURPOSE, timeout_s=WIKI_TIMEOUT_S) as client:
-                for _ in range(WIKI_MAX_PAGES):
-                    params: dict[str, Any] = {
-                        "spaceKey": src.space_key,
-                        "expand": "body.storage,version",
-                        "limit": page_size, "start": start,
-                    }
-                    if watermark:
-                        params["updatedAfter"] = watermark
-                    resp = client.get(url, params=params, headers=headers)
-                    if not 200 <= int(resp.status_code) < 300:
-                        raise RuntimeError(f"wiki non-2xx: {resp.status_code}")
-                    payload = resp.json()
-                    results = payload.get("results") if isinstance(payload, dict) else None
-                    if not isinstance(results, list):
-                        raise TypeError("wiki response missing results")
-                    counts["fetched"] += len(results)
-                    for page in results:
-                        if not isinstance(page, dict):
-                            counts["skipped"] += 1
-                            continue
-                        key = (_page_when(page), str(page.get("id") or ""))
-                        if _not_newer(key, latest):
-                            continue
-                        outcome = self._sync_wiki_page(
-                            session, src, page, actor=actor,
-                            knowledge_set_ids=src.knowledge_set_ids or [])
-                        counts[outcome] = counts.get(outcome, 0) + 1
-                        latest = max(latest, key)
-                    start += len(results)
-                    if len(results) < page_size:
-                        break
-        except EgressDenied as exc:
-            _record_wiki_failure(source_id, f"egress denied: {exc.reason}", actor)
-            raise ApiError("DS-1002", message=WIKI_DENY_MSG) from None
-        except Exception as exc:  # 对外统一文案，细节只留 last_error
-            logger.warning("wiki sync failed source=%s", source_id, exc_info=True)
-            _record_wiki_failure(source_id, f"{type(exc).__name__}: {exc}"[:500], actor)
-            raise ApiError("COMMON-0503", details={
-                "resource": "knowledge_wiki_source.sync"}) from None
-
-        now = utcnow()
-        next_cursor = dict(cursor_before)
-        if latest[0] or latest[1]:
-            next_cursor["last_updated_at"] = latest[0]
-            next_cursor["last_page_id"] = latest[1]
-        advanced = (next_cursor.get("last_updated_at") != cursor_before.get("last_updated_at")
-                    or next_cursor.get("last_page_id") != cursor_before.get("last_page_id"))
-        next_cursor["synced_at"] = now.isoformat()
-        src.cursor_json = next_cursor
-        src.last_sync_at = now
-        src.last_error = None
-        src.revision = int(src.revision or 1) + 1
-        src.updated_at = now
-        src.updated_by = actor
-        session.flush()
-        duration_ms = int((time.monotonic() - started) * 1000)
-        record(session, event_code="knowledge_wiki_sync",
-               subject_type="knowledge", subject_id=src.public_id,
-               object_type="knowledge_wiki_source", object_id=str(source_id),
-               detail={"space_key": src.space_key, "advanced": advanced,
-                       "duration_ms": duration_ms, **counts},
-               created_by=actor)
-        return {"source_id": int(source_id), "space_key": src.space_key,
-                **counts, "advanced": advanced, "cursor_before": cursor_before,
-                "next_cursor": next_cursor, "revision": int(src.revision),
-                "last_sync_at": now, "duration_ms": duration_ms}
-
-    def _sync_wiki_page(
-        self, session: Any, src: Any, page: dict, *, actor: str,
-        knowledge_set_ids: list,
-    ) -> str:
-        """单页 upsert：文档（source=WIKI_SYNC）+ 新版本 + 成员 + 入队。"""
-        from backend.core.engines.task.engine import TaskEngine
-        from backend.core.modules.knowledge.models import (
-            DocumentVersion,
-            KnowledgeDocument,
-            KnowledgeSetMember,
-        )
-
-        page_id = str(page.get("id") or "").strip()
-        page_status = str(page.get("status") or "").lower()
-        external_ref = f"{src.space_key}:{page_id}" if page_id else ""
-        if not external_ref:
-            return "skipped"
-        if page_status in ("trashed", "deleted"):
-            doc = session.scalar(select(KnowledgeDocument).where(
-                KnowledgeDocument.source == "WIKI_SYNC",
-                KnowledgeDocument.external_ref == external_ref))
-            if doc is None:
-                return "skipped"
-            try:
-                self.deprecate_document(session, doc.doc_id, reason="WIKI_DELETED",
-                                        created_by=actor)
-            except ApiError as exc:
-                if exc.code == ERR_DOC_STATE:   # 已被下架：幂等
-                    return "skipped"
-                raise
-            return "deprecated"
-
-        body = page.get("body") or {}
-        storage = body.get("storage") if isinstance(body, dict) else None
-        html = str((storage or {}).get("value") or "") if isinstance(storage, dict) else ""
-        text_body = _html_to_text(html)
-        if not text_body.strip():
-            return "skipped"
-        title = (str(page.get("title") or "").strip() or f"Wiki {page_id}")[:512]
-        digest = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
-
-        doc = session.scalar(select(KnowledgeDocument).where(
-            KnowledgeDocument.source == "WIKI_SYNC",
-            KnowledgeDocument.external_ref == external_ref))
-        last: Any = None
-        if doc is None:
-            doc = KnowledgeDocument(
-                public_id=new_public_id(), title=title, doc_type="WIKI",
-                source="WIKI_SYNC", external_ref=external_ref, status="DISABLED",
-                created_by=actor, updated_by=actor,
-            )
-            session.add(doc)
-            session.flush()
-        else:
-            last = session.execute(
-                select(DocumentVersion)
-                .where(DocumentVersion.document_id == doc.doc_id)
-                .order_by(DocumentVersion.version.desc()).limit(1)
-            ).scalar_one_or_none()
-            if last is not None and last.file_hash == digest:
-                return "unchanged"
-            doc.title = title
-            doc.updated_at = utcnow()
-            doc.updated_by = actor
-            if doc.status != "ACTIVE":
-                doc.status = "DISABLED"
-
-        version_no = 1 if last is None else int(last.version) + 1
-        minio_key = f"knowledge/{doc.public_id}/v{version_no}"
-        _put_original(minio_key, text_body.encode("utf-8"), content_type="text/markdown")
-        version = DocumentVersion(
-            public_id=new_public_id(), document_id=doc.doc_id, version=version_no,
-            minio_key=minio_key, file_hash=digest, status="UPLOADED",
-            created_by=actor, updated_by=actor,
-        )
-        session.add(version)
-        session.flush()
-        for ks_id in knowledge_set_ids or []:
-            session.add(KnowledgeSetMember(
-                ks_id=int(ks_id), document_version_id=version.doc_version_id,
-                created_by=actor, updated_by=actor,
-            ))
-        # 新版本未发布前文档维持 DISABLED（04 §8：有活动版本才 ACTIVE）
-        TaskEngine(session).submit(
-            "document.process",
-            business_key=f"knowledge:{version.doc_version_id}",
-            payload={"doc_version_id": version.doc_version_id},
-            idempotency_key=f"document.process:{version.doc_version_id}",
-            queue=QUEUE_DOCUMENT, session=session,
-        )
-        return "created" if last is None else "updated"
-
-    # ---- 已复核案例入库（M3-04；06 §8.1 CASE 字段）-----------------------------
     def ingest_review_case(
         self, session: Any, review_id: int, *,
         knowledge_set_ids: list[int] | None = None, created_by: str = "api",
@@ -1598,6 +1655,7 @@ class KnowledgeService:
             payload={"doc_version_id": version.doc_version_id},
             idempotency_key=f"document.process:{version.doc_version_id}",
             queue=QUEUE_DOCUMENT, session=session,
+            single_active=True,
         )
         record(session, event_code="knowledge_case_ingested",
                subject_type="knowledge", subject_id=doc.public_id,
@@ -1661,6 +1719,7 @@ class KnowledgeService:
             payload=payload,
             idempotency_key=f"document.process:{version.doc_version_id}",
             queue=QUEUE_DOCUMENT,
+            single_active=True,
             session=session,
             requeue=True,
         )
@@ -1672,20 +1731,6 @@ class KnowledgeService:
         return {"doc_id": doc_id, "doc_version_id": version.doc_version_id,
                 "status": "QUEUED"}
 
-    @staticmethod
-    def _wiki_view(src: Any) -> dict:
-        return {
-            "source_id": int(src.source_id), "public_id": src.public_id,
-            "name": src.name, "base_url": src.base_url, "space_key": src.space_key,
-            "knowledge_set_ids": list(src.knowledge_set_ids or []),
-            "credential_ref": src.credential_ref,
-            "cursor_json": dict(src.cursor_json or {}),
-            "status": src.status, "revision": int(src.revision or 1),
-            "last_sync_at": src.last_sync_at, "last_error": src.last_error,
-            "created_at": src.created_at, "updated_at": src.updated_at,
-        }
-
-    # ---- 三类失效 1：文档下架（全局；M2-KN-04）--------------------------------
     def deprecate_document(
         self, session: Any, doc_id: int, *, reason: str = "DELISTED",
         created_by: str = "api",
@@ -1792,29 +1837,48 @@ def _require_ks_name(name: Any) -> str:
     return value
 
 
-KS_GRADES = ("PUBLIC", "INTERNAL", "CONFIDENTIAL")
-
-
-def _normalize_category(category: Any) -> str | None:
-    """知识库分类：自由文本（如“运维手册”），空值表示未分类。"""
-    if category is None:
-        return None
-    value = str(category).strip()
+def _require_category_name(name: Any) -> str:
+    """分类名：去空白、必填、≤64 字符。"""
+    value = str(name or "").strip()
     if not value:
-        return None
+        raise ApiError("COMMON-0422", details={
+            "field": "category_name", "reason": "required"})
     if len(value) > 64:
         raise ApiError("COMMON-0422", details={
-            "field": "category", "reason": "too_long", "max": 64})
+            "field": "category_name", "reason": "too_long", "max": 64})
     return value
 
 
-def _normalize_grade(grade: Any) -> str:
-    """知识库分级：PUBLIC 公开 / INTERNAL 内部 / CONFIDENTIAL 机密。"""
-    value = str(grade or "INTERNAL").strip().upper()
-    if value not in KS_GRADES:
+def _get_category(session: Any, category_id: int) -> Any:
+    from backend.core.modules.knowledge.models import KnowledgeCategory
+
+    row = session.get(KnowledgeCategory, int(category_id))
+    if row is None:
+        raise ApiError("COMMON-0404", details={
+            "resource": "knowledge_category", "category_id": int(category_id)})
+    return row
+
+
+def _resolve_category(
+    session: Any, category_id: Any,
+) -> tuple[int | None, str | None]:
+    """把入参 category_id 解析成 (id, 名称)；None/0 表示未分类。
+
+    只允许引用 ACTIVE 分类，停用分类不能再被新知识库选用。
+    """
+    if category_id is None or str(category_id).strip() in ("", "0"):
+        return None, None
+    try:
+        cid = int(category_id)
+    except (TypeError, ValueError):
         raise ApiError("COMMON-0422", details={
-            "field": "grade", "allowed": list(KS_GRADES)})
-    return value
+            "field": "category_id", "reason": "not_integer"}) from None
+    row = _get_category(session, cid)
+    if row.status != "ACTIVE":
+        raise ApiError("COMMON-0422", details={
+            "field": "category_id", "reason": "category_disabled",
+            "category_id": cid})
+    return int(row.category_id), row.name
 
 
 CLEAN_STRATEGY_STATUSES = ("ACTIVE", "DISABLED")
@@ -1901,126 +1965,12 @@ def _assistant_ref_count(session: Any, ks_id: int) -> int:
     ).scalar_one() or 0)
 
 
-def _wiki_ref_count(session: Any, ks_id: int) -> int:
-    from backend.core.modules.knowledge.models import KnowledgeWikiSource
-
-    rows = session.execute(
-        select(KnowledgeWikiSource.knowledge_set_ids)).all()
-    return sum(1 for (ids,) in rows if ks_id in [int(x) for x in (ids or [])])
-
-
 def _assert_ks_not_in_use_by_assistant(session: Any, ks_id: int) -> None:
     count = _assistant_ref_count(session, ks_id)
     if count:
         raise ApiError("COMMON-0409", details={
             "resource": "knowledge_set", "ks_id": int(ks_id),
             "reason": "referenced_by_assistant", "assistant_refs": count})
-
-
-def _assert_ks_not_in_use_by_wiki(session: Any, ks_id: int) -> None:
-    count = _wiki_ref_count(session, ks_id)
-    if count:
-        raise ApiError("COMMON-0409", details={
-            "resource": "knowledge_set", "ks_id": int(ks_id),
-            "reason": "referenced_by_wiki_source", "wiki_refs": count})
-
-
-def _get_wiki_source(session: Any, source_id: int) -> Any:
-    from backend.core.modules.knowledge.models import KnowledgeWikiSource
-
-    src = session.get(KnowledgeWikiSource, int(source_id))
-    if src is None:
-        raise ApiError("COMMON-0404", details={
-            "resource": "knowledge_wiki_source", "source_id": int(source_id)})
-    return src
-
-
-def _require_wiki_fields(name: str, base_url: str, space_key: str) -> tuple[str, str, str]:
-    """名称/地址/空间必填与长度校验（COMMON-0422）。"""
-    limits = {"name": (name, 128), "base_url": (base_url, 512),
-              "space_key": (space_key, 128)}
-    cleaned: dict[str, str] = {}
-    for field, (value, max_len) in limits.items():
-        text_value = str(value or "").strip()
-        if not text_value:
-            raise ApiError("COMMON-0422", details={"field": field, "reason": "required"})
-        if len(text_value) > max_len:
-            raise ApiError("COMMON-0422", details={
-                "field": field, "reason": "too_long", "max": max_len})
-        cleaned[field] = text_value
-    return cleaned["name"], cleaned["base_url"], cleaned["space_key"]
-
-
-def _ks_ids(values: Any) -> list[int]:
-    """知识集 ID 列表规整（去重排序；非整数 → COMMON-0422）。"""
-    if values in (None, ""):
-        return []
-    if not isinstance(values, (list, tuple)):
-        raise ApiError("COMMON-0422", details={"field": "knowledge_set_ids"})
-    out: set[int] = set()
-    for value in values:
-        try:
-            out.add(int(value))
-        except (TypeError, ValueError):
-            raise ApiError("COMMON-0422", details={
-                "field": "knowledge_set_ids", "reason": "not_integer"}) from None
-    return sorted(out)
-
-
-def _check_wiki_egress(base_url: str) -> None:
-    """保存配置时出站校验：私网/回环默认拒绝（02 §11 规则 2/3）。"""
-    from backend.shared.security.egress import EgressDenied, guard_from_settings
-
-    try:
-        guard_from_settings().check_url(base_url, purpose=WIKI_PURPOSE)
-    except EgressDenied as exc:
-        logger.warning("wiki egress denied url=%s: %s", base_url, exc.reason)
-        raise ApiError("DS-1002", message=WIKI_DENY_MSG) from None
-
-
-def _wiki_headers(src: Any) -> dict[str, str]:
-    """同步请求头：可选凭据以 Bearer 注入（凭据仅内存使用，不落日志）。"""
-    headers = {"Accept": "application/json"}
-    if getattr(src, "credential_ref", None):
-        from backend.core.modules.identity.service import IdentityService
-
-        secret = IdentityService().inject_credential_by_id(int(src.credential_ref))
-        headers["Authorization"] = f"Bearer {secret}"
-    return headers
-
-
-def _page_when(page: dict) -> str:
-    version = page.get("version") or {}
-    when = version.get("when") if isinstance(version, dict) else None
-    return str(when or "")
-
-
-def _not_newer(key: tuple[str, str], watermark: tuple[str, str]) -> bool:
-    """复合水位比较：(version.when, page_id) 严格大于水位才算新页面。"""
-    when, page_id = key
-    mark_when, mark_page = watermark
-    if not mark_when and not mark_page:
-        return False
-    if when != mark_when:
-        return when < mark_when
-    if not page_id or not mark_page:
-        return page_id == mark_page
-    return page_id <= mark_page
-
-
-def _html_to_text(raw: str) -> str:
-    """Wiki storage 格式 HTML → 纯文本（段落/换行保留，标签剥离）。"""
-    if not raw:
-        return ""
-    body = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw)
-    body = re.sub(r"(?i)<br\s*/?>", "\n", body)
-    body = re.sub(r"(?i)</(p|div|li|h[1-6]|tr|table)>", "\n", body)
-    body = _TAG_RE.sub(" ", body)
-    body = html_lib.unescape(body)
-    lines = [line.strip() for line in body.splitlines()]
-    body = "\n".join(line for line in lines)
-    body = re.sub(r"[ \t]{2,}", " ", body)
-    return _BLANK_LINE_RE.sub("\n\n", body).strip()
 
 
 def _render_case_markdown(content: dict) -> str:
@@ -2040,25 +1990,6 @@ def _render_case_markdown(content: dict) -> str:
         f"- 复核人：{content.get('reviewer') or '—'}",
     ]
     return "\n".join(lines) + "\n"
-
-
-def _record_wiki_failure(source_id: int, message: str, actor: str) -> None:
-    """失败登记（REQUIRES_NEW）：水位不推进，last_error 独立提交。"""
-    from backend.shared.persistence import transactional as tx
-
-    @tx("REQUIRES_NEW")
-    def _run() -> None:
-        from backend.shared.persistence.base import current_session
-
-        current_session().execute(text(
-            "UPDATE knowledge_wiki_source SET last_error = :e, updated_at = now(), "
-            "updated_by = :by, revision = revision + 1 WHERE source_id = :i"
-        ), {"e": message, "by": actor, "i": int(source_id)})
-
-    try:
-        _run()
-    except Exception:  # 登记失败不掩盖原始同步异常
-        logger.warning("record wiki sync failure failed source=%s", source_id, exc_info=True)
 
 
 def _content_type(doc_type: str) -> str:

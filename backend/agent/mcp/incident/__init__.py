@@ -1,8 +1,8 @@
-"""incident MCP server：事件/证据/工单只读工具薄封装（M2-AG-05）。
+"""incident MCP server：事件/证据只读工具薄封装（M2-AG-05）。
 
-白名单（02 §3.3）：incident.search、incident.get、evidence.get、ticket.search。
+白名单（02 §3.3，M4-55 已移除 ticket.search）：incident.search、incident.get、evidence.get。
 逻辑唯一实现在 core（backend/core/modules/incident + evidence），本包只转调
-shared/contracts 契约方法；系统流程（告警接收、建单）不进 MCP（01 §2.1 王国规则 3）。
+shared/contracts 契约方法；系统流程（告警接收、处置动作）不进 MCP（01 §2.1 王国规则 3）。
 """
 
 from __future__ import annotations

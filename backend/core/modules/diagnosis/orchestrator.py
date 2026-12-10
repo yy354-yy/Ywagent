@@ -360,29 +360,48 @@ def _run_diagnosis(session: Any, run: Any) -> str:
         "unknown": [m.get("source") for m in missing],
     }
 
-    # ── 处置意图（SUSPECTED+HIGH → create_ticket；M1-WO-02 disposition 接管）──
+    # ── 规则动作执行（M4-55）：notify / analysis_task / attach_evidence ──
+    # create_ticket 仅历史兼容：开关关闭时由 DispositionService 跳过并留痕。
     intents: list[dict] = []
     if decision.create_ticket_intent:
-        policy = next((a.get("policy") for a in body.get("actions", [])
-                       if a.get("type") == "create_ticket"), None)
-        intent = {
-            "type": "create_ticket",
-            "conclusion_code": conclusion_out.get("conclusion_code"),
-            "policy": policy,
-            "run_id": run.run_id,
-            "asset_id": window.get("asset_id"),
-        }
-        # 诊断事务内执行（候选落库后）：主单 CREATE / 复用追加 APPEND；
-        # 目标缺失等域错误登记进 intent，不阻断诊断终态（02 §6 处置非关键路径）。
-        try:
-            from backend.core.modules.disposition.service import DispositionService
+        ev_rev = session.execute(
+            text("SELECT evidence_revision FROM public.incident WHERE incident_id = :iid"),
+            {"iid": run.incident_id},
+        ).scalar()
+        for act in body.get("actions", []) or []:
+            if not isinstance(act, dict):
+                continue
+            kind = str(act.get("type") or "")
+            if kind not in ("create_ticket", "notify", "analysis_task", "attach_evidence"):
+                continue
+            intent = {
+                "type": kind,
+                "conclusion_code": conclusion_out.get("conclusion_code"),
+                "rule_code": rv_dict["code"],
+                "rule_version_id": run.rule_version_id,
+                "incident_id": run.incident_id,
+                "evidence_revision": int(ev_rev) if ev_rev is not None else None,
+                "run_id": run.run_id,
+                "asset_id": window.get("asset_id"),
+                "conclusion": conclusion_out.get("conclusion"),
+                "note": conclusion_out.get("note"),
+            }
+            if kind == "notify":
+                intent["channels"] = act.get("channels")
+            if kind == "analysis_task":
+                intent["window"] = {k: str(v) for k, v in window.items()}
+            if kind == "create_ticket":
+                intent["policy"] = act.get("policy")
+            # 诊断事务内执行（候选落库后）：域错误登记进 intent，不阻断诊断终态
+            try:
+                from backend.core.modules.disposition.service import DispositionService
 
-            intent["ticket"] = DispositionService().execute_intent(session, intent)
-        except Exception as exc:  # noqa: BLE001 — 建单失败留痕，诊断继续
-            logger.warning("disposition.execute_intent failed run=%s: %s",
-                           run.run_id, exc)
-            intent["dispatch_error"] = f"{type(exc).__name__}: {exc}"[:200]
-        intents.append(intent)
+                intent["result"] = DispositionService().execute_intent(session, intent)
+            except Exception as exc:  # noqa: BLE001 — 动作失败留痕，诊断继续
+                logger.warning("disposition.execute_intent failed run=%s action=%s: %s",
+                               run.run_id, kind, exc)
+                intent["dispatch_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            intents.append(intent)
 
     status = ST_PARTIAL if unavailable else ST_SUCCEEDED
     reusable = None

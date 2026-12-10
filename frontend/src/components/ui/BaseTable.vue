@@ -14,8 +14,13 @@ withDefaults(
     rows: unknown[]
     rowKey?: string
     loading?: boolean
+    /* 默认平铺：表格直接融入工作区，不再套一层圆角边框。
+       需要浮层/弹窗内成块展示时传 :flat="false"。 */
+    flat?: boolean
+    /* 最小宽度：列多/窄窗口时避免文字被压扁，超出容器改为横向滚动 */
+    minWidth?: string
   }>(),
-  { rowKey: 'id', loading: false },
+  { rowKey: 'id', loading: false, flat: true, minWidth: '' },
 )
 
 const emit = defineEmits<{ 'row-click': [row: unknown] }>()
@@ -26,8 +31,8 @@ function cell(row: unknown, key: string): unknown {
 </script>
 
 <template>
-  <div class="ui-table-wrap">
-    <table class="ui-table">
+  <div class="ui-table-wrap" :class="{ 'is-flat': flat }">
+    <table class="ui-table" :style="{ minWidth: minWidth || undefined }">
       <thead>
         <tr>
           <th
@@ -72,11 +77,59 @@ function cell(row: unknown, key: string): unknown {
   border: 1px solid var(--glass-line);
   border-radius: 14px;
   overflow: auto;
+  /* 显式细滚动条：暗色背景下系统浮层滚动条几乎不可见，用户会误以为内容被裁掉 */
+  scrollbar-width: thin;
+  scrollbar-color: rgba(187, 188, 203, 0.34) transparent;
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0) 34%),
     rgba(10, 14, 18, 0.42);
   box-shadow: var(--edge), var(--e1);
   background-clip: padding-box;
+}
+.ui-table-wrap::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.ui-table-wrap::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ui-table-wrap::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: rgba(187, 188, 203, 0.3);
+  background-clip: content-box;
+}
+.ui-table-wrap::-webkit-scrollbar-thumb:hover {
+  background: rgba(187, 188, 203, 0.5);
+  background-clip: content-box;
+}
+/* 平铺模式：无外框、无阴影、无底色，表头与行分隔线直接落在工作区上 */
+.ui-table-wrap.is-flat {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  /* 单轴 auto + 另一轴 visible 会被浏览器换算成双轴 auto，这里显式声明避免行为漂移 */
+  overflow: auto;
+}
+.ui-table-wrap.is-flat .ui-table {
+  /* 列多时不再把每列压到看不清；容器窄就横向滚动（滚动条已在上面显式化） */
+  min-width: 720px;
+}
+.ui-table-wrap.is-flat .ui-table th {
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-bottom: 1px solid var(--border-subtle, var(--line-strong));
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.ui-table-wrap.is-flat .ui-table td {
+  height: var(--row-height, 52px);
+  border-bottom: 1px solid rgba(187, 188, 203, 0.06);
+}
+.ui-table-wrap.is-flat .ui-table tbody tr:last-child td {
+  border-bottom: 1px solid rgba(187, 188, 203, 0.06);
 }
 .ui-table {
   width: 100%;

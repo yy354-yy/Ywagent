@@ -2,7 +2,9 @@
  * 端点：07-接口契约 §2.0 / §3.x；错误信封经 client.ts 抛 ApiClientError */
 import { downloadFile, request, requestForm, serialize } from './client'
 import type {
-  AssetScopeDto,
+  AlertSourceBody,
+  AlertSourceDto,
+  AlertSourcePatchBody,
   AssistantConfigDto,
   AssistantConfigSaveBody,
   AssistantPublishResultDto,
@@ -12,11 +14,14 @@ import type {
   ChunkConfigDto,
   ChunkOptionsDto,
   CleanPreviewDto,
+  CleanResultDto,
   CleanStepDto,
   CleanStrategyDto,
   CleanStrategyOptionsDto,
+  ConversationMessageDto,
   ConversationPolicySchemaDto,
   ConversationPolicyViewDto,
+  ConversationSummaryDto,
   CredentialCreateBody,
   CredentialCreateResult,
   CredentialDto,
@@ -38,14 +43,12 @@ import type {
   KnowledgeChunkGroupPageDto,
   KnowledgeChunkPageDto,
   KnowledgeSearchResultDto,
+  VectorIndexStatusDto,
   KnowledgeSetDto,
+  KnowledgeCategoryDto,
   KnowledgeSetMemberDto,
   KnowledgeSetPolicyFieldDto,
   ModelUsageDto,
-  AssetCreateBody,
-  AssetDto,
-  AssetUpdateBody,
-  AssetMatchPendingDto,
   ServiceAuthCatalogDto,
   ServiceAuthDetailDto,
   ServiceAuthSaveResultDto,
@@ -89,16 +92,11 @@ import type {
   SyncResultDto,
   TopologyPreviewDto,
   SyncStateDto,
-  TicketAppendBody,
-  TicketDto,
-  TicketStatusBody,
-  TicketTargetBody,
-  TicketTargetDto,
-  TicketTargetPatchBody,
+  NotifyChannelBody,
+  NotifyChannelDto,
+  NotifyChannelPatchBody,
   ToolSetDto,
   UserPreferenceDto,
-  WikiSourceDto,
-  WikiSyncResultDto,
 } from './types'
 
 /* ---------- 事件 ---------- */
@@ -161,67 +159,50 @@ export function fetchIncidentRows(page = 1, pageSize = 100): Promise<PageResult<
   )
 }
 
-/* ---------- 分析运行 / 证据 / 事实卡 ---------- */
-export function fetchAnalyses(incidentId: string): Promise<Array<{ runId: string; status: string }>> {
-  return request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/analyses`)
+/* ---------- 上游接入来源（M4-56：数据源管理 · 上游接口） ---------- */
+export function fetchAlertSources(): Promise<AlertSourceDto[]> {
+  return request<AlertSourceDto[]>('/api/v1/alert-sources')
 }
 
-/* 后端以 run_id 定位单次分析（07 §2.0 analyses），incident_id 仅保留调用签名兼容 */
-export function fetchAnalysisRun(incidentId: string, runId: string): Promise<Record<string, unknown>> {
-  void incidentId
-  return request(`/api/v1/analyses/${encodeURIComponent(runId)}`)
+export function createAlertSource(body: AlertSourceBody): Promise<AlertSourceDto> {
+  return request<AlertSourceDto>('/api/v1/alert-sources', { method: 'POST', body })
 }
 
-export function fetchAnalysisEvidence(incidentId: string, runId: string): Promise<Record<string, unknown>> {
-  void incidentId
-  return request(`/api/v1/analyses/${encodeURIComponent(runId)}/evidence`)
+export function updateAlertSource(
+  id: number, body: AlertSourcePatchBody,
+): Promise<AlertSourceDto> {
+  return request<AlertSourceDto>(`/api/v1/alert-sources/${id}`, { method: 'PATCH', body })
 }
 
-export function fetchFactcard(incidentId: string, runId: string): Promise<Record<string, unknown>> {
-  void incidentId
-  return request(`/api/v1/analyses/${encodeURIComponent(runId)}/factcard`)
+export function rotateAlertSourceToken(id: number): Promise<AlertSourceDto> {
+  return request<AlertSourceDto>(`/api/v1/alert-sources/${id}/rotate-token`, { method: 'POST' })
 }
 
-/* ---------- 工单 ---------- */
-export function fetchTickets(incidentId?: string): Promise<PageResult<TicketDto>> {
-  const q = new URLSearchParams()
-  if (incidentId) q.set('incident_id', incidentId)
-  return request<PageResult<TicketDto>>(`/api/v1/tickets?${q.toString()}`)
-}
-
-export function fetchTicket(id: string): Promise<TicketDto> {
-  return request<TicketDto>(`/api/v1/tickets/${encodeURIComponent(id)}`)
-}
-
-export function updateTicketStatus(id: string, body: TicketStatusBody): Promise<TicketDto> {
-  return request<TicketDto>(`/api/v1/tickets/${encodeURIComponent(id)}/status`, {
-    method: 'POST',
-    body,
-  })
-}
-
-export function appendTicket(id: string, body: TicketAppendBody): Promise<TicketDto> {
-  return request<TicketDto>(`/api/v1/tickets/${encodeURIComponent(id)}/append`, {
-    method: 'POST',
-    body,
-  })
-}
-
-/** 关单（RESOLVED → CLOSED；同事务写 CLOSE outbox，权限 ticket:close） */
-export function closeTicket(id: string, expectedRevision: number): Promise<{
-  workOrderId: number
-  status: string
-  revision: number
-}> {
-  return request(`/api/v1/tickets/${encodeURIComponent(id)}/close`, {
-    method: 'POST',
-    body: { to: 'CLOSED', expectedRevision },
-  })
+export function deleteAlertSource(id: number): Promise<void> {
+  return request<void>(`/api/v1/alert-sources/${id}`, { method: 'DELETE' })
 }
 
 /* ---------- 任务 ---------- */
-export function fetchJobs(page = 1): Promise<PageResult<JobDto>> {
-  return request<PageResult<JobDto>>(`/api/v1/jobs?page=${page}`)
+export function fetchJobs(page = 1, deleted = false, pageSize = 10): Promise<PageResult<JobDto>> {
+  const q = `page=${page}&page_size=${pageSize}${deleted ? '&deleted=true' : ''}`
+  return request<PageResult<JobDto>>(`/api/v1/jobs?${q}`)
+}
+
+
+export async function deleteJob(jobId: number): Promise<void> {
+  await request(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' })
+}
+
+/** 恢复软删除任务（M4-63）：POST /jobs/{id}/restore */
+export async function restoreJob(jobId: number): Promise<void> {
+  await request(`/api/v1/jobs/${encodeURIComponent(jobId)}/restore`, { method: 'POST' })
+}
+
+export async function deleteJobsBatch(jobIds: number[]): Promise<{ deleted: number[]; rejected: { job_id: number; reason: string }[] }> {
+  return request('/api/v1/jobs/batch-delete', {
+    method: 'POST',
+    body: { job_ids: jobIds },
+  })
 }
 
 export function fetchJob(id: string): Promise<JobDto> {
@@ -241,12 +222,6 @@ export function reconcileJob(id: string, body: JobReconcileBody): Promise<JobDto
     method: 'POST',
     body,
   })
-}
-
-/* ---------- 指标 ---------- */
-export function queryMetrics(params: Record<string, string>): Promise<Record<string, unknown>> {
-  const q = new URLSearchParams(params)
-  return request(`/api/v1/metrics/query?${q.toString()}`)
 }
 
 /* ---------- M3-01 数据源 ---------- */
@@ -291,10 +266,6 @@ export function createCredential(
   body: CredentialCreateBody,
 ): Promise<CredentialCreateResult> {
   return request<CredentialCreateResult>(`/api/v1/credentials`, { method: 'POST', body })
-}
-
-export function fetchCredential(id: number): Promise<CredentialDto> {
-  return request<CredentialDto>(`/api/v1/credentials/${id}`)
 }
 
 /** 凭据元信息列表（不含密文），配置页下拉选择用 */
@@ -545,10 +516,6 @@ export function buildRelationSource(
   })
 }
 
-export function fetchGraphBuild(id: number): Promise<GraphBuildDto> {
-  return request<GraphBuildDto>(`/api/v1/topology/builds/${id}`)
-}
-
 export function publishGraphBuild(id: number, expectedRevision: number): Promise<GraphBuildDto> {
   return request<GraphBuildDto>(`/api/v1/topology/builds/${id}/publish`, {
     method: 'POST',
@@ -570,7 +537,7 @@ export function fetchGraphView(buildId?: number, limit = 500): Promise<GraphView
   return request<GraphViewDto>(`/api/v1/topology/graph?${q.toString()}`)
 }
 
-/* ---------- M3-04 知识库 / Wiki 增量同步 / 案例入库 ---------- */
+/* ---------- M3-04 知识库 / 案例入库 ---------- */
 export interface CleanConfigDto {
   strategy: string
   /** 策略库引用（strategy=STRATEGY 时生效） */
@@ -601,6 +568,16 @@ export function uploadKnowledgeDocument(
   return requestForm(`/api/v1/knowledge/documents`, form)
 }
 
+export function previewKnowledgeUpload(file: File, chunk: ChunkConfigDto, clean: CleanConfigDto) {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('chunk_config', JSON.stringify(serialize(chunk)))
+  form.append('clean_config', JSON.stringify(serialize(clean)))
+  return requestForm<{ total: number; warnings: string[]; chunks: {
+    text: string; chars: number; section: string; child: boolean
+  }[] }>('/api/v1/knowledge/documents/preview', form)
+}
+
 export function fetchChunkOptions(): Promise<ChunkOptionsDto> {
   return request<ChunkOptionsDto>(`/api/v1/knowledge/chunk-options`)
 }
@@ -608,6 +585,12 @@ export function fetchChunkOptions(): Promise<ChunkOptionsDto> {
 export function fetchDocumentChunkConfig(docVersionId: number): Promise<ChunkConfigDetailDto> {
   return request<ChunkConfigDetailDto>(
     `/api/v1/knowledge/documents/${docVersionId}/chunk-config`,
+  )
+}
+
+export function fetchDocumentCleanResult(docVersionId: number): Promise<CleanResultDto> {
+  return request<CleanResultDto>(
+    `/api/v1/knowledge/documents/${docVersionId}/clean-result`,
   )
 }
 
@@ -675,36 +658,6 @@ export function previewCleanStrategy(body: {
   })
 }
 
-export function fetchDocumentCleanConfig(
-  docVersionId: number,
-): Promise<{ docVersionId: number; status: string; cleanConfig: CleanConfigDto; stepSummary: string }> {
-  return request(`/api/v1/knowledge/documents/${docVersionId}/clean-config`)
-}
-
-export function updateDocumentCleanConfig(
-  docVersionId: number,
-  config: CleanConfigDto,
-): Promise<{ docVersionId: number; status: string }> {
-  return request(`/api/v1/knowledge/documents/${docVersionId}/clean-config`, {
-    method: 'PUT',
-    body: config,
-  })
-}
-
-/** 分段明细：分页 + 关键字（按正文模糊匹配） */
-export function fetchDocumentChunks(
-  docVersionId: number,
-  params: { page?: number; pageSize?: number; keyword?: string } = {},
-): Promise<KnowledgeChunkPageDto> {
-  const q = new URLSearchParams()
-  q.set('page', String(params.page ?? 1))
-  q.set('page_size', String(params.pageSize ?? 50))
-  if (params.keyword?.trim()) q.set('keyword', params.keyword.trim())
-  return request<KnowledgeChunkPageDto>(
-    `/api/v1/knowledge/documents/${docVersionId}/chunks?${q.toString()}`,
-  )
-}
-
 /** 分段明细（树形）：父段分页，父段下挂对应子段 */
 export function fetchDocumentChunkGroups(
   docVersionId: number,
@@ -751,6 +704,16 @@ export function reprocessKnowledgeDocument(id: number): Promise<Record<string, u
   return request(`/api/v1/knowledge/documents/${id}/reprocess`, { method: 'POST' })
 }
 
+/** 向量索引诊断：集合是否存在、BM25 是否就绪、Milvus 行数与库内分段是否漂移。 */
+export function fetchVectorIndexStatus(): Promise<VectorIndexStatusDto> {
+  return request<VectorIndexStatusDto>('/api/v1/knowledge/vector-index/status')
+}
+
+/** 旧集合升级 BM25：删集合重建并重建该集合内全部版本（会短暂缺向量通道）。 */
+export function upgradeVectorIndex(): Promise<Record<string, unknown>> {
+  return request('/api/v1/knowledge/vector-index/upgrade', { method: 'POST' })
+}
+
 /** 重新上架已下架（DEPRECATED）文档：复用原版本重新解析/索引。 */
 export function republishKnowledgeDocument(id: number): Promise<Record<string, unknown>> {
   return request(`/api/v1/knowledge/documents/${id}/republish`, { method: 'POST' })
@@ -758,13 +721,14 @@ export function republishKnowledgeDocument(id: number): Promise<Record<string, u
 
 /** 三通道检索（精确 / 关键词 / 向量 → RRF），返回 items 与 citations */
 export function searchKnowledge(body: {
+  keywordWeight?: number
   knowledgeSetIds: number[]
   query: string
   topK?: number
 }): Promise<KnowledgeSearchResultDto> {
   return request<KnowledgeSearchResultDto>('/api/v1/knowledge/search', {
     method: 'POST',
-    body: { knowledge_set_ids: body.knowledgeSetIds, query: body.query, top_k: body.topK ?? 8 },
+    body: { knowledge_set_ids: body.knowledgeSetIds, query: body.query, keyword_weight: body.keywordWeight, top_k: body.topK ?? 8 },
     rawBody: true,
   })
 }
@@ -775,57 +739,6 @@ export function downloadKnowledgeAttachment(
   filename?: string,
 ): Promise<void> {
   return downloadFile(`/api/v1/knowledge/attachments/${docVersionId}`, filename ?? `attachment-${docVersionId}`)
-}
-
-/* ---------- 资产登记 / 映射解析 / 待人工绑定 ---------- */
-export function fetchAssets(params: {
-  page?: number
-  pageSize?: number
-  keyword?: string
-  assetType?: string
-  status?: string
-  origin?: string
-} = {}): Promise<PageResult<AssetDto>> {
-  const q = new URLSearchParams()
-  q.set('page', String(params.page ?? 1))
-  q.set('page_size', String(params.pageSize ?? 100))
-  if (params.keyword?.trim()) q.set('keyword', params.keyword.trim())
-  if (params.assetType) q.set('asset_type', params.assetType)
-  if (params.status) q.set('status', params.status)
-  if (params.origin) q.set('origin', params.origin)
-  return request<PageResult<AssetDto>>(`/api/v1/assets?${q.toString()}`)
-}
-
-export async function fetchAssetPending(): Promise<AssetMatchPendingDto[]> {
-  const page = await request<PageResult<AssetMatchPendingDto>>('/api/v1/asset-match-pending')
-  return page.items
-}
-
-export function createAsset(body: AssetCreateBody): Promise<AssetDto> {
-  return request<AssetDto>('/api/v1/assets', { method: 'POST', body })
-}
-
-export function updateAsset(assetId: number, body: AssetUpdateBody): Promise<AssetDto> {
-  return request<AssetDto>(`/api/v1/assets/${assetId}`, { method: 'PATCH', body })
-}
-
-export function resolveAsset(body: {
-  sourceType: string
-  externalKey: string
-  environment?: string
-}): Promise<{ assetId: number | null }> {
-  return request<{ assetId: number | null }>('/api/v1/assets/resolve', { method: 'POST', body })
-}
-
-export function bindAssetPending(
-  pendingId: number,
-  assetId: number,
-): Promise<{ pendingId: number; status: string; resolvedAssetId: number }> {
-  return request(`/api/v1/asset-match-pending/${pendingId}/bind`, {
-    method: 'POST',
-    body: { asset_id: assetId },
-    rawBody: true,
-  })
 }
 
 export function deprecateKnowledgeDocument(
@@ -855,14 +768,9 @@ export function fetchKnowledgeSetPolicyFields(): Promise<KnowledgeSetPolicyField
   return request<KnowledgeSetPolicyFieldDto[]>(`/api/v1/knowledge/sets/policy-fields`)
 }
 
-export function fetchKnowledgeSet(id: number): Promise<KnowledgeSetDto> {
-  return request<KnowledgeSetDto>(`/api/v1/knowledge/sets/${id}`)
-}
-
 export function createKnowledgeSet(body: {
   name: string
-  category?: string | null
-  grade?: string
+  categoryId?: number | null
   retrieverConfig?: Record<string, unknown>
 }): Promise<KnowledgeSetDto> {
   return request<KnowledgeSetDto>(`/api/v1/knowledge/sets`, { method: 'POST', body })
@@ -872,8 +780,7 @@ export function updateKnowledgeSet(
   id: number,
   body: {
     name?: string
-    category?: string | null
-    grade?: string
+    categoryId?: number | null
     retrieverConfig?: Record<string, unknown>
     status?: 'ACTIVE' | 'DISABLED'
     expectedRevision?: number
@@ -883,6 +790,33 @@ export function updateKnowledgeSet(
     method: 'PATCH',
     body,
   })
+}
+
+/* ---------- 知识库分类字典（M4-64）：分类只能从字典里选 ---------- */
+export function fetchKnowledgeCategories(includeDisabled = false): Promise<KnowledgeCategoryDto[]> {
+  const suffix = includeDisabled ? '?include_disabled=true' : ''
+  return request<KnowledgeCategoryDto[]>(`/api/v1/knowledge/categories${suffix}`)
+}
+
+export function createKnowledgeCategory(body: {
+  name: string
+  sortOrder?: number
+}): Promise<KnowledgeCategoryDto> {
+  return request<KnowledgeCategoryDto>(`/api/v1/knowledge/categories`, { method: 'POST', body })
+}
+
+export function updateKnowledgeCategory(
+  id: number,
+  body: { name?: string; sortOrder?: number; status?: 'ACTIVE' | 'DISABLED' },
+): Promise<KnowledgeCategoryDto> {
+  return request<KnowledgeCategoryDto>(`/api/v1/knowledge/categories/${id}`, {
+    method: 'PATCH',
+    body,
+  })
+}
+
+export function deleteKnowledgeCategory(id: number): Promise<{ categoryId: number; deleted: boolean }> {
+  return request(`/api/v1/knowledge/categories/${id}`, { method: 'DELETE' })
 }
 
 export function deleteKnowledgeSet(id: number): Promise<{ ksId: number; deleted: boolean }> {
@@ -912,7 +846,7 @@ export function removeKnowledgeSetMember(
   })
 }
 
-/* ---------- 服务授权（用户/角色 × 知识集/资产范围/工具集/智能体） ---------- */
+/* ---------- 服务授权（用户/角色 × 知识集/工具集/智能体） ---------- */
 export function fetchServiceAuthCatalog(): Promise<ServiceAuthCatalogDto> {
   return request<ServiceAuthCatalogDto>(`/api/v1/service-authorizations/catalog`)
 }
@@ -938,7 +872,6 @@ export function saveServiceAuth(
   subjectId: number,
   body: {
     knowledgeSetIds: number[]
-    assetScopeIds: number[]
     toolSetIds: number[]
     assistantIds: number[]
   },
@@ -947,73 +880,6 @@ export function saveServiceAuth(
     `/api/v1/service-authorizations/${subjectType}/${subjectId}`,
     { method: 'PUT', body },
   )
-}
-
-export function revokeServiceAuthGrant(
-  subjectType: 'USER' | 'ROLE',
-  subjectId: number,
-  grantId: number,
-): Promise<{ grantId: number; status: string }> {
-  return request(
-    `/api/v1/service-authorizations/${subjectType}/${subjectId}/grants/${grantId}`,
-    { method: 'DELETE' },
-  )
-}
-
-export function fetchWikiSources(
-  page = 1,
-  pageSize = 20,
-  status?: string,
-): Promise<PageResult<WikiSourceDto>> {
-  const q = new URLSearchParams()
-  q.set('page', String(page))
-  q.set('page_size', String(pageSize))
-  if (status) q.set('status', status)
-  return request<PageResult<WikiSourceDto>>(`/api/v1/knowledge/wiki-sources?${q.toString()}`)
-}
-
-export function createWikiSource(body: {
-  name: string
-  baseUrl: string
-  spaceKey: string
-  knowledgeSetIds: number[]
-  credentialRef?: number | null
-}): Promise<WikiSourceDto> {
-  return request<WikiSourceDto>(`/api/v1/knowledge/wiki-sources`, { method: 'POST', body })
-}
-
-export function updateWikiSource(
-  id: number,
-  body: {
-    name?: string
-    baseUrl?: string
-    spaceKey?: string
-    knowledgeSetIds?: number[]
-    credentialRef?: number | null
-    expectedRevision?: number
-  },
-): Promise<WikiSourceDto> {
-  return request<WikiSourceDto>(`/api/v1/knowledge/wiki-sources/${id}`, {
-    method: 'PUT',
-    body,
-  })
-}
-
-export function setWikiSourceStatus(
-  id: number,
-  status: 'ACTIVE' | 'DISABLED',
-  expectedRevision?: number,
-): Promise<WikiSourceDto> {
-  return request<WikiSourceDto>(`/api/v1/knowledge/wiki-sources/${id}/status`, {
-    method: 'POST',
-    body: expectedRevision == null ? { status } : { status, expectedRevision },
-  })
-}
-
-export function syncWikiSource(id: number): Promise<WikiSyncResultDto> {
-  return request<WikiSyncResultDto>(`/api/v1/knowledge/wiki-sources/${id}/sync`, {
-    method: 'POST',
-  })
 }
 
 export function ingestReviewCase(
@@ -1071,41 +937,13 @@ export function rollbackAssistantConfig(
   )
 }
 
-export function fetchAssetScopes(): Promise<AssetScopeDto[]> {
-  return request<AssetScopeDto[]>(`/api/v1/assistant/asset-scopes`, { raw: true })
-}
-
-export function createAssetScope(body: {
-  name: string
-  business: string | null
-  environments: string[]
-  asset_ids: number[]
-}): Promise<AssetScopeDto> {
-  return request<AssetScopeDto>(`/api/v1/assistant/asset-scopes`, {
-    method: 'POST',
-    body,
-    raw: true,
-    rawBody: true,
-  })
-}
-
-export function updateAssetScope(
-  scopeId: number,
-  body: {
-    name?: string
-    business?: string | null
-    environments?: string[]
-    asset_ids?: number[]
-    status?: 'ACTIVE' | 'DISABLED'
-    expected_revision?: number
-  },
-): Promise<AssetScopeDto> {
-  return request<AssetScopeDto>(`/api/v1/assistant/asset-scopes/${scopeId}`, {
-    method: 'PUT',
-    body,
-    raw: true,
-    rawBody: true,
-  })
+export function deleteAssistantConfig(
+  configId: number,
+): Promise<{ configId: number; deleted: boolean }> {
+  return request<{ configId: number; deleted: boolean }>(
+    `/api/v1/assistant/configs/${configId}`,
+    { method: 'DELETE' },
+  )
 }
 
 export function fetchToolSets(): Promise<ToolSetDto[]> {
@@ -1432,7 +1270,35 @@ export function fetchModelConfigs(capability?: string): Promise<AdminRow[]> {
 export function updateModelRoute(id: number, body: { fallbackConfigId?: number | null; quotaRef?: string | null; priority?: number | null; enabled?: boolean | null }): Promise<AdminRow> {
   return request(`/api/v1/model-routes/${id}`, { method: 'PATCH', body })
 }
-export type ModelCapability = 'CHAT' | 'EMBEDDING' | 'RERANK' | 'OCR'
+export type ModelCapability = 'CHAT' | 'EMBEDDING' | 'RERANK' | 'OCR' | 'OTHER'
+
+/** 能力字段规格（M4-43）：后端唯一契约，前端据此渲染专属表单 */
+export interface ModelCapabilityField {
+  key: string
+  label: string
+  type: 'int' | 'float' | 'bool' | 'enum' | 'string'
+  min?: number
+  max?: number
+  max_length?: number
+  placeholder?: string
+  help?: string
+  default?: unknown
+  options?: { value: string; label: string }[]
+}
+
+export interface ModelCapabilitySpec {
+  capability: ModelCapability
+  label: string
+  glyph: string
+  tagline: string
+  columns: string[]
+  params: ModelCapabilityField[]
+  hint: string
+}
+
+export function fetchModelCapabilitySpecs(): Promise<ModelCapabilitySpec[]> {
+  return request('/api/v1/model-capability-specs')
+}
 export function createModelRoute(body: {
   capability: ModelCapability
   configId: number
@@ -1517,6 +1383,7 @@ export function createModelConfig(body: {
   modelName: string
   maxTokens?: number | null
   temperature?: number | null
+  params?: Record<string, unknown> | null
   enabled?: boolean
   makeDefaultRoute?: boolean
   routeKey?: string | null
@@ -1530,6 +1397,7 @@ export function updateModelConfig(id: number, body: {
   modelName?: string
   maxTokens?: number | null
   temperature?: number | null
+  params?: Record<string, unknown> | null
   enabled?: boolean
 }): Promise<AdminRow> {
   return request(`/api/v1/model-configs/${id}`, { method: 'PATCH', body })
@@ -1542,11 +1410,12 @@ export function updateModelQuota(id: number, body: { maxConcurrency?: number; da
   return request(`/api/v1/model-quotas/${id}`, { method: 'PATCH', body })
 }
 
-export function fetchConversations(page = 1, pageSize = 20): Promise<PageResult<AdminRow>> {
-  return request(`/api/v1/conversations?page=${page}&page_size=${pageSize}`)
+export function fetchConversations(page = 1, pageSize = 30): Promise<PageResult<ConversationSummaryDto>> {
+  return request<PageResult<ConversationSummaryDto>>(`/api/v1/conversations?page=${page}&page_size=${pageSize}`)
 }
-export function fetchConversation(id: string): Promise<AdminRow> { return request(`/api/v1/conversations/${encodeURIComponent(id)}`) }
-export function fetchConversationMessages(id: string, limit = 100): Promise<AdminRow[]> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/messages?limit=${limit}`) }
+export function fetchConversationMessages(id: string, limit = 100): Promise<ConversationMessageDto[]> {
+  return request<ConversationMessageDto[]>(`/api/v1/conversations/${encodeURIComponent(id)}/messages?limit=${limit}`)
+}
 
 /* ---- 历史会话留存（管理中心 · audit:read，跨用户只读） ---- */
 export interface AuditConversationQuery {
@@ -1603,29 +1472,6 @@ export function fetchConversationPolicySchema(): Promise<ConversationPolicySchem
   return request<ConversationPolicySchemaDto>(`/api/v1/assistant/conversation-policy/schema`, {
     raw: true,
   })
-}
-
-export function fetchConversationPolicy(id: string): Promise<ConversationPolicyViewDto> {
-  return request<ConversationPolicyViewDto>(
-    `/api/v1/conversations/${encodeURIComponent(id)}/policy`,
-    { raw: true },
-  )
-}
-
-export function updateConversationPolicy(
-  id: string,
-  body: {
-    memory_enabled?: boolean
-    long_term_memory_enabled?: boolean
-    short_term_window?: number
-    clear_keys?: string[]
-    expected_revision: number
-  },
-): Promise<ConversationPolicyViewDto> {
-  return request<ConversationPolicyViewDto>(
-    `/api/v1/conversations/${encodeURIComponent(id)}/policy`,
-    { method: 'PUT', body, raw: true, rawBody: true },
-  )
 }
 
 /* ---- M4-17 长期偏好 ---- */
@@ -1686,14 +1532,12 @@ export function fetchUsers(params: { keyword?: string; status?: string; orgId?: 
 export function createUser(body: { username: string; password: string; displayName?: string; orgId?: number | null; roleIds?: number[]; status?: string }): Promise<{ userId: number }> {
   return request('/api/v1/users', { method: 'POST', body })
 }
-export function fetchUser(id: number): Promise<AdminRow> { return request(`/api/v1/users/${id}`) }
 export function updateUser(id: number, body: { displayName?: string; orgId?: number | null; status?: string; password?: string; changeOrg?: boolean }): Promise<{ userId: number }> {
   return request(`/api/v1/users/${id}`, { method: 'PATCH', body })
 }
 export function deleteUser(id: number): Promise<{ userId: number }> {
   return request(`/api/v1/users/${id}`, { method: 'DELETE' })
 }
-export function fetchUserRoles(id: number): Promise<number[]> { return request(`/api/v1/users/${id}/roles`) }
 export function setUserRoles(id: number, roleIds: number[]): Promise<AdminRow> {
   return request(`/api/v1/users/${id}/roles`, { method: 'PUT', body: { roleIds } })
 }
@@ -1783,21 +1627,6 @@ export function updateMenu(id: number, body: { label?: string; sortOrder?: numbe
   return request(`/api/v1/menus/${id}`, { method: 'PATCH', body })
 }
 
-/* ---------- 工单目标（M4-06） ---------- */
-export function fetchTicketTargets(): Promise<TicketTargetDto[]> {
-  return request<TicketTargetDto[]>('/api/v1/ticket-targets')
-}
-
-export function createTicketTarget(body: TicketTargetBody): Promise<TicketTargetDto> {
-  return request<TicketTargetDto>('/api/v1/ticket-targets', { method: 'POST', body })
-}
-
-export function updateTicketTarget(
-  id: number, body: TicketTargetPatchBody,
-): Promise<TicketTargetDto> {
-  return request<TicketTargetDto>(`/api/v1/ticket-targets/${id}`, { method: 'PATCH', body })
-}
-
 /* ---------- 风险预测（M4-05） ---------- */
 export function fetchMetricDefinitions(enabled?: boolean): Promise<MetricDefinitionDto[]> {
   const q = enabled === undefined ? '' : `?enabled=${enabled}`
@@ -1840,27 +1669,3 @@ export function evaluateRiskForecasts(): Promise<RiskEvaluateResultDto> {
   return request<RiskEvaluateResultDto>('/api/v1/risk-forecasts/evaluate', { method: 'POST' })
 }
 
-/* ---------- SQL 模板（M2-AG-06） ---------- */
-export function fetchSqlTemplates(
-  page = 1, pageSize = 20, status?: string,
-): Promise<PageResult<SqlTemplateDto>> {
-  const q = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
-  if (status) q.set('status', status)
-  return request<PageResult<SqlTemplateDto>>(`/api/v1/sql-templates?${q.toString()}`)
-}
-
-export function createSqlTemplate(body: SqlTemplateBody): Promise<SqlTemplateDto> {
-  return request<SqlTemplateDto>('/api/v1/sql-templates', { method: 'POST', body })
-}
-
-export function updateSqlTemplate(
-  code: string, body: SqlTemplatePatchBody,
-): Promise<SqlTemplateDto> {
-  return request<SqlTemplateDto>(`/api/v1/sql-templates/${encodeURIComponent(code)}`, {
-    method: 'PATCH', body,
-  })
-}
-
-export function deleteSqlTemplate(code: string): Promise<{ deleted: string }> {
-  return request(`/api/v1/sql-templates/${encodeURIComponent(code)}`, { method: 'DELETE' })
-}

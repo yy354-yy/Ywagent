@@ -84,7 +84,7 @@ def import_yaml(
     body: ImportYamlIn,
     user: Any = Depends(require_permission("topology:publish")),
 ) -> dict:
-    """导入资产与 DEPENDS_ON 等关系 → 构建 → 校验 →（可选）发布激活。"""
+    """导入对象与 DEPENDS_ON 等关系 → 构建 → 校验 →（可选）发布激活。"""
     result = TopologyService().import_assets_yaml(
         body.yaml, publish=body.publish,
         operator=_operator(user),
@@ -97,7 +97,7 @@ def preview_yaml(
     body: PreviewYamlIn,
     user: Any = Depends(require_permission("topology:build")),
 ) -> dict:
-    """五 Tab 预览：数据预览/资产匹配/关系预览（只读，不写库不写图）。"""
+    """五 Tab 预览：数据预览/节点对象/关系预览（只读，不写库不写图）。"""
     return {"data": TopologyService().preview_yaml(body.yaml, operator=_operator(user))}
 
 

@@ -1,5 +1,5 @@
 ﻿<script setup lang="ts">
-/* BaseCheckList：配置页通用复选列表（知识库 / 资产等），支持本地搜索与禁用项。
+/* BaseCheckList：配置页通用复选列表（知识库 / 对象等），支持本地搜索与禁用项。
  * 只负责“选哪些”，不关心远端分页；选项由调用方按需拉取。 */
 import { computed, ref } from 'vue'
 
@@ -115,8 +115,18 @@ function toggle(id: number): void {
   cursor: pointer;
 }
 .check-item.on {
-  border-color: var(--brand, #2563eb);
-  background: var(--brand-weak, #eff6ff);
+  border-color: var(--acc, #91a8cc);
+  background: var(--acc-12, rgba(145, 168, 204, 0.14));
+}
+.check-item.on .check-label {
+  color: var(--txt, #e9ecf2);
+  font-weight: 600;
+}
+.check-item input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  accent-color: var(--acc, #91a8cc);
 }
 .check-item.off {
   opacity: 0.55;

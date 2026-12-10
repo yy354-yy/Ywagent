@@ -5,7 +5,7 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
-import StatusTag from '@/components/ui/StatusTag.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import {
   fetchMenuCatalog,
@@ -19,6 +19,7 @@ const toast = useToastStore()
 const rows = ref<AdminRow[]>([])
 const catalog = ref<AdminRow[]>([])
 const loading = ref(false)
+const toggling = ref('')
 const error = ref('')
 
 const groupNames: Record<string, string> = {
@@ -107,16 +108,20 @@ async function save(): Promise<void> {
   }
 }
 
-async function toggleVisible(row: AdminRow): Promise<void> {
+async function toggleVisible(row: AdminRow, next = !row.visible): Promise<void> {
+  const key = `menu:${String(row.menuId)}`
+  toggling.value = key
   try {
     await updateMenu(Number(row.menuId), {
-      visible: !row.visible,
+      visible: next,
       expectedRevision: Number(row.revision ?? 1),
     })
-    toast.success(`「${row.label}」已${row.visible ? '隐藏' : '显示'}`)
+    toast.success(`「${row.label}」已${next ? '显示' : '隐藏'}`)
     await load()
   } catch (e) {
     toast.error(message(e, '切换失败'))
+  } finally {
+    if (toggling.value === key) toggling.value = ''
   }
 }
 </script>
@@ -127,8 +132,7 @@ async function toggleVisible(row: AdminRow): Promise<void> {
       <div>
         <p class="page-kicker">系统配置 · 导航注册</p>
         <h1 class="page-title">菜单管理</h1>
-        <p class="page-desc">菜单来自代码注册；此处调整显示顺序、可见性与进入所需权限码。</p>
-      </div>
+              </div>
       <div class="head-actions">
         <BaseButton @click="load">刷新</BaseButton>
       </div>
@@ -142,8 +146,17 @@ async function toggleVisible(row: AdminRow): Promise<void> {
     <ErrorState v-if="error" :text="error" @retry="load" />
     <BaseTable v-else :columns="columns" :rows="sorted" :loading="loading" row-key="menuId">
       <template #cell-groupCode="{ value }">{{ groupNames[String(value)] ?? value }}</template>
-      <template #cell-visible="{ value }">
-        <StatusTag :tone="value ? 'ok' : 'neutral'" :text="value ? '可见' : '隐藏'" />
+      <template #cell-visible="{ row }">
+        <span class="toggle-cell" :class="{ 'is-off': !(row as AdminRow).visible }">
+          <BaseSwitch
+            size="sm"
+            :model-value="Boolean((row as AdminRow).visible)"
+            :loading="toggling === `menu:${String((row as AdminRow).menuId)}`"
+            :label="`菜单 ${String((row as AdminRow).label ?? '')} 显示状态`"
+            @change="(v: boolean) => toggleVisible(row as AdminRow, v)"
+          />
+          <span>{{ (row as AdminRow).visible ? '可见' : '隐藏' }}</span>
+        </span>
       </template>
       <template #cell-requiredPermission="{ value }">
         <code v-if="value">{{ value }}</code><span v-else class="muted">登录即可见</span>
@@ -151,7 +164,6 @@ async function toggleVisible(row: AdminRow): Promise<void> {
       <template #cell-actions="{ row }">
         <span class="ops">
           <BaseButton @click.stop="beginEdit(row as AdminRow)">编辑</BaseButton>
-          <BaseButton @click.stop="toggleVisible(row as AdminRow)">{{ (row as AdminRow).visible ? '隐藏' : '显示' }}</BaseButton>
         </span>
       </template>
     </BaseTable>
@@ -176,10 +188,15 @@ async function toggleVisible(row: AdminRow): Promise<void> {
               </option>
             </select>
           </label>
-          <label class="check">
-            <input v-model="form.visible" type="checkbox" />
-            <span>在侧边栏显示</span>
-          </label>
+          <div class="switch-field">
+            <span>侧边栏</span>
+            <BaseSwitch
+              :model-value="form.visible"
+              label="在侧边栏显示"
+              @change="(v: boolean) => (form.visible = v)"
+            />
+            <em>{{ form.visible ? '显示' : '隐藏' }}</em>
+          </div>
         </section>
         <p class="hint">路由与图标由代码注册，不能在此修改。用户权限变化后刷新页面即可看到最新导航。</p>
       </div>
@@ -226,11 +243,12 @@ async function toggleVisible(row: AdminRow): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 13px 14px;
-  border-radius: 13px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.022);
+  padding: 0 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
 }
+.form-sec:last-of-type { padding-bottom: 0; border-bottom: 0; }
 .fs-title { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--txt-3); }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .select-field { display: flex; flex-direction: column; gap: 5px; }

@@ -1,7 +1,7 @@
 """知识集 CRUD 与成员管理（金仓实库；前缀 TESTKSC / 操作者 pytest-ksc）。
 
 覆盖：新建/重名 409/检索策略白名单校验、列表与详情、CAS 更新、成员挂载幂等、
-移除只置 REMOVED、删除护栏（有 ACTIVE 成员 / 被助手或 Wiki 源引用）、删除成功、
+移除只置 REMOVED、删除护栏（有 ACTIVE 成员 / 被智能体引用）、删除成功、
 策略字段目录、未授权 401。
 """
 
@@ -214,7 +214,6 @@ def test_deprecated_documents_do_not_block_delete(client, sessionmaker_):
 
 def test_reference_guards(client, sessionmaker_):
     from backend.core.modules.assistant.models import AssistantConfig
-    from backend.core.modules.knowledge.models import KnowledgeWikiSource
 
     api = client
     ks = _mk_set(api)
@@ -239,18 +238,6 @@ def test_reference_guards(client, sessionmaker_):
 
     with sessionmaker_() as db:
         db.query(AssistantConfig).filter(AssistantConfig.created_by == OPERATOR).delete()
-        src = KnowledgeWikiSource(
-            public_id=new_public_id(), name=f"TESTKSC-wiki-{_sfx()}",
-            base_url="https://wiki.example.invalid", space_key="OPS",
-            knowledge_set_ids=[ks["ks_id"]], cursor_json={}, status="ACTIVE",
-            created_by=OPERATOR, updated_by=OPERATOR,
-        )
-        db.add(src)
-        db.commit()
-
-    blocked_wiki = api.delete(f"/api/v1/knowledge/sets/{ks['ks_id']}", headers=_hdr())
-    assert blocked_wiki.status_code == 409
-    assert blocked_wiki.json()["details"]["reason"] == "referenced_by_wiki_source"
 
 
 def test_policy_fields_catalog(client):

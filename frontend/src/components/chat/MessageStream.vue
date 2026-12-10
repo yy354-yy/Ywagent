@@ -122,8 +122,14 @@ const SUGGESTIONS = [
   padding: 26px 26px 150px;
   overscroll-behavior: contain;
 }
+/* 空态：欢迎区与输入岛组成一条居中竖列（输入岛在 ChatView 中紧随其后）。
+ * margin-top:auto 与输入岛的 margin-bottom:auto 平分剩余空间，
+ * 因此欢迎区多高都不会被输入岛压住。 */
 .stream.is-empty {
-  padding-bottom: 8px;
+  flex: 0 1 auto;
+  margin-top: auto;
+  padding: 18px 26px 8px;
+  overflow: visible;
 }
 .stream-body {
   display: flex;
@@ -135,8 +141,9 @@ const SUGGESTIONS = [
   margin: 0 auto;
 }
 .stream-body.is-empty {
+  min-height: 0;
   justify-content: flex-start;
-  padding-top: clamp(8px, 3vh, 40px);
+  padding-top: 0;
 }
 .stream-body.is-empty .empty {
   margin: 0 auto;
@@ -298,11 +305,14 @@ const SUGGESTIONS = [
   .stream {
     padding: 18px 14px 6px;
   }
+  .stream.is-empty {
+    padding: 14px 14px 8px;
+  }
   .empty-title {
     font-size: 25px;
   }
 }
-@media (max-height: 800px) {
+@media (max-height: 600px) {
   .suggest {
     display: none;
   }

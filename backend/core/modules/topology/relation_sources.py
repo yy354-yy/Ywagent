@@ -15,7 +15,6 @@ from typing import Any
 from sqlalchemy import func, select
 
 from backend.core.infrastructure.neo4j.adapter import NODE_LABELS, RELATION_TYPES
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.audit.service import record
 from backend.core.modules.datasource.service import (
     DataSourceService,
@@ -29,6 +28,7 @@ from backend.core.modules.topology.models import GraphRelationSource
 from backend.core.modules.topology.service import TopologyService
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
+from backend.shared.identity.object_key import object_id
 from backend.shared.persistence.base import (
     current_session,
     guarded_update,
@@ -401,21 +401,16 @@ class GraphRelationSourceService:
         self._ensure_datasource_usable(ds)
         columns, rows, truncated = _fetch_rows(ds, row.config_json or {})
         spec = build_graph_spec(rows, row.mapping_json or {})
-        asset_service = AssetService()
         assets_view: list[dict[str, Any]] = []
         for item in spec["assets"]:
-            existing = asset_service.find_asset(
-                str(item["source_type"]), str(item["external_key"]),
-                environment=str(item["environment"]))
             assets_view.append({
                 **item,
-                "matched": existing is not None,
-                "asset_id": int(existing["asset_id"]) if existing else None,
-                "action": "REUSE" if existing else "NEW",
+                # M4-56：资产表下线，节点主键=外部标识稳定哈希
+                "object_id": object_id(
+                    str(item["external_key"]),
+                    source_type=str(item.get("source_type") or "")),
             })
         summary = dict(spec["summary"])
-        summary["matched_count"] = sum(1 for a in assets_view if a["matched"])
-        summary["new_count"] = len(assets_view) - summary["matched_count"]
         issues = list(spec["issues"])
         if truncated:
             # 只读了前 limit 行：图谱边可能不完整，必须显式提示（不静默截断）

@@ -52,7 +52,6 @@ TOOL_WHITELIST: tuple[str, ...] = (
     "datasource.list_tables",
     "datasource.list_columns",
     "datasource.query",
-    "ticket.search",
     "knowledge.search",
 )
 
@@ -60,7 +59,7 @@ TOOL_WHITELIST: tuple[str, ...] = (
 TOOL_PARAM_HINTS: dict[str, str] = {
     "metric.query": "req: {metric_id 或 metric_name, start/end 或 window}（指标查询参数对象）",
     "graph.query": ('template_id + params，例如 {"template_id": "impact_downstream", '
-                    '"params": {"asset_id": 123}}（asset_id 为平台资产数字 ID）；'
+                    '"params": {"asset_id": 123}}（asset_id 为对象标识数字 ID，由外部键哈希得到）；'
                     "template_id ∈ deps_reverse(谁依赖我)/impact_downstream(我挂了影响谁)/"
                     "path_between(两点路径)/neighbors(邻居)"),
     "datasource.list_tables": ('{"datasource_id"?: 数字，可省略}——列出管理员已开放自主查询的'
@@ -69,9 +68,7 @@ TOOL_PARAM_HINTS: dict[str, str] = {
                                 "——查看某张表的字段名/类型/注释，写查询前先看字段"),
     "datasource.query": ('{"sql": "单条 SELECT 语句", "datasource_id"?: 数字}——执行只读查询，'
                          "禁止写操作/多语句/系统表；结果有行数与超时上限"),
-    "ticket.search": "q: {text, status?, ...}（工单检索条件对象）",
-    "knowledge.search": "query: 检索词字符串",
-}
+    "knowledge.search": "query: 检索词字符串",}
 
 # 决策动作 → 运行期能力落点（runtime._decide_phase 消费；回归测试断言依据）
 ACTION_TO_CAPABILITY: dict[str, str] = {
@@ -213,10 +210,6 @@ def validate_continuation(obj: Any, *, action: str, assistant: dict[str, Any] | 
         out["plan"] = plan
     return out
 
-
-def parse_json_object(text: str) -> dict[str, Any]:
-    """同 parse_decision_text 的别名语义：从模型输出提取 JSON 对象。"""
-    return parse_decision_text(text)
 
 DECISION_SCHEMA_DOC = """{
   "action": "DIRECT_ANSWER|KNOWLEDGE_RETRIEVAL|CONTEXT_REUSE|TOOL_QUERY|RCA|GENERATION|CLARIFY|CONTROLLED_OPERATION",
@@ -408,7 +401,7 @@ def build_decision_messages(
             f"本次动作已由系统判定为 {forced_action}（用户引用了具体事件）。"
             "请输出该动作的 JSON：action 必须为 RCA；"
             "并给出 plan（2~6 步取证计划，工具限 knowledge.search/graph.query/"
-            "ticket.search，事件事实卡已由系统装载，无需查询事件本身）。")
+            "datasource.query，事件事实卡已由系统装载，无需查询事件本身）。")
     return [
         {"role": "system", "content": "\n".join(system)},
         {"role": "user", "content": message_text[:2000]},
@@ -455,10 +448,7 @@ async def decide(
             fallback["plan"] = validate_plan(
                 [{"tool": "knowledge.search",
                   "params": {"query": message_text[:120]},
-                  "why": "检索处置手册与历史案例"},
-                 {"tool": "ticket.search",
-                  "params": {"q": {"text": message_text[:80]}},
-                  "why": "查同域历史工单"}],
+                  "why": "检索处置手册与历史案例"}],
                 action="RCA", assistant=assistant)
         except ApiError:
             fallback.pop("plan", None)
@@ -493,16 +483,13 @@ async def decide(
                 parse_decision_text(raw2), enabled_tools=assistant.get("tool_enabled"))
         if forced_rca:
             # 事件引用是明确对象：动作强制 RCA。模型给出计划则保留；
-            # 无计划/计划非法 → 确定性默认计划（知识 + 工单），保证取证不单薄。
+            # 无计划/计划非法 → 确定性默认计划（知识检索），保证取证不单薄。
             try:
                 decision["plan"] = validate_plan(
                     decision.get("plan") or
                     [{"tool": "knowledge.search",
                       "params": {"query": message_text[:120]},
-                      "why": "检索处置手册与历史案例"},
-                     {"tool": "ticket.search",
-                      "params": {"q": {"text": message_text[:80]}},
-                      "why": "查同域历史工单"}],
+                      "why": "检索处置手册与历史案例"}],
                     action="RCA", assistant=assistant)
             except ApiError:
                 decision["plan"] = validate_plan(

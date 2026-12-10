@@ -1,8 +1,9 @@
-"""M3-05 配置拆六类对象发布页（连真金仓；前缀 TESTCFG）。
+"""M3-05 配置拆对象发布页（连真金仓；前缀 TESTCFG）。
 
-覆盖：资产范围/工具集 CRUD 与名称唯一冲突、CAS（COMMON-1409）、
+覆盖：工具集 CRUD 与名称唯一冲突、CAS（COMMON-1409）、
 引用缺失或停用 → REL-1001、发布快照冻结被引用对象内容、历史版本列表与
-回滚指针切回旧版本、REST 全链路、迁移结构（asset_scope/tool_set/三列）。
+回滚指针切回旧版本、REST 全链路、迁移结构（tool_set + 三列，asset_scope 已随
+M4-52 移除）。
 """
 
 from __future__ import annotations
@@ -42,12 +43,6 @@ def _suffix() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def _mk_scope(**kw) -> dict:
-    name = kw.pop("name", f"TESTCFG-scope-{_suffix()}")
-    return _run(lambda: AssistantService().create_asset_scope(
-        name=name, operator=OPERATOR, **kw))
-
-
 def _mk_tool_set(**kw) -> dict:
     name = kw.pop("name", f"TESTCFG-tools-{_suffix()}")
     return _run(lambda: AssistantService().create_tool_set(
@@ -63,7 +58,7 @@ def _mk_rule_set(session) -> int:
 
 def _save(**kw) -> dict:
     kw.setdefault("name", f"TESTCFG-{_suffix()}")
-    kw.setdefault("capability_routes", {"QA": "ROUTE_QA"})
+    kw.setdefault("capability_routes", {})   # 空 = 平台默认路由（不依赖库内 MODEL_ROUTE）
     kw.setdefault("knowledge_set_ids", [])
     kw.setdefault("tool_enabled", {"knowledge.search": True})
     return _run(lambda: AssistantService().save_draft(
@@ -75,19 +70,12 @@ def _publish(config_id: int) -> dict:
         config_id, operator=OPERATOR))
 
 
-# ---- 1. 资产范围 / 工具集 CRUD 与名称唯一 --------------------------------------
-def test_asset_scope_and_tool_set_crud():
-    scope = _mk_scope(business="订单中心", environments=["prod", "prod", "uat"],
-                      asset_ids=[3, 1, 3])
-    assert scope["status"] == "ACTIVE" and scope["revision"] == 1
-    assert scope["environments"] == ["prod", "uat"]      # 去重 + 排序
-    assert scope["asset_ids"] == [1, 3]
-
-    name = scope["name"]
-    with pytest.raises(ApiError) as dup:
-        _run(lambda: AssistantService().create_asset_scope(
-            name=name, operator=OPERATOR))
-    assert dup.value.code == "COMMON-0409"
+# ---- 1. 工具集 CRUD 与名称唯一 ------------------------------------------------
+def test_tool_set_crud():
+    with pytest.raises(ApiError) as blank:
+        _run(lambda: AssistantService().create_tool_set(
+            name="   ", operator=OPERATOR))
+    assert blank.value.code == "COMMON-0422"
 
     tools = _mk_tool_set(tools=["knowledge.search", "knowledge.search", "metric.query"])
     assert tools["tools"] == ["knowledge.search", "metric.query"]
@@ -96,40 +84,11 @@ def test_asset_scope_and_tool_set_crud():
             name=tools["name"], operator=OPERATOR))
     assert dup_tool.value.code == "COMMON-0409"
 
-    with pytest.raises(ApiError) as blank:
-        _run(lambda: AssistantService().create_asset_scope(
-            name="   ", operator=OPERATOR))
-    assert blank.value.code == "COMMON-0422"
-
-    listed = _run(lambda: AssistantService().list_asset_scopes())
-    assert any(row["scope_id"] == scope["scope_id"] for row in listed)
     listed_tools = _run(lambda: AssistantService().list_tool_sets())
     assert any(row["tool_set_id"] == tools["tool_set_id"] for row in listed_tools)
 
 
 def test_update_uses_expected_revision_cas():
-    scope = _mk_scope()
-    updated = _run(lambda: AssistantService().update_asset_scope(
-        scope["scope_id"], {"business": "支付中心"},
-        expected_revision=scope["revision"], operator=OPERATOR))
-    assert updated["business"] == "支付中心" and updated["revision"] == 2
-
-    with pytest.raises(ApiError) as conflict:
-        _run(lambda: AssistantService().update_asset_scope(
-            scope["scope_id"], {"business": "账务中心"},
-            expected_revision=1, operator=OPERATOR))
-    assert conflict.value.code == "COMMON-1409"
-
-    disabled = _run(lambda: AssistantService().update_asset_scope(
-        scope["scope_id"], {"status": "DISABLED"},
-        expected_revision=2, operator=OPERATOR))
-    assert disabled["status"] == "DISABLED" and disabled["revision"] == 3
-
-    with pytest.raises(ApiError) as bad_status:
-        _run(lambda: AssistantService().update_asset_scope(
-            scope["scope_id"], {"status": "GONE"}, operator=OPERATOR))
-    assert bad_status.value.code == "COMMON-0422"
-
     tool = _mk_tool_set()
     tool2 = _run(lambda: AssistantService().update_tool_set(
         tool["tool_set_id"], {"tools": ["runbook.exec"]},
@@ -141,35 +100,36 @@ def test_update_uses_expected_revision_cas():
             expected_revision=1, operator=OPERATOR))
     assert tool_conflict.value.code == "COMMON-1409"
 
+    with pytest.raises(ApiError) as bad_status:
+        _run(lambda: AssistantService().update_tool_set(
+            tool["tool_set_id"], {"status": "GONE"}, operator=OPERATOR))
+    assert bad_status.value.code == "COMMON-0422"
+
+    disabled = _run(lambda: AssistantService().update_tool_set(
+        tool["tool_set_id"], {"status": "DISABLED"},
+        expected_revision=2, operator=OPERATOR))
+    assert disabled["status"] == "DISABLED" and disabled["revision"] == 3
+
 
 # ---- 2. 引用校验（REL-1001）---------------------------------------------------
 def test_save_draft_rejects_missing_or_disabled_references(sessionmaker_):
     with sessionmaker_() as db:
         rule_set_id = _mk_rule_set(db)
         db.commit()
-    scope = _mk_scope()
     tools = _mk_tool_set()
 
-    ok = _save(asset_scope_id=scope["scope_id"], rule_set_id=rule_set_id,
-               tool_set_id=tools["tool_set_id"])
-    assert ok["asset_scope_id"] == scope["scope_id"]
+    ok = _save(rule_set_id=rule_set_id, tool_set_id=tools["tool_set_id"])
     assert ok["rule_set_id"] == rule_set_id
     assert ok["tool_set_id"] == tools["tool_set_id"]
 
     with pytest.raises(ApiError) as missing:
-        _save(asset_scope_id=2_000_000_000)
+        _save(tool_set_id=2_000_000_000)
     assert missing.value.code == "REL-1001"
-    assert missing.value.details["missing"] == ["asset_scope:2000000000"]
+    assert missing.value.details["missing"] == ["tool_set:2000000000"]
 
     with pytest.raises(ApiError) as missing_rule:
         _save(rule_set_id=2_000_000_001)
     assert missing_rule.value.code == "REL-1001"
-
-    _run(lambda: AssistantService().update_asset_scope(
-        scope["scope_id"], {"status": "DISABLED"}, operator=OPERATOR))
-    with pytest.raises(ApiError) as disabled:
-        _save(asset_scope_id=scope["scope_id"])
-    assert disabled.value.code == "REL-1001"
 
     # 已保存配置的引用在发布时也会复检
     config = _save(tool_set_id=tools["tool_set_id"])
@@ -185,30 +145,22 @@ def test_publish_snapshot_freezes_referenced_objects(sessionmaker_):
     with sessionmaker_() as db:
         rule_set_id = _mk_rule_set(db)
         db.commit()
-    scope = _mk_scope(business="订单中心", environments=["prod"], asset_ids=[7])
     tools = _mk_tool_set(tools=["knowledge.search"])
-    config = _save(asset_scope_id=scope["scope_id"], rule_set_id=rule_set_id,
-                   tool_set_id=tools["tool_set_id"])
+    config = _save(rule_set_id=rule_set_id, tool_set_id=tools["tool_set_id"])
     published = _publish(config["config_id"])
     release_id = published["release"]["release_id"]
     assert published["status"] == "PUBLISHED"
 
     snapshot = _run(lambda: ReleaseService().get_release(release_id))["snapshot_json"]
-    assert snapshot["asset_scope"]["name"] == scope["name"]
-    assert snapshot["asset_scope"]["environments"] == ["prod"]
     assert snapshot["tool_set"]["tools"] == ["knowledge.search"]
     assert snapshot["rule_set"]["rule_set_id"] == rule_set_id
     assert snapshot["knowledge_set_ids"] == []
+    assert "asset_scope" not in snapshot
 
     # 引用对象后续改动不影响已发布快照
-    _run(lambda: AssistantService().update_asset_scope(
-        scope["scope_id"], {"name": f"TESTCFG-renamed-{_suffix()}",
-                               "asset_ids": [9]}, operator=OPERATOR))
     _run(lambda: AssistantService().update_tool_set(
         tools["tool_set_id"], {"tools": ["runbook.exec"]}, operator=OPERATOR))
     frozen = _run(lambda: ReleaseService().get_release(release_id))["snapshot_json"]
-    assert frozen["asset_scope"]["name"] == scope["name"]
-    assert frozen["asset_scope"]["asset_ids"] == [7]
     assert frozen["tool_set"]["tools"] == ["knowledge.search"]
 
 
@@ -217,7 +169,7 @@ def test_list_releases_and_rollback_switch_pointer():
     config = _save()
     first = _publish(config["config_id"])["release"]
     second_version = _run(lambda: AssistantService().save_draft(
-        name=config["name"], capability_routes={"RCA": "ROUTE_RCA"},
+        name=config["name"], capability_routes={},
         knowledge_set_ids=[], tool_enabled={},
         config_id=config["config_id"], operator=OPERATOR))
     assert second_version["revision"] >= 2
@@ -305,13 +257,6 @@ def test_config_objects_rest_endpoints(sessionmaker_):
     api = _api_client()
     try:
         hdr = {"Authorization": f"Bearer {_admin_token()}"}
-        scope = api.post("/api/v1/assistant/asset-scopes", headers=hdr, json={
-            "name": f"TESTCFG-rest-scope-{_suffix()}", "business": "订单中心",
-            "environments": ["prod"], "asset_ids": [11],
-        })
-        assert scope.status_code == 200, scope.text
-        scope_id = scope.json()["data"]["scope_id"]
-
         tools = api.post("/api/v1/assistant/tool-sets", headers=hdr, json={
             "name": f"TESTCFG-rest-tools-{_suffix()}",
             "tools": ["knowledge.search"],
@@ -319,30 +264,36 @@ def test_config_objects_rest_endpoints(sessionmaker_):
         assert tools.status_code == 200, tools.text
         tool_set_id = tools.json()["data"]["tool_set_id"]
 
-        dup = api.post("/api/v1/assistant/asset-scopes", headers=hdr, json={
-            "name": scope.json()["data"]["name"]})
+        dup = api.post("/api/v1/assistant/tool-sets", headers=hdr, json={
+            "name": tools.json()["data"]["name"]})
         assert dup.status_code == 409 and dup.json()["code"] == "COMMON-0409"
 
-        patched = api.put(f"/api/v1/assistant/asset-scopes/{scope_id}", headers=hdr,
-                          json={"business": "支付中心", "expected_revision": 1})
+        patched = api.put(f"/api/v1/assistant/tool-sets/{tool_set_id}", headers=hdr,
+                          json={"tools": ["knowledge.search", "metric.query"],
+                                "expected_revision": 1})
         assert patched.status_code == 200
-        assert patched.json()["data"]["business"] == "支付中心"
-        stale = api.put(f"/api/v1/assistant/asset-scopes/{scope_id}", headers=hdr,
-                        json={"business": "账务中心", "expected_revision": 1})
+        assert len(patched.json()["data"]["tools"]) == 2
+        stale = api.put(f"/api/v1/assistant/tool-sets/{tool_set_id}", headers=hdr,
+                        json={"tools": [], "expected_revision": 1})
         assert stale.status_code == 409 and stale.json()["code"] == "COMMON-1409"
 
+        # 资产范围接口已随 M4-52 移除
+        gone = api.get("/api/v1/assistant/asset-scopes", headers=hdr)
+        assert gone.status_code == 404
+
         saved = api.put("/api/v1/assistant/config", headers=hdr, json={
-            "name": f"TESTCFG-rest-{_suffix()}", "capability_routes": {"QA": "ROUTE_QA"},
+            "name": f"TESTCFG-rest-{_suffix()}", "capability_routes": {},
             "knowledge_set_ids": [], "tool_enabled": {},
-            "asset_scope_id": scope_id, "rule_set_id": rule_set_id,
+            "rule_set_id": rule_set_id,
             "tool_set_id": tool_set_id,
         })
         assert saved.status_code == 200, saved.text
         config_id = saved.json()["data"]["config_id"]
-        assert saved.json()["data"]["asset_scope_id"] == scope_id
+        assert saved.json()["data"]["tool_set_id"] == tool_set_id
+        assert "asset_scope_id" not in saved.json()["data"]
 
         invalid = api.put("/api/v1/assistant/config", headers=hdr, json={
-            "name": f"TESTCFG-rest-{_suffix()}", "asset_scope_id": 2_000_000_000})
+            "name": f"TESTCFG-rest-{_suffix()}", "tool_set_id": 2_000_000_000})
         assert invalid.status_code == 422 and invalid.json()["code"] == "REL-1001"
 
         configs = api.get("/api/v1/assistant/configs", headers=hdr)
@@ -357,7 +308,7 @@ def test_config_objects_rest_endpoints(sessionmaker_):
         # 改配置再发布第二版
         again = api.put("/api/v1/assistant/config", headers=hdr, json={
             "name": saved.json()["data"]["name"],
-            "capability_routes": {"RCA": "ROUTE_RCA"},
+            "capability_routes": {},
             "knowledge_set_ids": [], "tool_enabled": {},
             "config_id": config_id,
         })
@@ -390,16 +341,14 @@ def test_config_objects_rest_endpoints(sessionmaker_):
 # ---- 6. 迁移结构 --------------------------------------------------------------
 def test_config_objects_migration_structure(kingbase_engine):
     insp = inspect(kingbase_engine)
-    scope_cols = {c["name"] for c in insp.get_columns("asset_scope")}
-    assert {"scope_id", "public_id", "name", "business", "environments_json",
-            "asset_ids_json", "status", "revision"} <= scope_cols
+    tables = set(insp.get_table_names())
+    # M4-52：资产范围表与 assistant_config.asset_scope_id 已移除
+    assert "asset_scope" not in tables
     tool_cols = {c["name"] for c in insp.get_columns("tool_set")}
     assert {"tool_set_id", "public_id", "name", "tools_json", "status",
             "revision"} <= tool_cols
     cfg_cols = {c["name"] for c in insp.get_columns("assistant_config")}
-    assert {"asset_scope_id", "rule_set_id", "tool_set_id"} <= cfg_cols
-    uniques = {u["name"] for u in insp.get_unique_constraints("asset_scope")}
-    assert "uq_asset_scope_name" in uniques or any(
-        "name" in (u.get("column_names") or []) for u in insp.get_unique_constraints("asset_scope"))
+    assert {"rule_set_id", "tool_set_id"} <= cfg_cols
+    assert "asset_scope_id" not in cfg_cols
     assert all(c["nullable"] for c in insp.get_columns("assistant_config")
-               if c["name"] in ("asset_scope_id", "rule_set_id", "tool_set_id"))
+               if c["name"] in ("rule_set_id", "tool_set_id"))

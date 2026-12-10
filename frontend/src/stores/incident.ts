@@ -6,12 +6,13 @@ import type {
   IncidentRecordDto,
   PageResult,
   ReviewSubmitBody,
-  TicketRow,
+  DispositionRow,
   TimelineEntry,
 } from '@/api/types'
 import { mockIncidentDetail } from '@/api/mock'
 import { mockIncidentList, mockIncidentRecord } from '@/api/mock'
 import { ApiClientError } from '@/api/client'
+import { INCIDENT_EPISODE_STATUS_LABELS, labelOf } from '@/utils/labels'
 import { fetchIncident, fetchIncidents, submitReview as apiSubmitReview } from '@/api/endpoints'
 
 const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true'
@@ -24,8 +25,8 @@ function severityTone(s: string): 'critical' | 'warning' | 'ok' | 'neutral' {
 }
 
 function statusTone(s: string): 'ok' | 'warn' | 'sev' | 'na' {
-  if (['CLOSED', 'AUTO_CLOSED', 'DONE', 'CONFIRMED_RECOVERY', 'MATCHED', 'SUCCESS'].includes(s)) return 'ok'
-  if (['RECOVERING', 'PROCESSING', 'PENDING', 'EXTERNAL_OPEN', 'RUNNING'].includes(s)) return 'warn'
+  if (['CLOSED', 'RECOVERED', 'AUTO_CLOSED', 'DONE', 'CONFIRMED_RECOVERY', 'MATCHED', 'SUCCESS'].includes(s)) return 'ok'
+  if (['ACTIVE', 'RECOVERING', 'PROCESSING', 'PENDING', 'EXTERNAL_OPEN', 'RUNNING'].includes(s)) return 'warn'
   if (['FAILED', 'MISMATCH'].includes(s)) return 'sev'
   return 'na'
 }
@@ -41,8 +42,8 @@ function recordToDetail(dto: IncidentRecordDto): IncidentDetail {
     const note = ep.note ?? ep.alertType ?? ''
     timeline.push({
       time: started ? started.slice(11) || started : '—',
-      text: `发作 ${no}`,
-      sub: `${note} · 状态 ${ep.status}`,
+      text: `告警发作 ${no}`,
+      sub: `${note || '告警'} · ${labelOf(INCIDENT_EPISODE_STATUS_LABELS, ep.status)}`,
       state: ep.status === 'RECOVERING' ? 'run' : 'warn',
     })
     if (ended) {
@@ -65,7 +66,13 @@ function recordToDetail(dto: IncidentRecordDto): IncidentDetail {
   }
   timeline.sort((a, b) => a.time.localeCompare(b.time))
 
-  const tickets: TicketRow[] = [] // 工单表由 tickets store / 后续接口填充
+  const dispositions: DispositionRow[] = (dto.dispositions ?? []).map((d) => ({
+    type: d.type,
+    ruleCode: d.ruleCode ?? null,
+    status: d.status ?? 'UNKNOWN',
+    reason: d.reason ?? null,
+    channels: d.channels ?? null,
+  }))
   const latestReview = reviews[reviews.length - 1]
   const scope = [dto.business, dto.environment].filter((x): x is string => Boolean(x)).join(' / ')
   return {
@@ -79,14 +86,14 @@ function recordToDetail(dto: IncidentRecordDto): IncidentDetail {
     triggeredAt: dto.occurredAt ?? dto.firstAlertAt ?? '—',
     timeline,
     rca: {
-      conclusion: latestReview?.actualRootCause ?? '待复核确认',
-      verdict: latestReview?.actualRootCause ?? '待复核确认',
-      evidenceLevel: '待分析事实卡补齐',
+      conclusion: latestReview?.actualRootCause ?? '尚未生成根因分析。你可以直接完成人工复核，把实际根因、依据和处置结果记录下来。',
+      verdict: latestReview?.actualRootCause ?? '尚无根因结论',
+      evidenceLevel: latestReview ? '人工复核' : '未分析',
       items: [],
       rule: '—',
-      analysisRun: '—',
+      analysisRun: latestReview ? `复核 ${latestReview.reviewer}` : '',
     },
-    tickets,
+    dispositions,
     episodes: episodes.map((ep) => {
       const ended = ep.endedAt ?? ep.recoveredAt ?? null
       return {
@@ -102,7 +109,7 @@ function recordToDetail(dto: IncidentRecordDto): IncidentDetail {
     reviewNote: latestReview
       ? `最近复核（${latestReview.reviewer} · ${latestReview.createdAt ?? '—'}）：${latestReview.basis ?? '—'}；处置：${latestReview.disposalResult ?? '—'}`
       : '尚无人工复核记录，请在确认恢复前完成复核。',
-    auditNote: '全部时间线与工单动作均已记录操作人与时间戳，对账以外部系统回执为准。',
+    auditNote: '全部时间线与处置动作均已记录操作人与时间戳；对外通知以渠道回执为准。',
   }
 }
 

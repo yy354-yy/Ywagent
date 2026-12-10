@@ -29,12 +29,6 @@ class PermSnapshot:
     roles: tuple[str, ...] = ()
 
 
-def set_broadcast_hook(fn: "callable[[str], None] | None") -> None:
-    """注册失效广播钩子（Redis pub/sub 接入点；M0 进程内直接失效）。"""
-    global _broadcast_hook
-    _broadcast_hook = fn
-
-
 def get(user_id: int) -> PermSnapshot | None:
     """取未过期快照；无/过期返回 None（调用方走权威查询）。"""
     now = time.monotonic()

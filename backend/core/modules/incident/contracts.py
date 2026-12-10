@@ -20,7 +20,6 @@ from sqlalchemy import text
 from backend.core.modules.authorization.service import AuthorizationService
 from backend.core.modules.diagnosis.service import DiagnosisService
 from backend.core.modules.incident.service import IncidentService
-from backend.core.modules.ticket.service import WorkOrderService
 from backend.shared.common.errors import ApiError
 from backend.shared.persistence.base import current_session, transactional
 
@@ -59,8 +58,10 @@ class IncidentContractAdapter:
 
     def _incident_asset_keys(self, session: Any, incident_id: Any,
                              asset_ids: list[int] | None = None) -> list[str]:
-        """事件资产的图谱键：优先 asset 表 external_key；
-        资产未登记时回溯发作上保留的原始 asset_external_key。"""
+        """事件资产的图谱键（M4-56：资产表已下线，直接用发作上的原始外部键）。
+
+        asset_ids 参数保留以兼容调用方，不再查资产表。
+        """
         ref = str(incident_id or "").strip()
         if not (ref.isdigit() or ref.startswith("INC-")):
             # 防御：非法引用不进 SQL；记录入参 repr 定位上游调用方
@@ -68,25 +69,13 @@ class IncidentContractAdapter:
             _log.getLogger(__name__).warning(
                 "_incident_asset_keys got invalid incident_id=%r", incident_id)
             return []
-        if asset_ids is None:
-            asset_ids = self._incident_asset_ids(session, incident_id)
-        keys: list[str] = []
-        if asset_ids:
-            rows = session.execute(text(
-                "SELECT DISTINCT a.external_key FROM public.asset a "
-                "WHERE a.asset_id = ANY(:ids)"),
-                {"ids": asset_ids},
-            ).scalars().all()
-            keys = [str(r) for r in rows]
-        if not keys:
-            rows = session.execute(text(
-                "SELECT DISTINCT ae.asset_external_key FROM public.incident_alert ia "
-                "JOIN public.alert_episode ae ON ae.episode_id = ia.alert_episode_id "
-                "WHERE ia.incident_id = :iid AND ae.asset_external_key IS NOT NULL"),
-                {"iid": incident_id},
-            ).scalars().all()
-            keys = [str(r) for r in rows]
-        return keys
+        rows = session.execute(text(
+            "SELECT DISTINCT ae.asset_external_key FROM public.incident_alert ia "
+            "JOIN public.alert_episode ae ON ae.episode_id = ia.alert_episode_id "
+            "WHERE ia.incident_id = :iid AND ae.asset_external_key IS NOT NULL"),
+            {"iid": incident_id},
+        ).scalars().all()
+        return [str(r) for r in rows]
 
     @classmethod
     def _assert_in_scope(cls, session: Any, user_id: int, incident_id: int) -> None:
@@ -202,7 +191,7 @@ class IncidentContractAdapter:
                 {"iid": iid},
             ).mappings().all()
             detail["analyses"] = [dict(a) for a in analyses]
-            detail["tickets"] = WorkOrderService().list_incident_orders(session, iid)
+            detail["dispositions"] = _dispositions(session, iid)
             detail["asset_ids"] = self._incident_asset_ids(session, iid)
             # 供智能体图谱取证：事件资产的 external_key（与图谱节点 external_key 对齐）
             detail["asset_keys"] = self._incident_asset_keys(session, iid, detail["asset_ids"])
@@ -254,34 +243,43 @@ class IncidentContractAdapter:
         return _run()
 
     def search_tickets(self, q: dict[str, Any], run_token: str) -> dict[str, Any]:
-        ctx = self._ctx(run_token, "ticket:read")
-        if isinstance(q, str):
-            # LLM 参数容错：裸字符串按检索文本处理
-            q = {"text": q}
-        q = q or {}
+        """M4-55 已下线：工单能力移除，工具调用返回明确的退役错误（不抛 500）。"""
+        raise ApiError("COMMON-0404", details={
+            "resource": "tool", "name": "ticket.search",
+            "reason": "retired", "hint": "工单能力已下线，请改用事件与根因分析",
+        })
 
-        @transactional()
-        def _run() -> dict:
-            session = current_session()
-            assert session is not None
-            iid = None
-            if q.get("incident_id"):
-                iid = self._resolve(session, q["incident_id"])
-                self._assert_in_scope(session, ctx.user_id, iid)
-            data = WorkOrderService().list_orders(
-                session, status=q.get("status"), incident_id=iid,
-                page=int(q.get("page") or 1),
-                page_size=max(1, min(int(q.get("page_size") or 20), 50)),
-            )
-            return {
-                "total": data["total"],
-                "tickets": [
-                    {**item, "created_at": _iso(item.get("created_at"))}
-                    for item in data["items"]
-                ],
-            }
 
-        return _run()
+def _dispositions(session: Any, incident_id: int) -> list[dict]:
+    """事件处置记录：取最近一次分析的 result_json.intents（规则动作执行结果）。
+
+    工单下线后，事件详情不再展示工单；这里把「命中了什么规则、做了什么动作、
+    动作是否成功」以只读列表返回，供前端「处置记录」区块显示。
+    """
+    row = session.execute(
+        text(
+            "SELECT result_json FROM public.analysis_run WHERE incident_id = :iid "
+            "ORDER BY version DESC LIMIT 1"
+        ),
+        {"iid": incident_id},
+    ).scalar()
+    if not isinstance(row, dict):
+        return []
+    items: list[dict] = []
+    for intent in row.get("intents") or []:
+        if not isinstance(intent, dict):
+            continue
+        result = intent.get("result") if isinstance(intent.get("result"), dict) else {}
+        items.append({
+            "type": intent.get("type"),
+            "rule_code": intent.get("rule_code"),
+            "conclusion": intent.get("conclusion"),
+            "conclusion_code": intent.get("conclusion_code"),
+            "status": result.get("status") or ("FAILED" if intent.get("dispatch_error") else "UNKNOWN"),
+            "reason": result.get("reason") or intent.get("dispatch_error"),
+            "channels": result.get("channels"),
+        })
+    return items
 
 
 def _iso(value: Any) -> str | None:

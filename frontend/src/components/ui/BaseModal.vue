@@ -3,22 +3,34 @@ import { onBeforeUnmount, watch } from 'vue'
 
 const open = defineModel<boolean>('open', { default: false })
 
-withDefaults(
-  defineProps<{ title?: string; description?: string; width?: number }>(),
-  { title: '', description: '', width: 880 },
+const props = withDefaults(
+  defineProps<{
+    title?: string
+    description?: string
+    width?: number
+    /** 默认 false：点遮罩不关闭，避免误触丢失已填表单 */
+    closeOnBackdrop?: boolean
+    /** 默认 false：Esc 不关闭，必须点右上角关闭按钮 */
+    closeOnEsc?: boolean
+  }>(),
+  { title: '', description: '', width: 880, closeOnBackdrop: false, closeOnEsc: false },
 )
 
 function close(): void {
   open.value = false
 }
 
+function onBackdrop(): void {
+  if (props.closeOnBackdrop) close()
+}
+
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape') close()
+  if (event.key === 'Escape' && props.closeOnEsc) close()
 }
 
 watch(open, (value) => {
   document.body.style.overflow = value ? 'hidden' : ''
-  if (value) window.addEventListener('keydown', onKeydown)
+  if (value && props.closeOnEsc) window.addEventListener('keydown', onKeydown)
   else window.removeEventListener('keydown', onKeydown)
 })
 
@@ -31,7 +43,7 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <Transition name="ui-modal">
-      <div v-if="open" class="ui-modal-mask" @click.self="close">
+      <div v-if="open" class="ui-modal-mask" @click.self="onBackdrop">
         <section
           class="ui-modal"
           :style="{ width: `${width}px` }"
@@ -66,10 +78,9 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   padding: 32px;
-  /* 全屏遮罩不再用 backdrop-filter：遮罩层的背景采样要在每帧重算，
-   * 叠加背景漫射光/玻璃面板时 Chrome（Intel 核显尤甚）会整屏闪屏。
-   * 这里用略高的不透明度补回原来的“压暗”观感，视觉几乎一致。 */
-  background: rgba(4, 7, 13, 0.72);
+  background: rgba(4, 7, 13, 0.62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 .ui-modal {
   position: relative;

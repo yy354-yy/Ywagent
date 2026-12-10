@@ -5,12 +5,18 @@ import {
   COMPLETENESS_LABELS,
   INCIDENT_STATUS_LABELS,
   SEVERITY_LABELS,
-  TICKET_STATUS_LABELS,
   VERDICT_STATUS_LABELS,
   labelOf,
 } from '@/utils/labels'
 
 const props = defineProps<{ card: FactCard }>()
+
+const DISPOSITION_TYPE_TEXT: Record<string, string> = {
+  notify: '发送通知',
+  analysis_task: '生成分析任务',
+  attach_evidence: '附加证据',
+  create_ticket: '建单（历史）',
+}
 const sevTone = (s?: string) =>
   s === 'CRITICAL' || s === 'HIGH' ? 'sev' : s === 'MEDIUM' || s === 'WARNING' ? 'warn' : 'ok'
 
@@ -57,7 +63,7 @@ function unitOf(u: string): string {
         </dd>
         <dt>状态</dt>
         <dd><span class="dot warn" />{{ labelOf(INCIDENT_STATUS_LABELS, props.card.incident.status) }}</dd>
-        <dt>资产</dt>
+        <dt>对象</dt>
         <dd class="mono">{{ props.card.incident.asset || '—' }}</dd>
       </dl>
     </div>
@@ -87,12 +93,12 @@ function unitOf(u: string): string {
       </dl>
     </div>
 
-    <div v-if="props.card.tickets.length" class="sec">
-      <div class="st">关联工单</div>
+    <div v-if="props.card.intents?.length" class="sec">
+      <div class="st">处置动作</div>
       <dl class="kv">
-        <template v-for="t in props.card.tickets" :key="t.no">
-          <dt class="mono">{{ t.no }}</dt>
-          <dd><span class="ticket-st">{{ labelOf(TICKET_STATUS_LABELS, t.status) }}</span></dd>
+        <template v-for="(it, i) in props.card.intents" :key="`${it.type}-${i}`">
+          <dt class="mono">{{ it.type }}</dt>
+          <dd><span class="disp-st">{{ DISPOSITION_TYPE_TEXT[it.type] ?? it.type }}</span></dd>
         </template>
       </dl>
     </div>
@@ -251,7 +257,7 @@ function unitOf(u: string): string {
   font-size: 10px;
   color: var(--txt-3);
 }
-.ticket-st {
+.disp-st {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--txt-2);

@@ -22,7 +22,7 @@ from backend.shared.common.ids import new_public_id
 from backend.shared.security.deps import AuthContext
 
 ALL_CODES = frozenset({
-    "job:read", "job:retry", "job:cancel", "job:reconcile",
+    "job:read", "job:retry", "job:cancel", "job:reconcile", "job:delete",
     "outbox:read", "outbox:reconcile",
 })
 

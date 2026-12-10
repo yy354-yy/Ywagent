@@ -4,6 +4,7 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import { addContainerVersion, createContainerProject, createDeployment, createDeployEnvironment, createDeployTemplate, fetchContainerProjects, fetchDeployEnvironments, fetchDeployTemplates, fetchDeployments, requestDeploymentCancel, rollbackDeployment, startDeployment, type AdminRow } from '@/api/endpoints'
 
@@ -36,7 +37,7 @@ async function act(row:AdminRow,action:'start'|'cancel'|'rollback'){try{const id
     <header class="head"><div><p class="kicker">系统配置 · 2-4</p><h1>容器管理</h1><p>统一管理镜像项目、部署环境、发布模板与部署状态机</p></div><BaseButton type="primary" @click="begin">{{ tab==='deployments'?'创建部署':`新建${tabs.find(x=>x.key===tab)?.label}` }}</BaseButton></header>
     <div class="tabs"><button v-for="item in tabs" :key="item.key" :class="{active:tab===item.key}" @click="tab=item.key">{{ item.label }}<span>{{ ({projects:projects.length,deployments:deployments.length,environments:environments.length,templates:templates.length} as Record<Tab,number>)[item.key] }}</span></button></div>
     <div class="toolbar"><BaseButton @click="load">刷新</BaseButton><span>发布操作遵循审批、启动、健康检查、完成或回滚状态机</span><strong v-if="notice">{{ notice }}</strong></div>
-    <ErrorState v-if="error" :text="error" @retry="load" /><BaseTable v-else :columns="columns" :rows="rows" :loading="loading" row-key="id"><template #cell-actions="{row}"><div class="actions" v-if="tab==='projects'"><BaseButton @click="addVersion(row as AdminRow)">添加版本</BaseButton></div><div class="actions" v-else-if="tab==='deployments'"><BaseButton @click="act(row as AdminRow,'start')">启动</BaseButton><BaseButton @click="act(row as AdminRow,'cancel')">申请取消</BaseButton><BaseButton type="danger" @click="act(row as AdminRow,'rollback')">回滚</BaseButton></div></template></BaseTable>
+    <ErrorState v-if="error" :text="error" @retry="load" /><BaseTable v-else :columns="columns" :rows="rows" :loading="loading" row-key="id"><template #cell-actions="{row}"><div class="actions" v-if="tab==='projects'"><BaseButton @click="addVersion(row as AdminRow)">添加版本</BaseButton></div><div class="actions" v-else-if="tab==='deployments'"><BaseButton @click="act(row as AdminRow,'start')">启动</BaseButton><BaseButton @click="act(row as AdminRow,'cancel')">申请取消</BaseButton><MoreActions :actions="[{ label: '回滚', danger: true, onClick: () => act(row as AdminRow,'rollback') }]" /></div></template></BaseTable>
     <BaseDrawer v-model:open="open" :title="`新建${tabs.find(x=>x.key===tab)?.label}`" :width="560"><div class="form"><BaseInput v-model="form.code" label="编码" />
       <template v-if="tab==='projects'"><BaseInput v-model="form.name" label="名称" /><BaseInput v-model="form.registryUrl" label="镜像仓库地址" placeholder="registry.example.com/team/app" /></template>
       <template v-else-if="tab==='deployments'"><div class="grid"><BaseInput v-model="form.projectId" label="项目 ID" /><BaseInput v-model="form.versionId" label="版本 ID" /></div><div class="grid"><BaseInput v-model="form.environmentId" label="环境 ID" /><BaseInput v-model="form.templateId" label="模板 ID" /></div></template>

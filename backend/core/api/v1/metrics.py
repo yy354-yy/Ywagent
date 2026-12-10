@@ -56,7 +56,7 @@ def query_metric(
     max_points: int = Query(default=1000, ge=1, le=5000),
     user: AuthContext = Depends(require_permission("metric:read")),
 ) -> dict:
-    """按资产 + 时间窗 + 归一口径查询样本（缺失按 missing_policy 填充）。"""
+    """按对象标识 + 时间窗 + 归一口径查询样本（缺失按 missing_policy 填充）。"""
     start_dt, end_dt = _parse_ts(start, "start"), _parse_ts(end, "end")
 
     @transactional()

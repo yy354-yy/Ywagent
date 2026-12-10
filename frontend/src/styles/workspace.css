@@ -1,0 +1,471 @@
+/* ============================================================
+   工作台布局原语（2026-12-08 UI 重构）
+   只负责空间关系：连续平面、细分割线、可收起工具面板。
+   不含业务色值；所有颜色来自 theme.css 的 --l0~--l4 / --text-* / --border-*。
+   ============================================================ */
+
+/* ---------- 页面骨架：占满工作区，内部各栏独立滚动 ---------- */
+.page--workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  height: 100%;
+  min-height: 0;
+  padding: 20px 24px 20px;
+  overflow: hidden;
+}
+.page--workspace .page-head {
+  align-items: flex-start;
+  margin-bottom: 0;
+}
+.page--workspace .page-title {
+  font-size: 24px;
+  letter-spacing: -0.025em;
+}
+.page--workspace .page-desc {
+  max-width: 760px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+.page--workspace .page-kicker {
+  margin-bottom: 5px;
+  color: var(--accent);
+  font: 9.5px/1 var(--font-mono);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+/* ---------- 三栏骨架 ---------- */
+.ws-layout {
+  display: grid;
+  grid-template-columns: var(--ws-side, 224px) minmax(0, 1fr) auto;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.ws-side {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  padding-right: 16px;
+  border-right: 1px solid var(--border-subtle);
+}
+.ws-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 20px;
+}
+.ws-tool {
+  display: flex;
+  flex-direction: column;
+  width: var(--ws-tool, 340px);
+  min-height: 0;
+  min-width: 0;
+  padding-left: 18px;
+  border-left: 1px solid var(--border-subtle);
+  /* L2：工具面板比工作区亮一级，靠材质差异区分职责 */
+  background: linear-gradient(180deg, rgba(41, 47, 58, 0.55), rgba(28, 33, 42, 0.2) 58%, transparent);
+}
+
+/* ---------- 左侧资源目录 ---------- */
+.ws-side-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 2px 10px;
+}
+.ws-side-title {
+  font-size: 14px;
+  font-weight: 640;
+  letter-spacing: 0.01em;
+  color: var(--text-primary);
+}
+.ws-side-desc {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.ws-side-meta {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.ws-side-search {
+  padding-bottom: 8px;
+}
+.ws-side-search input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.ws-nav {
+  flex: 1;
+  min-height: 0;
+  margin: 0 -6px;
+  padding: 2px 0 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ws-nav-group + .ws-nav-group {
+  margin-top: 12px;
+}
+.ws-nav-group-title {
+  padding: 6px 10px 5px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+.ws-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 8px 6px 10px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0 6px 6px 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.ws-nav-item:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-primary);
+}
+.ws-nav-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.ws-nav-item.is-on {
+  border-left-color: var(--accent);
+  background: var(--bg-selected);
+  color: var(--text-primary);
+}
+.ws-nav-item .ws-nav-tx {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+.ws-nav-item .nm {
+  display: block;
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-nav-item .sub {
+  display: block;
+  margin-top: 1px;
+  overflow: hidden;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-nav-item.is-on .sub {
+  color: var(--text-secondary);
+}
+.ws-nav-item .ct {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.ws-nav-acts {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.ws-nav-item:hover .ws-nav-acts,
+.ws-nav-item:focus-within .ws-nav-acts {
+  opacity: 1;
+}
+/* 悬停露出操作时让出计数，避免 208px 目录栏里挤成两行 */
+.ws-nav-item:hover .ws-nav-acts ~ .ct {
+  display: none;
+}
+.ws-nav-act {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.ws-nav-act:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+.ws-nav-act.is-danger:hover {
+  background: var(--sev-bg);
+  color: var(--sev);
+}
+
+/* ---------- 中间工作区工具栏 ---------- */
+.ws-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 44px;
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ws-toolbar .spacer {
+  flex: 1;
+}
+.ws-toolbar-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.ws-toolbar select {
+  height: 30px;
+  padding: 0 28px 0 9px;
+  font-size: 12px;
+}
+.ws-main-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 12px;
+  /* 页面骨架 overflow:hidden：主区必须自己滚动，否则矮窗口下表格/列表被裁掉且无滚动条 */
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
+}
+
+/* ---------- 右侧工具面板 ---------- */
+.tool-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.tool-title {
+  font-size: 14px;
+  font-weight: 640;
+  color: var(--text-primary);
+}
+.tool-desc {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+.tool-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 0 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.tool-close {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+}
+.tool-close:hover {
+  border-color: var(--border-subtle);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-primary);
+}
+
+/* ---------- 去卡片化的分区 ---------- */
+.flat-section {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.section-title {
+  font-size: var(--fs-section-title);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+.section-desc {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+.section-body {
+  min-width: 0;
+}
+
+/* 分段页签：下划线滑动式，不再用胶囊块 */
+.ws-tabs {
+  display: flex;
+  gap: 20px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ws-tabs button {
+  position: relative;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 560;
+}
+.ws-tabs button:hover {
+  background: transparent;
+  color: var(--text-primary);
+}
+.ws-tabs button.is-on {
+  color: var(--text-primary);
+}
+.ws-tabs button.is-on::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+/* 窄窗口：右侧面板改为覆盖式抽屉，不挤压文档列表 */
+.ws-tool-scrim {
+  display: none;
+}
+@media (max-width: 1440px) {
+  .page--workspace {
+    --ws-side: 208px;
+    --ws-tool: 320px;
+  }
+}
+@media (max-width: 1400px) {
+  .ws-tool {
+    position: fixed;
+    top: var(--topbar-h);
+    right: 0;
+    bottom: 0;
+    z-index: 115;
+    width: min(370px, 94vw);
+    padding: 16px 18px 14px;
+    border-left: 1px solid var(--glass-line);
+    background: rgba(20, 25, 34, 0.97);
+    box-shadow: var(--e3);
+    backdrop-filter: blur(26px) saturate(1.1);
+    -webkit-backdrop-filter: blur(26px) saturate(1.1);
+  }
+  .ws-tool-scrim {
+    display: block;
+    position: fixed;
+    inset: var(--topbar-h) 0 0 0;
+    z-index: 110;
+    background: rgba(4, 6, 9, 0.52);
+    backdrop-filter: blur(2px);
+  }
+}
+@media (max-width: 1100px) {
+  .page--workspace {
+    padding: 16px 16px 16px;
+    --ws-side: 188px;
+  }
+  .ws-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ws-side {
+    display: none;
+  }
+  .ws-main {
+    padding: 0;
+  }
+}
+.only-narrow {
+  display: none;
+}
+@media (max-width: 1100px) {
+  .only-narrow {
+    display: inline-flex;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .ws-tool {
+    background: var(--bg-workspace);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* 开关的通用排布：表格状态列 / 表单字段行 */
+.toggle-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--txt-2, #aab6c7);
+  white-space: nowrap;
+}
+.toggle-cell.is-off { color: var(--txt-3, #8997aa); }
+.switch-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  font-size: 12px;
+  color: var(--txt-2, #aab6c7);
+}
+.switch-field > span:first-child {
+  min-width: 64px;
+  color: var(--txt-2, #aab6c7);
+}
+.switch-field em {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--txt-3, #8997aa);
+}
+

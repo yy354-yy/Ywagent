@@ -10,45 +10,63 @@ const emit = defineEmits<{ review: [] }>()
 
 const missing = computed(() => props.rca.items.filter((it) => it.state === 'MISSING').length)
 const tone = computed(() => (missing.value > 0 ? 'warn' : 'ok'))
+/** 既没有事实卡、也没有复核结论时，不展示空字段，直接说明下一步 */
+const empty = computed(
+  () => props.rca.items.length === 0 && !props.rca.analysisRun && props.rca.conclusion.startsWith('尚未生成'),
+)
 </script>
 
 <template>
   <div class="rca">
-    <p class="narrative">{{ props.rca.conclusion }}</p>
-
-    <div class="verdict" :class="`is-${tone}`">
-      <span class="v-main"><i />{{ props.rca.verdict }}</span>
-      <span class="v-sub">证据等级 <b>{{ props.rca.evidenceLevel }}</b><template v-if="missing"> · {{ missing }} 项缺失</template></span>
+    <div v-if="empty" class="rca-empty">
+      <b>尚未生成根因分析</b>
+      <p>
+        这条事件还没有分析事实卡。你可以直接完成人工复核：把实际根因、判断依据和处置结果写下来，
+        平台会把它作为这次故障的结论保存。
+      </p>
+      <button class="recheck" type="button" @click="emit('review')">
+        <AppIcon name="check" :size="13" />填写复核结论
+      </button>
     </div>
+    <template v-else>
+      <p class="narrative">{{ props.rca.conclusion }}</p>
 
-    <div class="ev-head">
-      <span>证据支持 / 缺失清单</span>
-      <span class="mono">{{ props.rca.items.length }} 项</span>
-    </div>
-    <div class="ev-list">
-      <div v-for="(it, i) in props.rca.items" :key="i" class="ev-row">
-        <span class="ev-st" :class="{ miss: it.state === 'MISSING' }">
-          <i />{{ labelOf(EVIDENCE_STATE_LABELS, it.state) }}
-        </span>
-        <span class="ev-nm">{{ it.name }}</span>
-        <span class="ev-meta mono">{{ it.meta }}</span>
+      <div class="verdict" :class="`is-${tone}`">
+        <span class="v-main"><i />{{ props.rca.verdict }}</span>
+        <span class="v-sub">证据等级 <b>{{ props.rca.evidenceLevel }}</b><template v-if="missing"> · {{ missing }} 项缺失</template></span>
       </div>
-    </div>
 
-    <div class="meta-grid">
-      <div class="meta-cell">
-        <span class="k">命中规则</span>
-        <span class="v mono">{{ props.rca.rule || '—' }}</span>
-      </div>
-      <div class="meta-cell">
-        <span class="k">分析运行</span>
-        <span class="v mono">{{ props.rca.analysisRun || '—' }}</span>
-      </div>
-    </div>
+      <template v-if="props.rca.items.length">
+        <div class="ev-head">
+          <span>证据支持 / 缺失清单</span>
+          <span class="mono">{{ props.rca.items.length }} 项</span>
+        </div>
+        <div class="ev-list">
+          <div v-for="(it, i) in props.rca.items" :key="i" class="ev-row">
+            <span class="ev-st" :class="{ miss: it.state === 'MISSING' }">
+              <i />{{ labelOf(EVIDENCE_STATE_LABELS, it.state) }}
+            </span>
+            <span class="ev-nm">{{ it.name }}</span>
+            <span class="ev-meta mono">{{ it.meta }}</span>
+          </div>
+        </div>
+      </template>
 
-    <button class="recheck" type="button" @click="emit('review')">
-      <AppIcon name="refresh" :size="13" />复核此结论
-    </button>
+      <div class="meta-grid">
+        <div v-if="props.rca.rule && props.rca.rule !== '—'" class="meta-cell">
+          <span class="k">命中规则</span>
+          <span class="v mono">{{ props.rca.rule }}</span>
+        </div>
+        <div class="meta-cell">
+          <span class="k">分析 / 复核来源</span>
+          <span class="v mono">{{ props.rca.analysisRun || '—' }}</span>
+        </div>
+      </div>
+
+      <button class="recheck" type="button" @click="emit('review')">
+        <AppIcon name="refresh" :size="13" />填写复核结论
+      </button>
+    </template>
   </div>
 </template>
 
@@ -57,6 +75,26 @@ const tone = computed(() => (missing.value > 0 ? 'warn' : 'ok'))
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.rca-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.rca-empty b {
+  color: var(--txt);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.rca-empty p {
+  margin: 0;
+  color: var(--txt-3);
+  font-size: 11.5px;
+  line-height: 1.7;
 }
 .narrative {
   padding-left: 13px;

@@ -2,7 +2,9 @@
 
 - POST   /api/v1/knowledge/documents            multipart 上传（原件入 MinIO + 建版本 UPLOADED → q.document）
 - GET    /api/v1/knowledge/documents            列表 + 状态
-- POST   /api/v1/knowledge/documents/{id}/reprocess   失败/等待配置重试（重新入队）
+- POST   /api/v1/knowledge/documents/{id}/reprocess   失败/等待配置重试；已发布版本则重建索引
+- POST   /api/v1/knowledge/vector-index/upgrade      旧集合升级 BM25 schema 并重建该集合版本
+- GET    /api/v1/knowledge/vector-index/status       集合结构与 BM25 就绪状态诊断
 - POST   /api/v1/knowledge/documents/{id}/deprecate   下架（版本 DEPRECATED + outbox VECTOR_PURGE）
 - POST   /api/v1/knowledge/search               三通道检索（knowledge:read）
 权限码：knowledge:manage / knowledge:read（shared/security/permissions.py 已登记）。
@@ -39,40 +41,13 @@ class SearchIn(BaseModel):
     knowledge_set_ids: list[int] = Field(min_length=1)
     query: str = Field(min_length=1, max_length=2048)
     top_k: int = Field(default=8, ge=1, le=50)
+    keyword_weight: float | None = Field(default=None, ge=0, le=1)
 
 
 class DeprecateIn(BaseModel):
     """下架请求体。"""
 
     reason: str = Field(default="DELISTED", max_length=32)
-
-
-class WikiSourceIn(BaseModel):
-    """Wiki 同步源新建（M3-04）。"""
-
-    name: str = Field(min_length=1, max_length=128)
-    base_url: str = Field(min_length=1, max_length=512)
-    space_key: str = Field(min_length=1, max_length=128)
-    knowledge_set_ids: list[int] = Field(default_factory=list)
-    credential_ref: int | None = None
-
-
-class WikiSourcePatch(BaseModel):
-    """Wiki 同步源更新（仅提交的字段生效；expected_revision 做 CAS）。"""
-
-    name: str | None = Field(default=None, max_length=128)
-    base_url: str | None = Field(default=None, max_length=512)
-    space_key: str | None = Field(default=None, max_length=128)
-    knowledge_set_ids: list[int] | None = None
-    credential_ref: int | None = None
-    expected_revision: int | None = Field(default=None, ge=1)
-
-
-class WikiStatusIn(BaseModel):
-    """Wiki 源启停。"""
-
-    status: str = Field(max_length=16)
-    expected_revision: int | None = Field(default=None, ge=1)
 
 
 class CaseIngestIn(BaseModel):
@@ -83,11 +58,10 @@ class CaseIngestIn(BaseModel):
 
 # ---- 知识集 CRUD（06 §8.4；前端表单交互） ------------------------------------
 class KnowledgeSetIn(BaseModel):
-    """新建知识库：名称 + 分类/分级 + 检索策略（策略键见 GET /sets/policy-fields）。"""
+    """新建知识库：名称 + 分类（字典引用）+ 检索策略（策略键见 GET /sets/policy-fields）。"""
 
     name: str = Field(min_length=1, max_length=256)
-    category: str | None = Field(default=None, max_length=64)
-    grade: str = Field(default="INTERNAL", max_length=16)
+    category_id: int | None = Field(default=None, ge=1)
     retriever_config: dict | None = None
 
 
@@ -95,11 +69,25 @@ class KnowledgeSetPatch(BaseModel):
     """更新知识库（仅提交字段生效；expected_revision 做 CAS）。"""
 
     name: str | None = Field(default=None, max_length=256)
-    category: str | None = Field(default=None, max_length=64)
-    grade: str | None = Field(default=None, max_length=16)
+    category_id: int | None = Field(default=None, ge=1)
     retriever_config: dict | None = None
     status: str | None = Field(default=None, max_length=16)
     expected_revision: int | None = Field(default=None, ge=1)
+
+
+class KnowledgeCategoryIn(BaseModel):
+    """新建知识库分类（字典项）。"""
+
+    name: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=0, le=9999)
+
+
+class KnowledgeCategoryPatch(BaseModel):
+    """更新分类：改名/排序/启停（仅提交字段生效）。"""
+
+    name: str | None = Field(default=None, max_length=64)
+    sort_order: int | None = Field(default=None, ge=0, le=9999)
+    status: str | None = Field(default=None, max_length=16)
 
 
 class KnowledgeSetMemberIn(BaseModel):
@@ -187,6 +175,36 @@ def _parse_ks_ids(raw: str) -> list[int]:
     return [int(x) for x in text.split(",") if x.strip().isdigit()]
 
 
+def _parse_config(raw: str, field: str) -> dict | None:
+    from backend.shared.common.errors import ApiError
+
+    if not raw.strip():
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise ApiError("COMMON-0422", details={"field": field, "reason": "invalid_json"}) from exc
+    if not isinstance(value, dict):
+        raise ApiError("COMMON-0422", details={"field": field, "reason": "must be object"})
+    return value
+
+
+@router.post("/documents/preview")
+def preview_upload(file: UploadFile = File(...), chunk_config: str = Form(default=""),
+                   clean_config: str = Form(default=""),
+                   user: AuthContext = Depends(require_permission("knowledge:manage"))) -> dict:
+    from backend.shared.persistence.base import current_session
+
+    chunk = _parse_config(chunk_config, "chunk_config")
+    clean = _parse_config(clean_config, "clean_config")
+
+    @transactional()
+    def _run() -> dict:
+        return _svc().preview_upload(current_session(), file.filename or "upload.md",
+                                     file.file.read(), chunk, clean)
+    return {"data": _run()}
+
+
 @router.post("/documents")
 def upload_document(
     file: UploadFile = File(...),
@@ -204,30 +222,8 @@ def upload_document(
 
         raise ApiError("COMMON-0422", details={"field": "file", "reason": "empty file"})
     ks_ids = _parse_ks_ids(knowledge_set_ids)
-    parsed_config: dict | None = None
-    if chunk_config.strip():
-        from backend.shared.common.errors import ApiError
-
-        try:
-            parsed_config = json.loads(chunk_config)
-        except json.JSONDecodeError as exc:
-            raise ApiError("COMMON-0422", details={
-                "field": "chunk_config", "reason": "invalid_json"}) from exc
-        if not isinstance(parsed_config, dict):
-            raise ApiError("COMMON-0422", details={
-                "field": "chunk_config", "reason": "must be object"})
-    parsed_clean: dict | None = None
-    if clean_config.strip():
-        from backend.shared.common.errors import ApiError
-
-        try:
-            parsed_clean = json.loads(clean_config)
-        except json.JSONDecodeError as exc:
-            raise ApiError("COMMON-0422", details={
-                "field": "clean_config", "reason": "invalid_json"}) from exc
-        if not isinstance(parsed_clean, dict):
-            raise ApiError("COMMON-0422", details={
-                "field": "clean_config", "reason": "must be object"})
+    parsed_config = _parse_config(chunk_config, "chunk_config")
+    parsed_clean = _parse_config(clean_config, "clean_config")
 
     @transactional()
     def _run() -> dict:
@@ -391,6 +387,22 @@ def get_document_clean_config(
         from backend.shared.persistence.base import current_session
 
         return _svc().get_clean_config(current_session(), doc_version_id)
+
+    return {"data": _run()}
+
+
+@router.get("/documents/{doc_version_id}/clean-result")
+def get_document_clean_result(
+    doc_version_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """清洗结果回看：章节文本快照（旧文档回落为父段拼接）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().get_clean_result(current_session(), doc_version_id)
 
     return {"data": _run()}
 
@@ -598,6 +610,110 @@ def reprocess_document(
     return {"data": _run()}
 
 
+@router.get("/vector-index/status")
+def vector_index_status(
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """向量集合诊断：是否存在、BM25 是否就绪、Milvus 行数与库里 DONE 分段是否漂移。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().vector_index_status(current_session())
+
+    return {"data": _run()}
+
+
+@router.post("/vector-index/upgrade")
+def upgrade_vector_index(
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """旧集合升级：删集合重建 BM25 schema，并把该集合内版本全部重新入队。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().upgrade_vector_index(
+            current_session(), created_by=user.username or "api")
+
+    return {"data": _run()}
+
+
+# ---- Milvus 集合快照（重切/批量重建前安全网；Milvus 3.0 Snapshots） ----
+
+@router.get("/vector-index/snapshots")
+def list_vector_snapshots(
+    collection: str = Query(default=None, max_length=128),
+    user: AuthContext = Depends(require_permission("knowledge:read")),
+) -> dict:
+    """列出集合快照；不带 collection 参数时列出全部。"""
+    from backend.core.infrastructure.milvus import MilvusVectorStore
+
+    if collection:
+        return {"data": {"items": MilvusVectorStore(collection).snapshot_list()}}
+    # 全量列举：需要 MilvusClient 无集合参数的 list_snapshots
+    from backend.core.infrastructure.milvus.store import MilvusVectorStore as _M
+
+    client = _M("dummy")._client()
+    out = client.list_snapshots()
+    items = out.get("snapshots") if isinstance(out, dict) else (out or [])
+    return {"data": {"items": items}}
+
+
+@router.post("/vector-index/snapshots")
+def create_vector_snapshot(
+    body: dict,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """创建集合快照（body = {collection, name?, description?}；name 缺省自动生成）。"""
+    import time as _time
+
+    from backend.core.infrastructure.milvus import MilvusVectorStore
+
+    collection = str(body.get("collection") or "").strip()
+    if not collection:
+        raise ApiError("COMMON-0422", details={"field": "collection", "reason": "required"})
+    name = str(body.get("name") or "").strip() or (
+        f"snap_{collection}_{int(_time.time())}")
+    desc = str(body.get("description") or "")
+    MilvusVectorStore(collection).snapshot_create(name, desc)
+    return {"data": {"snapshot": name, "collection": collection}}
+
+
+@router.post("/vector-index/snapshots/restore")
+def restore_vector_snapshot(
+    body: dict,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """快照恢复到目标集合（异步作业；body = {snapshot, source_collection, target_collection}）。"""
+    from backend.core.infrastructure.milvus import MilvusVectorStore
+
+    snapshot = str(body.get("snapshot") or "").strip()
+    source = str(body.get("source_collection") or "").strip()
+    target = str(body.get("target_collection") or "").strip()
+    if not (snapshot and source and target):
+        raise ApiError("COMMON-0422", details={
+            "reason": "required", "missing": [
+                k for k, v in (("snapshot", snapshot), ("source_collection", source),
+                               ("target_collection", target)) if not v]})
+    info = MilvusVectorStore(source).snapshot_restore(snapshot, target)
+    return {"data": info}
+
+
+@router.delete("/vector-index/snapshots/{name}")
+def drop_vector_snapshot(
+    name: str,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """删除快照。"""
+    from backend.core.infrastructure.milvus import MilvusVectorStore
+
+    MilvusVectorStore("dummy").snapshot_drop(name)
+    return {"data": {"dropped": name}}
+
+
 @router.post("/documents/{doc_id}/deprecate")
 def deprecate_document(
     doc_id: int,
@@ -647,7 +763,7 @@ def search_knowledge(
         from backend.shared.persistence.base import current_session
 
         return _svc().search(
-            current_session(), user.user_id, body.knowledge_set_ids, body.query, body.top_k)
+            current_session(), user.user_id, body.knowledge_set_ids, body.query, body.top_k, body.keyword_weight)
 
     return {"data": _run()}
 
@@ -670,7 +786,78 @@ def download_attachment(
     )
 
 
-# ---- M3-04 知识库页面 / Wiki 增量同步 / 案例入库 -------------------------------
+# ---- M3-04 知识库页面 / 案例入库 -----------------------------------------------
+@router.get("/categories")
+def list_knowledge_categories(
+    include_disabled: bool = Query(default=False),
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """知识库分类字典（M4-64）：新建/编辑知识库时从这里选，不允许随手输入。"""
+
+    @transactional()
+    def _run() -> list:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_categories(
+            current_session(), include_disabled=include_disabled)
+
+    return {"data": _run()}
+
+
+@router.post("/categories")
+def create_knowledge_category(
+    body: KnowledgeCategoryIn,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """新建分类：名称唯一（重复 409 COMMON-0409）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().create_category(
+            current_session(), name=body.name, sort_order=body.sort_order,
+            created_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.patch("/categories/{category_id}")
+def update_knowledge_category(
+    category_id: int,
+    body: KnowledgeCategoryPatch,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """改名/排序/启停；改名会同步刷新知识库上的分类名快照。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        values = body.model_dump(exclude_unset=True)
+        return _svc().update_category(
+            current_session(), category_id, values, updated_by=_operator(user))
+
+    return {"data": _run()}
+
+
+@router.delete("/categories/{category_id}")
+def delete_knowledge_category(
+    category_id: int,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """删除分类：仍被知识库引用时 409 COMMON-0409（先改分类再删）。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().delete_category(
+            current_session(), category_id, deleted_by=_operator(user))
+
+    return {"data": _run()}
+
+
 @router.get("/sets")
 def list_knowledge_sets(
     status: str | None = Query(default="ACTIVE", max_length=16),
@@ -714,7 +901,7 @@ def create_knowledge_set(
             current_session(), name=body.name,
             retriever_config=body.retriever_config, created_by=_operator(user),
             owner_user_id=getattr(user, "user_id", None),
-            category=body.category, grade=body.grade)
+            category_id=body.category_id)
 
     return {"data": _run()}
 
@@ -761,7 +948,7 @@ def delete_knowledge_set(
     ks_id: int,
     user: AuthContext = Depends(require_permission("knowledge:manage")),
 ) -> dict:
-    """删除知识集：有 ACTIVE 成员或仍被助手/Wiki 源引用时 409。"""
+    """删除知识集：有 ACTIVE 成员或仍被智能体引用时 409。"""
 
     @transactional()
     def _run() -> dict:
@@ -823,99 +1010,6 @@ def remove_knowledge_set_member(
         return _svc().remove_set_member(
             current_session(), ks_id, document_version_id,
             removed_by=_operator(user))
-
-    return {"data": _run()}
-
-
-@router.get("/wiki-sources")
-def list_wiki_sources(
-    status: str | None = Query(default=None, max_length=16),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=200),
-    user: AuthContext = Depends(require_permission("knowledge:manage")),
-) -> dict:
-    @transactional()
-    def _run() -> dict:
-        from backend.shared.persistence.base import current_session
-
-        return _svc().list_wiki_sources(
-            current_session(), status=status, page=page, page_size=page_size)
-
-    data = _run()
-    return {"data": data["items"], "page": data["page"],
-            "page_size": data["page_size"], "total": data["total"]}
-
-
-@router.post("/wiki-sources")
-def create_wiki_source(
-    body: WikiSourceIn,
-    user: AuthContext = Depends(require_permission("knowledge:manage")),
-) -> dict:
-    """新建 Wiki 源：保存前 EgressGuard 出站校验；名称唯一。"""
-
-    @transactional()
-    def _run() -> dict:
-        from backend.shared.persistence.base import current_session
-
-        return _svc().create_wiki_source(
-            current_session(), name=body.name, base_url=body.base_url,
-            space_key=body.space_key, knowledge_set_ids=body.knowledge_set_ids,
-            credential_ref=body.credential_ref, created_by=_operator(user))
-
-    return {"data": _run()}
-
-
-@router.put("/wiki-sources/{source_id}")
-def update_wiki_source(
-    source_id: int,
-    body: WikiSourcePatch,
-    user: AuthContext = Depends(require_permission("knowledge:manage")),
-) -> dict:
-    """更新源；传 expected_revision 时做乐观锁（冲突 409 COMMON-1409）。"""
-
-    @transactional()
-    def _run() -> dict:
-        from backend.shared.persistence.base import current_session
-
-        values = body.model_dump(exclude_unset=True)
-        expected = values.pop("expected_revision", None)
-        return _svc().update_wiki_source(
-            current_session(), source_id, values,
-            expected_revision=expected, updated_by=_operator(user))
-
-    return {"data": _run()}
-
-
-@router.post("/wiki-sources/{source_id}/status")
-def set_wiki_source_status(
-    source_id: int,
-    body: WikiStatusIn,
-    user: AuthContext = Depends(require_permission("knowledge:manage")),
-) -> dict:
-    @transactional()
-    def _run() -> dict:
-        from backend.shared.persistence.base import current_session
-
-        return _svc().set_wiki_source_status(
-            current_session(), source_id, body.status,
-            expected_revision=body.expected_revision, actor=_operator(user))
-
-    return {"data": _run()}
-
-
-@router.post("/wiki-sources/{source_id}/sync")
-def sync_wiki_source(
-    source_id: int,
-    user: AuthContext = Depends(require_permission("knowledge:manage")),
-) -> dict:
-    """按水位增量同步：只取严格新于水位的页面，重复内容不升版本。"""
-
-    @transactional()
-    def _run() -> dict:
-        from backend.shared.persistence.base import current_session
-
-        return _svc().sync_wiki(
-            current_session(), source_id, actor=_operator(user))
 
     return {"data": _run()}
 

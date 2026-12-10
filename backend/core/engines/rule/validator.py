@@ -31,7 +31,11 @@ OPERATORS = {"gte", "gt", "lte", "lt", "eq", "neq", "between"}           # metri
 ASSET_OPERATORS = {"eq", "neq", "in", "not_in", "exists"}                # asset_attr 条件
 RELATIONSHIPS = {"DEPENDS_ON", "CALLS", "DEPLOYED_ON"}
 TOPOLOGY_DIRECTIONS = {"reverse", "forward"}
-ACTION_TYPES = {"create_ticket"}
+# 规则动作（M4-55）：工单下线后，命中动作改为「通知 + 生成分析任务」。
+# create_ticket 保留在解析白名单里（历史规则可继续保存/发布），执行时按
+# OPS_TICKET_DOMAIN_ENABLED 跳过，避免老规则因动作非法而无法再发布。
+ACTION_TYPES = {"notify", "analysis_task", "attach_evidence"}
+LEGACY_ACTION_TYPES = {"create_ticket"}
 EVIDENCE_IMPLEMENTED = {"anchor_alert", "symptom_alert", "active_dependency"}
 SUPPORTING_IMPLEMENTED = {"db_rejected_connections", "connection_pool_wait", "log_fragment"}
 EXCLUSIONS_IMPLEMENTED = {"maintenance_window", "asset_disabled"}
@@ -163,7 +167,8 @@ def dsl_catalog() -> dict:
     schema = draft_schema()
     defs = schema.get("$defs", {})
     condition_specs = (defs.get("condition") or {}).get("oneOf") or []
-    kind_by_key = {"metric": "指标阈值", "alert_type": "告警条件", "asset_attr": "资产属性"}
+    kind_by_key = {"metric": "指标阈值", "alert_type": "告警条件",
+                   "asset_attr": "对象属性（暂无数据源，不可用）"}
     condition_kinds: list[dict] = []
     for spec in condition_specs:
         props = spec.get("properties") or {}
@@ -173,6 +178,8 @@ def dsl_catalog() -> dict:
         condition_kinds.append({
             "kind": kind,
             "label": kind_by_key[kind],
+            # M4-56：资产域下线后没有属性数据源，asset_attr 恒为 UNKNOWN，标记未实现
+            "implemented": kind != "asset_attr",
             "fields": _object_fields(spec),
         })
 
@@ -408,9 +415,10 @@ class RuleValidator:
                 issues.append(_issue("RULE-1004", "$.evidence.supporting",
                                      f"支持证据 {item} 未实现，禁止发布"))
         for i, act in enumerate(body.get("actions", [])):
-            if act.get("type") not in ACTION_TYPES:
+            if act.get("type") not in (ACTION_TYPES | LEGACY_ACTION_TYPES):
                 issues.append(_issue("RULE-1004", f"$.actions[{i}].type",
-                                     f"动作 {act.get('type')} 未实现，禁止发布（首期仅 create_ticket）"))
+                                     f"动作 {act.get('type')} 未实现，可用："
+                                     "notify / analysis_task / attach_evidence"))
         for i, item in enumerate(body.get("exclusions", [])):
             if item not in EXCLUSIONS_IMPLEMENTED:
                 issues.append(_issue("RULE-1004", f"$.exclusions[{i}]",

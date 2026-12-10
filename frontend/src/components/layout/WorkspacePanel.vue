@@ -9,10 +9,16 @@ import type { Citation } from '@/api/types'
 import {
   COMMON_STATUS_LABELS,
   COMPLETENESS_LABELS,
-  TICKET_STATUS_LABELS,
   VERDICT_STATUS_LABELS,
   labelOf,
 } from '@/utils/labels'
+
+const DISPOSITION_TYPE_TEXT: Record<string, string> = {
+  notify: '发送通知',
+  analysis_task: '生成分析任务',
+  attach_evidence: '附加证据',
+  create_ticket: '建单（历史）',
+}
 
 const emit = defineEmits<{ collapse: [] }>()
 const session = useSessionStore()
@@ -165,11 +171,11 @@ const chip = computed(() => ({
             </div>
           </section>
 
-          <section v-if="fact.tickets.length" class="blk">
-            <div class="bk-title">关联工单</div>
-            <div v-for="t in fact.tickets" :key="t.no" class="ev">
-              <span class="ev-n mono">{{ t.no }}</span>
-              <span class="ev-t">{{ labelOf(TICKET_STATUS_LABELS, t.status) }}</span>
+          <section v-if="fact.intents?.length" class="blk">
+            <div class="bk-title">处置动作</div>
+            <div v-for="(it, i) in fact.intents" :key="`${it.type}-${i}`" class="ev">
+              <span class="ev-n mono">{{ it.type }}</span>
+              <span class="ev-t">{{ DISPOSITION_TYPE_TEXT[it.type] ?? it.type }}</span>
             </div>
           </section>
         </template>

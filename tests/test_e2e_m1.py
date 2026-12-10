@@ -4,9 +4,8 @@
   YAML 资产拓扑导入并发布 → metric_definition 登记 → 规则 YAML 导入 + 发布 →
   POST /ingest/alerts 两条触发告警（22:00:14 anchor + 22:01:02 symptom）→
   归并 → 事件关联 → 提交诊断 → diagnosis.execute 直调 →
-  断言 run SUCCEEDED / 结论 suspected / 事实卡 / 候选 / 处置意图 / 工单 →
-  reviews 复核（权限 + 审计落库）→ 恢复消息 → 确认窗扫描 → incident RECOVERED →
-  工单 CLOSED + CLOSE outbox 关单。
+  断言 run SUCCEEDED / 结论 suspected / 事实卡 / 候选 / 处置意图（M4-55：notify）→
+  reviews 复核（权限 + 审计落库）→ 恢复消息 → 确认窗扫描 → incident RECOVERED。
 """
 
 from __future__ import annotations
@@ -24,15 +23,7 @@ from backend.core.api.v1.router import api_v1_router
 from backend.core.engines.task.outbox import OutboxEngine
 from backend.core.modules.diagnosis.orchestrator import execute_job
 from backend.core.modules.diagnosis.service import DiagnosisService
-from backend.core.modules.ticket.service import (
-    ST_CLOSED,
-    ST_CREATED,
-    ST_PENDING_ASSIGN,
-    ST_PROCESSING,
-    ST_RESOLVED,
-    WorkOrderService,
-    register_ticket_outbox_port,
-)
+from backend.core.modules.notification.http_port import register_notify_outbox_port
 from backend.core.workers.tasks.episode import (
     episode_merge,
     episode_recovery_confirm_scan,
@@ -73,10 +64,10 @@ _active_builds: list[list[int]] = []
 
 
 @pytest.fixture(autouse=True)
-def _ticket_outbox_port():
-    register_ticket_outbox_port()
+def _notify_outbox_port():
+    register_notify_outbox_port()
     yield
-    register_ticket_outbox_port()
+    register_notify_outbox_port()
 
 
 @pytest.fixture
@@ -225,8 +216,10 @@ def test_full_chain(db, api_client):
     assert run["candidates"], "候选非空"
     assert run["candidates"][0]["asset_id"] == env["asset_id"]
     intent = run["result"]["intents"][0]
-    assert intent["type"] == "create_ticket"
-    assert intent.get("ticket", {}).get("created") is True  # 处置意图已产生并执行
+    assert intent["type"] == "notify"
+    # 测试环境未配置启用的通知渠道：动作安全跳过并留痕，不产生外部副作用
+    assert intent["result"]["status"] == "SKIPPED"
+    assert intent["result"]["reason"] == "NO_ENABLED_CHANNEL"
 
     # ── 4. 事实卡 DTO（07 §3：故障时间/资产/指标数值/状态齐备）
     card = DiagnosisService().build_fact_card(db, sub["run_id"])["fact_card"]
@@ -237,23 +230,11 @@ def test_full_chain(db, api_client):
     assert card["metrics"] and card["metrics"][0]["value"] is not None
     assert card["metrics"][0]["metric_code"] == env["metric"].name
     assert card["metrics"][0]["unit"] == "percent"
-    assert card["tickets"], "事实卡带工单"
+    assert isinstance(card.get("intents", []), list), "事实卡带处置意图字段"
 
-    # ── 5. 工单：主单唯一 + CREATE outbox 投递后状态推进
-    orders = db.execute(
-        text("SELECT work_order_id, biz_no, status FROM work_order "
-             "WHERE incident_id = :i AND purpose = 'CREATE'"), {"i": iid}).fetchall()
-    assert len(orders) == 1
-    oid, order_biz, order_st = orders[0]
-    assert order_st == ST_CREATED and order_biz.startswith("TCK-")
-    ob = db.execute(
-        text("SELECT outbox_id FROM outbox WHERE operation_key = :k"),
-        {"k": f"CREATE:{inc['biz_no']}:{env['target'].target_code}:CREATE"}).scalar()
-    assert ob is not None
-    assert OutboxEngine(db).dispatch(ob, worker_id="TESTE2E-dispatch") == "CONFIRMED"
-    db.commit()
-    assert db.execute(text("SELECT status FROM work_order WHERE work_order_id = :o"),
-                      {"o": oid}).scalar() == ST_PENDING_ASSIGN
+    # ── 5. 处置记录：M4-55 工单下线后事件详情返回 dispositions（最近一次分析动作）
+    det = DiagnosisService().get_run(db, sub["run_id"])
+    assert det["status"] == "SUCCEEDED"
 
     # ── 6. 人工复核（reviews 端点：CAS 通过 + review_record/audit 落库）
     rev0 = db.execute(text("SELECT revision FROM incident WHERE incident_id = :i"),
@@ -299,27 +280,9 @@ def test_full_chain(db, api_client):
         text("SELECT status, recovered_at, cluster_fingerprint FROM incident "
              "WHERE incident_id = :i"), {"i": iid}).first()[:1] == ("RECOVERED",)
 
-    # ── 8. 工单关闭：状态推进至 CLOSED + CLOSE outbox 关单
-    svc = WorkOrderService()
-    o = svc.apply_transition(db, oid, ST_PROCESSING, actor="TESTE2E")
-    o = svc.apply_transition(db, oid, ST_RESOLVED, actor="TESTE2E")
-    o = svc.apply_transition(db, oid, ST_CLOSED, expected_revision=o.revision,
-                             actor="TESTE2E")
-    db.commit()
-    assert o.status == ST_CLOSED
-    close_rows = db.execute(
-        text("SELECT outbox_id, operation_key FROM outbox WHERE operation_key LIKE 'CLOSE:%' "
-             "AND destination = :d"), {"d": order_biz}).fetchall()
-    assert len(close_rows) == 1
-    assert OutboxEngine(db).dispatch(close_rows[0][0],
-                                     worker_id="TESTE2E-dispatch") == "CONFIRMED"
-
-    # 终态复核（失败时输出上下文）
+    # ── 8. 终态复核（失败时输出上下文）
     final_inc = db.execute(
         text("SELECT status, review_status FROM incident WHERE incident_id = :i"),
         {"i": iid}).first()
-    final_order = db.execute(text("SELECT status FROM work_order WHERE work_order_id = :o"),
-                             {"o": oid}).scalar()
     assert final_inc[0] == "RECOVERED" and final_inc[1] == "REVIEWED"
-    assert final_order == ST_CLOSED
     assert _episodes(db, source.source_id)[0]["incident_id"] == iid

@@ -158,25 +158,26 @@ try:
 except Exception:
     pass
 
-# 2.3 资产
-st, b = call("POST", "/api/v1/assets", json={
-    "name": TAG + "-order-api", "source_type": "TCD-CMDB",
-    "external_key": TAG + "-order-api", "asset_type": "Service",
-    "environment": "production", "aliases": ["order-api"]})
-asset = data_of(b)
-asset_id = (asset or {}).get("assetId") or (asset or {}).get("asset_id")
-check(st == 200, "2.3-2 资产登记", f"id={asset_id}")
+# 2.3 上游接入源（资产域已于 M4-56 下线，改为登记推送来源）
+st, b = call("POST", "/api/v1/alert-sources", json={
+    "code": TAG + "-src", "name": TAG + "-上游来源", "source_type": "WEBHOOK"})
+src = data_of(b) or {}
+src_id = src.get("source_id")
+check(st == 200 and str(src.get("token", "")).startswith("als_"),
+      "2.3-2 接入源登记并返回一次性 Token", f"id={src_id} status={st}")
 
-st, b = call("POST", "/api/v1/assets/resolve", json={
-    "source_type": "TCD-CMDB", "external_key": TAG + "-order-api", "environment": "production"})
-rdata = data_of(b)
-rid = (rdata or {}).get("assetId") or (rdata or {}).get("asset_id")
-check(rid == asset_id, "2.3-5 映射解析唯一命中", f"resolved={rid}")
+st, b = call("GET", "/api/v1/alert-sources")
+rows = data_of(b) or []
+check(st == 200 and any(r.get("source_id") == src_id for r in rows),
+      "2.3-3 接入源列表", f"status={st}")
+check(all("token" not in r for r in rows), "2.3-4 列表不回明文 Token", "masked only")
 
-st, b = call("POST", "/api/v1/assets/resolve", json={
-    "source_type": "TCD-CMDB", "external_key": TAG + "-order-api", "environment": "staging"})
-check(st == 200 and data_of(b).get("assetId") is None,
-      "2.3-6 MULTI/ZERO 进待绑定队列", f"resp={json.dumps(data_of(b), ensure_ascii=False)[:80]}")
+st, b = call("POST", f"/api/v1/alert-sources/{src_id}/rotate-token")
+check(st == 200 and str((data_of(b) or {}).get("token", "")).startswith("als_"),
+      "2.3-5 轮换 Token", f"status={st}")
+
+st, b = call("DELETE", f"/api/v1/alert-sources/{src_id}")
+check(st == 204, "2.3-6 删除未被引用的接入源", f"status={st}")
 
 # 2.4 图谱连接
 st, b = call("GET", "/api/v1/graph-connections")
@@ -254,7 +255,6 @@ st, b = call("PUT", "/api/v1/assistant/config", json={
     "config_id": cfg_id, "name": cfg_now.get("name"),
     "capability_routes": bad_routes,
     "knowledge_set_ids": cfg_now.get("knowledge_set_ids") or [],
-    "asset_scope_id": cfg_now.get("asset_scope_id"),
     "rule_set_id": cfg_now.get("rule_set_id"),
     "tool_set_id": cfg_now.get("tool_set_id"),
     "tool_enabled": cfg_now.get("tool_enabled") or {},
@@ -268,7 +268,7 @@ if st == 200:
     call("PUT", "/api/v1/assistant/config", json={
         "config_id": cfg_id, "name": cfg.get("name"), "capability_routes": {},
         "knowledge_set_ids": cfg.get("knowledge_set_ids") or [],
-        "asset_scope_id": cfg.get("asset_scope_id"), "rule_set_id": cfg.get("rule_set_id"),
+        "rule_set_id": cfg.get("rule_set_id"),
         "tool_set_id": cfg.get("tool_set_id"),
         "tool_enabled": cfg.get("tool_enabled") or {},
         "expected_revision": (data_of(b) or {}).get("revision") or None})
@@ -379,11 +379,8 @@ try:
     conn = psycopg2.connect(**DSN)
     conn.autocommit = True
     cur = conn.cursor()
-    cur.execute("DELETE FROM public.asset_alias WHERE asset_id IN "
-                "(SELECT asset_id FROM public.asset WHERE external_key LIKE %s)", (TAG + "%",))
-    cur.execute("DELETE FROM public.asset WHERE external_key LIKE %s", (TAG + "%",))
     cur.execute("DELETE FROM public.alert_source WHERE code LIKE %s", (TAG + "%",))
-    print("cleaned alert sources/assets")
+    print("cleaned alert sources")
     conn.close()
 except Exception as e:  # noqa: BLE001
     print("cleanup note:", type(e).__name__)

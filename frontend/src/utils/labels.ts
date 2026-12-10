@@ -59,6 +59,12 @@ export const INCIDENT_EPISODE_STATUS_LABELS: Record<string, string> = {
   MERGED: '已合并',
 }
 
+/** 事件复核状态 */
+export const REVIEW_STATUS_LABELS: Record<string, string> = {
+  PENDING: '待复核',
+  REVIEWED: '已复核',
+}
+
 /** 事件严重度 */
 export const SEVERITY_LABELS: Record<string, string> = {
   CRITICAL: '紧急',
@@ -100,16 +106,83 @@ export const JOB_STATUS_LABELS: Record<string, string> = {
   UNKNOWN: '未知',
 }
 
-/** 工单状态 */
-export const TICKET_STATUS_LABELS: Record<string, string> = {
-  CREATED: '已创建',
-  PENDING_ASSIGN: '待派单',
-  PROCESSING: '处理中',
-  RESOLVED: '已解决',
-  CLOSED: '已关闭',
-  CANCELED: '已取消',
-  MATCHED: '已匹配',
-  NA: '不适用',
+/** 任务类型（队列任务名 → 中文），未知类型回落原值 */
+export const JOB_TYPE_LABELS: Record<string, string> = {
+  'ingest.postprocess': '告警入库后处理',
+  'episode.merge': '告警归并',
+  'episode.associate': '事件关联',
+  'episode.recovery_confirm_scan': '恢复确认扫描',
+  'episode.no_recovery_scan': '超时未恢复扫描',
+  'diagnosis.run': '根因分析',
+  'diagnosis.execute': '根因分析执行',
+  'diagnosis.recompute': '根因分析重算',
+  'document.parse': '文档解析',
+  'document.chunk': '文档切分',
+  'document.index': '文档索引',
+  'document.process': '文档入库',
+  'document.vector_purge': '向量清理',
+  'document.index_consistency': '索引一致性检查',
+  'graph.build': '图谱构建',
+  'graph.purge': '图谱清理',
+  'metric.collect': '指标采集',
+  'metric.aggregate': '指标聚合',
+  'report.aggregate': '报表聚合',
+  'risk.forecast': '风险预测',
+  'risk.missed_scan': '漏报扫描',
+  'outbox.dispatch': '外部通知投递',
+  'outbox.dispatch_scan': '投递扫描',
+  'outbox.sent_timeout': '投递超时检查',
+  'job.lease_recover': '任务租约回收',
+  'job.pending_rescan': '待执行任务重扫',
+  'job.retry_due': '到期任务重试',
+  'job.execute': '任务执行',
+  'probe.heartbeat_scan': '探针心跳扫描',
+  'probe.offline_scan': '探针离线扫描',
+  'probe.deploy': '探针部署',
+  'delivery.rescan': '告警投递重扫',
+  'partition.maintainer': '分区维护',
+  'agent.archive': '会话归档',
+  'alert.archive': '告警归档',
+  'alert.receive_log_purge': '告警接收日志清理',
+  'datasource.sync': '数据源同步',
+  'rule.replay': '规则回放',
+  'release.container': '容器发布',
+  'unit.test': '单元测试',
+}
+
+/** 上游接入来源类型 */
+export const ALERT_SOURCE_TYPE_LABELS: Record<string, string> = {
+  WEBHOOK: '上游推送（Webhook）',
+  POLLING: '定时拉取',
+  PROBE: '探针上报',
+  MONITOR_ADAPTER: '监控平台适配',
+}
+
+/** Celery 队列 → 中文 */
+export const JOB_QUEUE_LABELS: Record<string, string> = {
+  'q.ingest': '数据接入',
+  'q.episode': '事件归并',
+  'q.diagnosis': '根因分析',
+  'q.document': '文档处理',
+  'q.graph': '图谱构建',
+  'q.metric': '指标采集',
+  'q.outbound': '外部投递',
+  'q.report': '报表聚合',
+  'q.risk': '风险预测',
+  'q.maintenance': '维护扫描',
+  'q.task': '常规任务',
+  'q.task.long': '长任务',
+}
+
+/** 处置动作状态 */
+export const DISPOSITION_STATUS_LABELS: Record<string, string> = {
+  OK: '已完成',
+  DISPATCHED: '已投递',
+  QUEUED: '排队中',
+  PENDING: '待执行',
+  FAILED: '失败',
+  SKIPPED: '已跳过',
+  UNKNOWN: '未知',
 }
 
 /** 风险预测状态 */
@@ -159,26 +232,12 @@ export const DOC_STATUS_LABELS: Record<string, string> = {
   INDEX_STALE: '索引过期',
 }
 
-/** 知识库 / Wiki 数据源状态 */
+/** 知识库文档状态 */
 export const KNOWLEDGE_STATUS_LABELS: Record<string, string> = {
   ACTIVE: '启用',
   DISABLED: '停用',
   REMOVED: '已移除',
 }
-
-/** 知识库分级（密级） */
-export const KNOWLEDGE_GRADE_LABELS: Record<string, string> = {
-  PUBLIC: '公开',
-  INTERNAL: '内部',
-  CONFIDENTIAL: '机密',
-}
-
-/** 知识库分级可选项（表单下拉） */
-export const KNOWLEDGE_GRADE_OPTIONS: { value: string; label: string }[] = [
-  { value: 'PUBLIC', label: '公开' },
-  { value: 'INTERNAL', label: '内部' },
-  { value: 'CONFIDENTIAL', label: '机密' },
-]
 
 /** 发布记录状态 */
 export const RELEASE_STATUS_LABELS: Record<string, string> = {
@@ -211,12 +270,6 @@ export const CREDENTIAL_STATUS_LABELS: Record<string, string> = {
   EXPIRED: '已过期',
   REVOKED: '已吊销',
   DISABLED: '停用',
-}
-
-/** 图谱构建前的资产匹配动作 */
-export const ASSET_MATCH_ACTION_LABELS: Record<string, string> = {
-  REUSE: '复用已有资产',
-  NEW: '新建资产',
 }
 
 /** 规则回放结论 */
@@ -260,7 +313,7 @@ export const DOC_TYPE_LABELS: Record<string, string> = {
   EXCEL: 'Excel',
   HTML: 'HTML',
   MD: 'Markdown',
-  WIKI: 'Wiki 页面',
+  WIKI: 'Wiki 页面', // 仅历史数据展示；M4-44 起不再产生该类型
   CASE: '案例',
 }
 
@@ -364,12 +417,9 @@ export const EVENT_CODE_LABELS: Record<string, string> = {
   knowledge_set_created: '新建知识集',
   knowledge_set_updated: '修改知识集',
   knowledge_set_deleted: '删除知识集',
+  assistant_config_deleted: '删除智能体配置',
   knowledge_set_member_added: '知识集新增成员',
   knowledge_set_member_removed: '知识集移除成员',
-  knowledge_wiki_source_created: '新建 Wiki 数据源',
-  knowledge_wiki_source_updated: '修改 Wiki 数据源',
-  knowledge_wiki_source_status: 'Wiki 数据源状态变更',
-  knowledge_wiki_sync: 'Wiki 同步',
   knowledge_case_ingested: '案例入库',
   knowledge_deprecate: '知识弃用',
   knowledge_chunk_config_updated: '知识分段配置更新',
@@ -396,11 +446,10 @@ export const EVENT_CODE_LABELS: Record<string, string> = {
   probe_deleted: '删除探针',
   probe_buffer_dropped: '探针缓冲丢弃',
   probe_buffer_reconciled: '探针缓冲对账',
-  // 工单
-  work_order_transition: '工单状态流转',
-  ticket_target_created: '新建工单投递目标',
-  ticket_target_updated: '修改工单投递目标',
-  ticket_external_sync: '工单外部同步',
+  // 通知（工单下线后由通知渠道承接对外动作）
+  notify_channel_created: '新建通知渠道',
+  notify_channel_updated: '修改通知渠道',
+  notify_channel_tested: '通知渠道测试',
   // 图谱
   graph_connection_created: '新建图谱连接',
   graph_connection_updated: '修改图谱连接',
@@ -444,7 +493,6 @@ export const SUBJECT_TYPE_LABELS: Record<string, string> = {
   ROLE: '角色',
   SYSTEM: '系统',
   PROBE: '探针',
-  WORK_ORDER: '工单',
   API_KEY: '接口密钥',
   EMBED: '内嵌令牌',
   ORGANIZATION: '组织',
@@ -452,6 +500,7 @@ export const SUBJECT_TYPE_LABELS: Record<string, string> = {
   MENU: '菜单',
   CONTAINER: '容器',
   KNOWLEDGE: '知识库',
+  ASSISTANT: '智能体',
 }
 
 /** 审计对象类型（大小写混用，统一小写归一后匹配） */
@@ -464,11 +513,9 @@ export const OBJECT_TYPE_LABELS: Record<string, string> = {
   organization: '组织',
   org: '组织',
   incident: '事件',
-  ticket: '工单',
-  work_order: '工单',
+  notify_channel: '通知渠道',
   knowledge_document: '知识文档',
   knowledge_set: '知识集',
-  knowledge_wiki_source: 'Wiki 数据源',
   probe: '探针',
   graph_connection: '图谱连接',
   graph_build: '图谱构建',
@@ -477,7 +524,6 @@ export const OBJECT_TYPE_LABELS: Record<string, string> = {
   rule_set: '规则集',
   assistant_config: '智能体配置',
   tool_set: '工具集',
-  asset_scope: '资产范围',
   model_provider: '模型供应商',
   model_config: '模型',
   model_route: '能力路由',
@@ -509,7 +555,6 @@ export const TOOL_LABELS: Record<string, string> = {
   'incident.search': '事件查询',
   'incident.get': '事件详情',
   'evidence.get': '证据摘要',
-  'ticket.search': '工单查询',
   'knowledge.search': '知识库检索',
   'metric.query': '指标查询',
   'rule.list': '规则清单',
@@ -530,21 +575,8 @@ export function toolLabel(code: unknown): string {
   return TOOL_LABELS[raw] ?? raw
 }
 
-/** 资产发现渠道 → 中文 */
-export const ASSET_ORIGIN_LABELS: Record<string, string> = {
-  PROBE: '探针采集',
-  DATASOURCE: '数据源接入',
-  ALERT: '告警归集',
-  CMDB: 'CMDB 导入',
-  MANUAL: '手工登记',
-}
-
 export function assetTypeLabel(value: unknown): string {
   return labelOf(ASSET_TYPE_LABELS, value)
-}
-
-export function assetOriginLabel(value: unknown): string {
-  return labelOf(ASSET_ORIGIN_LABELS, value)
 }
 
 export function objectTypeLabel(type: unknown): string {

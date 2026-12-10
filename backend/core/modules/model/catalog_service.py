@@ -31,13 +31,16 @@ from backend.core.engines.model_gateway.models import (
     ModelRoute,
 )
 from backend.core.modules.audit.service import record
+from backend.core.modules.model.capability_specs import validate_params
 from backend.shared.common.errors import ApiError
 from backend.shared.common.timeutil import utcnow
 
-CAPABILITIES: tuple[str, ...] = (
-    CAPABILITY_CHAT, CAPABILITY_EMBEDDING, CAPABILITY_RERANK, CAPABILITY_OCR)
 CAPABILITY_UNKNOWN = "UNKNOWN"
 CAPABILITY_OTHER = "OTHER"
+
+CAPABILITIES: tuple[str, ...] = (
+    CAPABILITY_CHAT, CAPABILITY_EMBEDDING, CAPABILITY_RERANK, CAPABILITY_OCR,
+    CAPABILITY_OTHER)
 
 # 供应商 /models 往往把对话、向量、重排、图像、语音混在一个清单里，历史模型也
 # 不会主动下线。这里按模型名做「保守分类」：只有命中明确特征才归类，识别不了的
@@ -385,6 +388,7 @@ class ModelCatalogService:
         temperature: float | None = None, enabled: bool = True,
         make_default_route: bool = True, route_key: str | None = None,
         priority: int = 100, operator: str = "system",
+        params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         provider = session.get(ModelProvider, int(provider_id))
         if provider is None:
@@ -393,6 +397,7 @@ class ModelCatalogService:
         capability = self._capability(capability)
         model_name = self._model_name(model_name)
         self._validate_limits(max_tokens, temperature)
+        cleaned_params = validate_params(capability, params)
         dup = session.execute(
             select(ModelConfig.config_id).where(
                 ModelConfig.provider_id == int(provider_id),
@@ -408,6 +413,7 @@ class ModelCatalogService:
             provider_id=int(provider_id), model_name=model_name,
             capability=capability, max_tokens=max_tokens,
             temperature=temperature, enabled=bool(enabled),
+            params_json=cleaned_params or None,
             created_at=now, created_by=operator, updated_at=now, updated_by=operator,
         )
         session.add(row)
@@ -448,6 +454,10 @@ class ModelCatalogService:
                     details={"field": "capability", "reason": "route_in_use",
                              "route_ids": route_ids})
             row.capability = new_capability
+            # 能力换了，旧能力的专属参数不再适用；未显式提交 params 时清空，
+            # 避免 OCR 参数残留在对话模型上被 /model-configs 展示成脏数据。
+            if "params" not in patch:
+                row.params_json = None
         if patch.get("provider_id") is not None:
             provider = session.get(ModelProvider, int(patch["provider_id"]))
             if provider is None:
@@ -481,6 +491,9 @@ class ModelCatalogService:
         if "temperature" in patch:
             self._validate_limits(None, patch.get("temperature"))
             row.temperature = patch.get("temperature")
+        if "params" in patch:
+            cleaned = validate_params(row.capability, patch.get("params"))
+            row.params_json = cleaned or None
         if "enabled" in patch and patch["enabled"] is not None:
             new_enabled = bool(patch["enabled"])
             if not new_enabled:
@@ -808,6 +821,7 @@ class ModelCatalogService:
             "model_name": row.model_name,
             "max_tokens": int(row.max_tokens) if row.max_tokens is not None else None,
             "temperature": float(row.temperature) if row.temperature is not None else None,
+            "params": dict(row.params_json or {}),
             "enabled": bool(row.enabled),
             "created_at": row.created_at,
             "updated_at": row.updated_at,

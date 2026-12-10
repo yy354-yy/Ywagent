@@ -6,6 +6,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { useToastStore } from '@/stores/toast'
 import ListPageTemplate from '@/views/templates/ListPageTemplate.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -15,7 +16,6 @@ import ErrorState from '@/components/ui/ErrorState.vue'
 import { ISSUE_SEVERITY_LABELS, RULE_STATUS_LABELS, RULE_VERDICT_LABELS, VERDICT_STATUS_LABELS, labelOf } from '@/utils/labels'
 import {
   deleteRuleVersion,
-  fetchAssets,
   fetchRuleDslSchema,
   fetchRuleVersion,
   fetchRules,
@@ -27,7 +27,6 @@ import {
   updateRuleDraft,
 } from '@/api/endpoints'
 import type {
-  AssetDto,
   RuleDslConditionKindDto,
   RuleDslFieldDto,
   RuleDslSchemaDto,
@@ -39,25 +38,23 @@ import type {
 
 const toast = useToastStore()
 
+/** 规则动作类型中文名（提交仍用英文 code） */
+const ACTION_TYPE_TEXT: Record<string, string> = {
+  notify: '发送通知',
+  analysis_task: '生成分析任务',
+  attach_evidence: '附加证据',
+  create_ticket: '建单（已下线）',
+}
+
 const items = ref<RuleVersionRowDto[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = 10
 const loading = ref(false)
 const error = ref('')
 const filterCode = ref('')
 const filterStatus = ref('')
 const actingId = ref<number | null>(null)
-const assets = ref<AssetDto[]>([])
-
-async function loadAssets(): Promise<void> {
-  try {
-    const res = await fetchAssets({ page: 1, pageSize: 200 })
-    assets.value = res.items
-  } catch {
-    assets.value = []
-  }
-}
 
 async function load(): Promise<void> {
   loading.value = true
@@ -376,7 +373,7 @@ function toggleList(path: string, option: string, checked: boolean): void {
 
 function addAction(): void {
   if (!Array.isArray(visual.body.actions)) visual.body.actions = []
-  visual.body.actions.push({ type: 'create_ticket', policy: '' })
+  visual.body.actions.push({ type: 'notify', channels: [] })
 }
 
 function removeAction(index: number): void {
@@ -517,10 +514,10 @@ async function publish(row: RuleVersionRowDto): Promise<void> {
   }
 }
 
-async function toggle(row: RuleVersionRowDto): Promise<void> {
+async function toggle(row: RuleVersionRowDto, next?: boolean): Promise<void> {
   actingId.value = row.rule_version_id
   try {
-    const enabled = row.status === 'DISABLED'
+    const enabled = next ?? row.status === 'DISABLED'
     await setRuleEnabled(row.rule_version_id, row.revision, enabled)
     toast.success(`${row.code} v${row.version} 已${enabled ? '启用' : '停用'}`)
     await load()
@@ -556,36 +553,73 @@ async function remove(row: RuleVersionRowDto): Promise<void> {
 /* ---------- 回放 ---------- */
 const replayOpen = ref(false)
 const replayTarget = ref<RuleVersionRowDto | null>(null)
-const replayForm = reactive({ start: '', end: '', assetId: null as number | null })
+const replayForm = reactive({ start: '', end: '', assetId: '' })
 const replayResult = ref<RuleReplayDto | null>(null)
 const replayError = ref('')
 const replaying = ref(false)
+const replayNeedsAsset = ref(false)
+const replayMetaLoading = ref(false)
+
+/** 规则是否按单对象取证：metric / asset_attr / 非空 topology 需要具体 asset_id；ALERT 可全量。 */
+function ruleNeedsAsset(node: unknown): boolean {
+  if (node == null || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(ruleNeedsAsset)
+  const obj = node as Record<string, unknown>
+  const op = String(obj.op ?? '').toUpperCase()
+  if (op === 'METRIC' || op === 'ASSET_ATTR') return true
+  // 原始 DSL 条件叶子没有 op，只有 metric/asset_attr 键；编译后的树才带 op。
+  if (obj.metric != null || obj.asset_attr != null) return true
+  const topology = obj.topology
+  if (topology != null) {
+    if (typeof topology === 'object') {
+      if (Object.keys(topology as Record<string, unknown>).length > 0) return true
+    } else if (String(topology).trim() !== '') {
+      return true
+    }
+  }
+  return Object.entries(obj)
+    .filter(([key]) => key !== 'topology')
+    .some(([, value]) => ruleNeedsAsset(value))
+}
 
 function isoLocal(d: Date): string {
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`
 }
 
-function openReplay(row: RuleVersionRowDto): void {
+async function openReplay(row: RuleVersionRowDto): Promise<void> {
   replayTarget.value = row
   const end = new Date()
   const start = new Date(end.getTime() - 60 * 60 * 1000)
   replayForm.start = isoLocal(start)
   replayForm.end = isoLocal(end)
-  replayForm.assetId = null
+  replayForm.assetId = ''
   replayResult.value = null
   replayError.value = ''
+  replayNeedsAsset.value = false
+  replayMetaLoading.value = true
   replayOpen.value = true
-  void loadAssets()
+  try {
+    const detail = await fetchRuleVersion(row.rule_version_id)
+    replayNeedsAsset.value = ruleNeedsAsset(detail.body)
+  } catch {
+    replayNeedsAsset.value = false
+  } finally {
+    replayMetaLoading.value = false
+  }
 }
 
 async function runReplay(): Promise<void> {
-  if (!replayTarget.value) return
+  if (!replayTarget.value || replayMetaLoading.value) return
+  if (replayNeedsAsset.value && !replayForm.assetId.trim()) {
+    replayError.value = '该规则按对象取证，请填写对象标识（asset_id）'
+    return
+  }
   replaying.value = true
   replayError.value = ''
   replayResult.value = null
   try {
-    const asset = replayForm.assetId ?? null
+    const asset = replayForm.assetId.trim() ? Number(replayForm.assetId) : null
     replayResult.value = await replayRule(replayTarget.value.rule_version_id, {
       start: replayForm.start,
       end: replayForm.end,
@@ -633,8 +667,18 @@ async function runReplay(): Promise<void> {
 
     <ErrorState v-if="error" :text="error" @retry="load" />
     <BaseTable v-else :columns="columns" :rows="items" row-key="rule_version_id" :loading="loading">
-      <template #cell-status="{ value }">
-        <StatusTag :tone="tone(String(value))" :text="labelOf(RULE_STATUS_LABELS, value)" />
+      <template #cell-status="{ row }">
+        <span class="toggle-cell" :class="{ 'is-off': (row as RuleVersionRowDto).status !== 'PUBLISHED' }">
+          <BaseSwitch
+            size="sm"
+            :model-value="(row as RuleVersionRowDto).status === 'PUBLISHED'"
+            :disabled="(row as RuleVersionRowDto).status === 'DRAFT'"
+            :loading="actingId === (row as RuleVersionRowDto).rule_version_id"
+            :label="`规则 ${(row as RuleVersionRowDto).code} v${(row as RuleVersionRowDto).version} 启用状态`"
+            @change="(v: boolean) => toggle(row as RuleVersionRowDto, v)"
+          />
+          <span>{{ labelOf(RULE_STATUS_LABELS, (row as RuleVersionRowDto).status) }}</span>
+        </span>
       </template>
       <template #cell-published_at="{ value }">
         <span class="mono">{{ fmt(value as string | null) }}</span>
@@ -649,13 +693,6 @@ async function runReplay(): Promise<void> {
             @click="publish(row as RuleVersionRowDto)"
           >
             发布
-          </BaseButton>
-          <BaseButton
-            v-if="(row as RuleVersionRowDto).status !== 'DRAFT'"
-            :loading="actingId === (row as RuleVersionRowDto).rule_version_id"
-            @click="toggle(row as RuleVersionRowDto)"
-          >
-            {{ (row as RuleVersionRowDto).status === 'DISABLED' ? '启用' : '停用' }}
           </BaseButton>
           <BaseButton @click="openReplay(row as RuleVersionRowDto)">回放</BaseButton>
           <BaseButton type="danger" @click="remove(row as RuleVersionRowDto)">删除</BaseButton>
@@ -693,8 +730,7 @@ async function runReplay(): Promise<void> {
           >
             YAML 导入
           </BaseButton>
-          <span v-if="revision != null" class="hint">修订号 revision={{ revision }}</span>
-          <span v-if="dsl" class="hint">{{ dsl.schema_version }}</span>
+          <span v-if="revision != null" class="hint">修订 {{ revision }}</span>
         </div>
 
         <div v-if="draftMode === 'VISUAL' && dsl" class="visual">
@@ -710,9 +746,18 @@ async function runReplay(): Promise<void> {
                 <label class="vfield">
                   <span>动作类型</span>
                   <select v-model="action.type">
-                    <option v-for="opt in dsl.implemented.action_type" :key="opt" :value="opt">{{ opt }}</option>
+                    <option v-for="opt in dsl.implemented.action_type" :key="opt" :value="opt">
+                      {{ ACTION_TYPE_TEXT[opt] ?? opt }}
+                    </option>
                   </select>
                 </label>
+                <BaseInput
+                  v-if="action.type === 'notify'"
+                  :model-value="Array.isArray(action.channels) ? action.channels.join(', ') : ''"
+                  label="通知渠道编码（逗号分隔，留空用默认渠道）"
+                  placeholder="ops-webhook, oncall-sms"
+                  @update:model-value="(v: string) => action.channels = v.split(',').map((s: string) => s.trim()).filter(Boolean)"
+                />
                 <BaseInput v-model="action.policy" label="动作策略（可选）" />
                 <BaseButton type="danger" @click="removeAction(index)">移除</BaseButton>
               </div>
@@ -777,7 +822,7 @@ async function runReplay(): Promise<void> {
                 <option value="any">任一满足 (any)</option>
               </select>
             </h4>
-            <p class="hint">可视化仅编辑扁平条件组；嵌套 all/any/not 请切换 JSON 高级模式。</p>
+            <p class="hint">可视化只编辑扁平条件组，嵌套条件请用 JSON 模式。</p>
             <div v-for="(row, index) in visual.rows" :key="index" class="condition-row">
               <label class="vfield">
                 <span>条件类型</span>
@@ -859,17 +904,14 @@ async function runReplay(): Promise<void> {
           <BaseInput v-model="replayForm.start" label="开始时间（ISO8601）" placeholder="2026-12-03T09:00:00" />
           <BaseInput v-model="replayForm.end" label="结束时间（ISO8601）" placeholder="2026-12-03T10:00:00" />
         </div>
-        <label class="field-inline">
-          <span class="label">资产（可不选 = 按规则 scope）</span>
-          <select v-model="replayForm.assetId">
-            <option :value="null">不指定</option>
-            <option v-for="a in assets" :key="a.assetId" :value="a.assetId">
-              #{{ a.assetId }} · {{ a.name }}（{{ a.assetType }} · {{ a.environment }}）
-            </option>
-          </select>
-        </label>
+        <BaseInput
+          v-if="replayNeedsAsset"
+          v-model="replayForm.assetId"
+          label="回放对象标识（asset_id）"
+          placeholder="填图谱节点的对象标识数字"
+        />
         <div class="replay-actions">
-          <BaseButton type="primary" :loading="replaying" @click="runReplay">执行回放</BaseButton>
+          <BaseButton type="primary" :loading="replaying || replayMetaLoading" @click="runReplay">执行回放</BaseButton>
         </div>
         <p v-if="replayError" class="err" role="alert">{{ replayError }}</p>
         <template v-if="replayResult">
@@ -881,11 +923,16 @@ async function runReplay(): Promise<void> {
                 :text="labelOf(RULE_VERDICT_LABELS, replayResult.verdict)"
               />
               <span class="label spacing">结论</span>{{ labelOf(VERDICT_STATUS_LABELS, replayResult.conclusion) }}
-              <span class="label spacing">建单</span>{{ replayResult.create_ticket_intent ? '是' : '否' }}
+              <span class="label spacing">动作</span>{{
+                replayResult.notify_intent ? '发送通知'
+                : replayResult.analysis_intent ? '生成分析任务'
+                : replayResult.create_ticket_intent ? '建单（已下线）'
+                : '无'
+              }}
               <span class="label spacing">偏离基线</span>{{ replayResult.differs_from_baseline ? '是' : '否' }}
             </p>
             <p class="mono">window: {{ replayResult.window.start }} → {{ replayResult.window.end }}
-              · asset: {{ replayResult.window.asset_id ?? '—' }}</p>
+              · 对象：{{ replayResult.window.asset_id != null ? `#${replayResult.window.asset_id}` : '全量' }}</p>
           </div>
           <h4 class="sub">条件明细 condition_details</h4>
           <pre class="json">{{ JSON.stringify(replayResult.condition_details, null, 2) }}</pre>

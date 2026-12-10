@@ -142,10 +142,7 @@ function fmtValue(r: ReportResultDto | null): string {
       <div>
         <p class="page-kicker">分析 · REPORTS</p>
         <h2 class="page-title">报表分析</h2>
-        <p class="hint">
-          六项口径由配置表 report_metric 驱动（03 §18）；窗口左闭右开，最长 366 天。
-          结果按资产范围与权限版本缓存，口径停用返回 409。
-        </p>
+        <p class="hint">窗口最长 366 天。</p>
       </div>
       <div class="head-actions">
         <BaseButton :loading="loading" @click="runAll">全部计算</BaseButton>
@@ -270,12 +267,11 @@ function fmtValue(r: ReportResultDto | null): string {
   margin: 5px 0 0;
 }
 .card {
-  border: 1px solid var(--line-strong);
-  border-radius: 16px;
-  padding: 16px 18px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0) 32%), rgba(14, 19, 23, 0.58);
-  box-shadow: var(--edge), var(--e1);
-  background-clip: padding-box;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
 }
 .filters {
   display: grid;
@@ -307,10 +303,10 @@ function fmtValue(r: ReportResultDto | null): string {
   gap: 12px;
 }
 .metric-card {
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 15px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0) 34%), rgba(12, 17, 21, 0.5);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 14px 15px;
+  background: rgba(255, 255, 255, 0.02);
   cursor: pointer;
   transition: border-color 160ms ease, background 160ms ease;
 }

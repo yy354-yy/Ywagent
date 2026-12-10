@@ -776,13 +776,3 @@ class IncidentService:
         return dict(row)
 
 
-def recompute_incident_for_episode(session: Any, episode_id: int) -> None:
-    """模块间入口（alert 归并侧回调）：按发作所属事件重算状态。"""
-    from backend.shared.persistence.base import current_session  # noqa: F401
-
-    iid = session.execute(
-        text("SELECT incident_id FROM public.alert_episode WHERE episode_id = :eid"),
-        {"eid": episode_id},
-    ).scalar()
-    if iid:
-        IncidentService().on_episode_status_changed(session, int(iid))

@@ -293,17 +293,7 @@ class DiagnosisService:
                 "at": content.get("last_ts"),
             })
 
-        # 事实卡工单区（M1-WO-02 落地后）：事件下内置工单摘要
-        tickets = session.execute(
-            text(
-                "SELECT w.public_id, w.biz_no, w.status, w.purpose, t.target_code "
-                "FROM public.work_order w "
-                "JOIN public.ticket_target t ON t.target_id = w.ticket_target_id "
-                "WHERE w.incident_id = :iid ORDER BY w.work_order_id"
-            ),
-            {"iid": run.incident_id},
-        ).mappings().all()
-
+        # M4-55：工单下线，事实卡不再带 tickets 区；处置动作在 intents 中
         return {
             "fact_card": {
                 "incident": {
@@ -330,15 +320,6 @@ class DiagnosisService:
                 "impact": run.impact_json
                 or {"observed": [], "potential": [], "confirmed_no": [], "unknown": []},
                 "metrics": metrics,
-                # 07 §3：tickets 用业务编号 no；保留 biz_no/public_id 供既有读取方。
-                "tickets": [
-                    {
-                        "no": r["biz_no"], "status": r["status"], "biz_no": r["biz_no"],
-                        "public_id": r["public_id"], "purpose": r["purpose"],
-                        "target_code": r["target_code"],
-                    }
-                    for r in tickets
-                ],
                 "intents": result.get("intents", []),
                 "meta": {
                     "rule_version_id": run.rule_version_id,

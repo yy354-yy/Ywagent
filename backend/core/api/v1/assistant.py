@@ -31,7 +31,6 @@ class AssistantConfigIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     capability_routes: dict[str, str] = Field(default_factory=dict)
     knowledge_set_ids: list[int] = Field(default_factory=list)
-    asset_scope_id: int | None = None
     rule_set_id: int | None = None
     tool_set_id: int | None = None
     tool_enabled: dict[str, Any] = Field(default_factory=dict)
@@ -46,24 +45,6 @@ class PublishIn(BaseModel):
     """发布请求体。"""
 
     config_id: int
-
-
-class AssetScopeIn(BaseModel):
-    """资产范围（M3-05）。"""
-
-    name: str = Field(min_length=1, max_length=128)
-    business: str | None = Field(default=None, max_length=64)
-    environments: list[str] = Field(default_factory=list)
-    asset_ids: list[int] = Field(default_factory=list)
-
-
-class AssetScopePatch(BaseModel):
-    name: str | None = Field(default=None, max_length=128)
-    business: str | None = Field(default=None, max_length=64)
-    environments: list[str] | None = None
-    asset_ids: list[int] | None = None
-    status: str | None = Field(default=None, max_length=16)
-    expected_revision: int | None = Field(default=None, ge=1)
 
 
 class ToolSetIn(BaseModel):
@@ -100,7 +81,7 @@ def save_config(
         return _svc().save_draft(
             name=body.name, capability_routes=body.capability_routes,
             knowledge_set_ids=body.knowledge_set_ids,
-            asset_scope_id=body.asset_scope_id, rule_set_id=body.rule_set_id,
+            rule_set_id=body.rule_set_id,
             tool_set_id=body.tool_set_id,
             tool_enabled=body.tool_enabled,
             prompt_template_ref=body.prompt_template_ref,
@@ -178,33 +159,13 @@ def rollback_config(
                                     operator=_operator(user))}
 
 
-@router.get("/asset-scopes")
-def list_asset_scopes(
+@router.delete("/configs/{config_id}")
+def delete_config(
+    config_id: int,
     user: AuthContext = Depends(require_permission("assistant:manage")),
 ) -> dict:
-    return {"data": _svc().list_asset_scopes()}
-
-
-@router.post("/asset-scopes")
-def create_asset_scope(
-    body: AssetScopeIn,
-    user: AuthContext = Depends(require_permission("assistant:manage")),
-) -> dict:
-    return {"data": _svc().create_asset_scope(
-        name=body.name, business=body.business, environments=body.environments,
-        asset_ids=body.asset_ids, operator=_operator(user))}
-
-
-@router.put("/asset-scopes/{scope_id}")
-def update_asset_scope(
-    scope_id: int,
-    body: AssetScopePatch,
-    user: AuthContext = Depends(require_permission("assistant:manage")),
-) -> dict:
-    values = body.model_dump(exclude_unset=True)
-    expected = values.pop("expected_revision", None)
-    return {"data": _svc().update_asset_scope(
-        scope_id, values, expected_revision=expected, operator=_operator(user))}
+    """删除智能体草稿；已有发布记录时 409（发布快照不可变）。"""
+    return {"data": _svc().delete_config(config_id, operator=_operator(user))}
 
 
 @router.get("/tool-sets")

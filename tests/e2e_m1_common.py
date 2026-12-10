@@ -19,7 +19,6 @@ from backend.core.modules.alert.models import (
     AlertSourceContract,
 )
 from backend.core.modules.metric.models import MetricDefinition
-from backend.core.modules.ticket.models import TicketTarget
 
 OP = "pytest-e2e"
 ENV = "TESTE2E"
@@ -88,12 +87,10 @@ def import_topology(builds: list[int]) -> dict:
 
 
 def db_asset_id(db, external_key: str) -> int:
-    row = db.execute(
-        text("SELECT asset_id FROM asset WHERE external_key = :k AND environment = :e"),
-        {"k": external_key, "e": ENV},
-    ).first()
-    assert row is not None, f"拓扑资产未登记: {external_key}"
-    return int(row[0])
+    """M4-56：资产表已下线，对象标识按外部键哈希计算。"""
+    from backend.shared.identity.object_key import object_id
+
+    return object_id(external_key, source_type="TESTE2E-cmdb")
 
 
 # ------------------------------------------------------------------ 指标
@@ -161,7 +158,7 @@ conclusion:
   code: suspected_connection_pressure
   severity: high
 actions:
-  - type: create_ticket
+  - type: notify
     policy: {policy}
 """
 
@@ -223,24 +220,14 @@ def make_source(db) -> AlertSource:
     return src
 
 
-# ------------------------------------------------------------------ 工单目标
-
-def make_ticket_target(db, code: str | None = None) -> TicketTarget:
-    t = TicketTarget(
-        target_code=code or f"teste2e-policy-{uid()}",
-        name="TESTE2E 内置工单目标", channel="BUILTIN",
-        params_json={"severity": "HIGH"}, enabled=True, created_by=OP,
-    )
-    db.add(t)
-    db.commit()
-    return t
-
-
 # ------------------------------------------------------------------ 环境组装
 
 def build_e2e_env(db, *, with_metric_samples: bool = True,
                   with_topology: bool = False) -> dict:
-    """一键前置：拓扑发布 + 指标登记(+样本) + 来源 + 规则发布 + 工单目标。"""
+    """一键前置：拓扑发布 + 指标登记(+样本) + 来源 + 规则发布。
+
+    M4-55 起工单域下线：规则动作为 notify（无渠道时安全跳过，不产生外部副作用）。
+    """
     builds: list[int] = []
     topo = import_topology(builds)
     asset_id = db_asset_id(db, topo["db_external_key"])
@@ -248,12 +235,11 @@ def build_e2e_env(db, *, with_metric_samples: bool = True,
     base = None
     if with_metric_samples:
         base = ingest_usage_samples(db, md.metric_id, asset_id)
-    target = make_ticket_target(db)
-    rv = publish_rule(db, md.name, target.target_code, with_topology=with_topology)
+    rv = publish_rule(db, md.name, "TESTE2E-notify", with_topology=with_topology)
     source = make_source(db)
     return {
         "topo": topo, "builds": builds, "asset_id": asset_id,
-        "metric": md, "metric_base": base, "target": target,
+        "metric": md, "metric_base": base,
         "rule": rv, "source": source,
     }
 
@@ -292,25 +278,15 @@ def cleanup_e2e(engine) -> None:
             job_ids += _ids(conn, f"SELECT job_id FROM job WHERE job_id IN "
                                   f"(SELECT job_id FROM analysis_run "
                                   f"WHERE run_id IN ({_in(run_ids)}))")
-        order_sql = (f"SELECT work_order_id FROM work_order WHERE incident_id "
-                     f"IN ({_in(inc_ids)}) OR created_by = '{OP}'") \
-            if inc_ids else "SELECT 0 WHERE 1=0"
-        order_ids = _ids(conn, order_sql)
         inc_text = ",".join(f"'{i}'" for i in inc_ids)
 
         stmts = [
-            f"DELETE FROM work_order_update WHERE work_order_id IN ({_in(order_ids)})",
-            f"DELETE FROM outbox WHERE (operation_key LIKE '%TESTE2E%' "
-            f"OR operation_key LIKE '%teste2e%') OR created_by = '{OP}' "
-            f"OR destination IN (SELECT biz_no FROM work_order WHERE incident_id "
-            f"IN ({_in(inc_ids)}) OR created_by = '{OP}')",
-            f"DELETE FROM work_order WHERE work_order_id IN ({_in(order_ids)})",
+            f"DELETE FROM outbox WHERE operation_key LIKE '%TESTE2E%' "
+            f"OR operation_key LIKE '%teste2e%' OR created_by = '{OP}'",
             f"DELETE FROM evidence WHERE run_id IN ({_in(run_ids)}) OR created_by = '{OP}'",
             f"DELETE FROM analysis_run WHERE run_id IN ({_in(run_ids)}) OR created_by = '{OP}'",
             f"DELETE FROM job_attempt WHERE job_id IN ({_in(job_ids)})",
             f"DELETE FROM job WHERE job_id IN ({_in(job_ids)})",
-            f"DELETE FROM ticket_target WHERE (target_code LIKE 'TESTE2E%' "
-            f"OR target_code LIKE 'teste2e%') OR created_by = '{OP}'",
             f"DELETE FROM review_record WHERE incident_id IN ({_in(inc_ids)}) "
             f"OR created_by = '{OP}'",
             f"DELETE FROM audit_log WHERE created_by = '{OP}' "
@@ -340,12 +316,6 @@ def cleanup_e2e(engine) -> None:
             "FROM rule_version WHERE code LIKE 'TESTE2E%')",
             f"DELETE FROM rule_version WHERE code LIKE 'TESTE2E%' OR created_by = '{OP}'",
             f"DELETE FROM rule_set WHERE name LIKE 'TESTE2E%' OR created_by = '{OP}'",
-            f"DELETE FROM asset_alias WHERE asset_id IN (SELECT asset_id FROM asset "
-            f"WHERE source_type = '{CMDB}' OR created_by = '{OP}')",
-            f"DELETE FROM asset_match_pending WHERE source_type = '{CMDB}' "
-            f"OR resolved_asset_id IN (SELECT asset_id FROM asset "
-            f"WHERE source_type = '{CMDB}')",
-            f"DELETE FROM asset WHERE source_type = '{CMDB}' OR created_by = '{OP}'",
             f"DELETE FROM release_activation_history WHERE created_by = '{OP}'",
             f"DELETE FROM release_active_pointer WHERE created_by = '{OP}'",
             f"DELETE FROM release_record WHERE created_by = '{OP}'",

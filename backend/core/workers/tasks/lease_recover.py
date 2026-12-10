@@ -1,6 +1,7 @@
-﻿"""job.lease_recover（beat，06 §13.10）：扫 RUNNING 且 lease_until < now()。
+"""job.lease_recover（beat，06 §13.10）：扫 RUNNING 且 lease_until < now()。
 
-三分支（06 §13.1 租约回收）：
+四分支（06 §13.1 租约回收）：
+- 已请求取消且未开始外部写 → CANCELED（不得把"已取消"的 job 复活成待执行）；
 - 无副作用且有预算 → PENDING（清租约，交 pending_rescan 重投）；
 - 已开始外部写（side_effect_started_at 非空）→ UNKNOWN（禁自动重执行，人工对账）；
 - 预算耗尽（attempts >= max_attempts）→ FAILED。
@@ -12,7 +13,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from backend.core.engines.task.engine import FAILED, PENDING, UNKNOWN, TaskEngine
+from backend.core.engines.task.engine import CANCELED, FAILED, PENDING, UNKNOWN, TaskEngine
 from backend.core.workers.base import ContextTask
 from backend.core.workers.celery_app import celery_app
 
@@ -37,6 +38,10 @@ def recover_lost_leases(session: Any) -> list[dict]:
         if side_effect:
             engine.transition(job_id, UNKNOWN)
             results.append({"job_id": job_id, "to": UNKNOWN})
+        elif job.get("cancel_requested"):
+            # 先判取消：协作退出没跑完就失租了，直接落终态
+            engine.transition(job_id, CANCELED)
+            results.append({"job_id": job_id, "to": CANCELED})
         elif budget_exhausted:
             engine.transition(
                 job_id, FAILED,

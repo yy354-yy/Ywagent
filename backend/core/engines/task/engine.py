@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -19,6 +20,8 @@ from backend.core.engines.task.models import Job, JobAttempt, ReconciliationReco
 from backend.shared.common.errors import ApiError
 from backend.shared.common.logging import request_id_var
 from backend.shared.common.timeutil import utcnow
+
+logger = logging.getLogger(__name__)
 
 # 状态常量（04 §1）
 PENDING = "PENDING"
@@ -85,16 +88,6 @@ def _g_lease_expired_with_side_effect(job: dict, params: dict) -> bool:
         and job["lease_until"] is not None
         and job["lease_until"] < utcnow()
         and job.get("side_effect_started_at") is not None
-    )
-
-
-def _g_lease_expired_budget_exhausted(job: dict, params: dict) -> bool:
-    return (
-        job["status"] == RUNNING
-        and job["lease_until"] is not None
-        and job["lease_until"] < utcnow()
-        and job.get("side_effect_started_at") is None
-        and job["attempts"] >= job["max_attempts"]
     )
 
 
@@ -198,6 +191,7 @@ class TaskEngine:
         delay_s: int = 0,
         session: Any = None,
         requeue: bool = False,
+        single_active: bool = False,
     ) -> int:
         """事务内插 job（PENDING），事务提交后投递（P1-4）。
 
@@ -206,7 +200,16 @@ class TaskEngine:
         - 非终态同 idempotency_key 重提返回原 job_id（激活键 UX 兜底，06 §13.1）；
           若 requeue=True，则把该 job 重置为 PENDING（清 next_retry_at/租约）并重新投递，
           用于用户点「重试」时 job 仍停在 RETRYING、又无 beat 补投的场景。
+        - single_active=True：同 (type, business_key) 收敛为单活（见
+          `_reuse_single_active`），用于「同一业务对象只允许一个在途任务」的场景
+          （如文档索引：改分段配置/改清洗策略/重建索引/巡检修复会反复提交）。
         """
+
+        if single_active and business_key:
+            reused = self._reuse_single_active(
+                task_type, business_key, payload=payload, queue=queue, session=session)
+            if reused is not None:
+                return reused
 
         existing = self.session.execute(
             text(
@@ -218,14 +221,18 @@ class TaskEngine:
         if existing is not None and existing.status not in TERMINAL_STATES:
             if requeue and existing.status in (PENDING, RETRYING):
                 target = session if session is not None else self.session
+                import json as _json
+
                 target.execute(
                     text(
                         "UPDATE job SET status = 'PENDING', next_retry_at = NULL, "
                         "lease_owner = NULL, lease_until = NULL, heartbeat_at = NULL, "
+                        "payload_json = CAST(:payload AS JSON), "
                         "updated_at = now(), updated_by = 'system' "
                         "WHERE job_id = :j AND status IN ('PENDING', 'RETRYING')"
                     ),
-                    {"j": existing.job_id},
+                    {"j": existing.job_id,
+                     "payload": _json.dumps(payload) if payload is not None else None},
                 )
                 if session is not None:
                     hooks = session.info.setdefault("after_commit", [])
@@ -268,6 +275,88 @@ class TaskEngine:
         _wake_celery(task_type, job.job_id, queue)
         return job.job_id
 
+    def _reuse_single_active(self, task_type: str, business_key: str, *,
+                             payload: dict | None, queue: str | None,
+                             session: Any | None) -> int | None:
+        """同 (type, business_key) 单活收敛；无可收敛对象时返回 None（走正常新建）。
+
+        背景（06 §13.1 激活键的扩展）：`document.process` 的「改分段配置/改清洗策略」
+        历史上用带 revision 的 idempotency_key 提交，同一文档版本会堆出多条 PENDING
+        job，再有 worker 并发领取 → 同一版本被重复解析/索引。收敛规则：
+
+        - 有 RUNNING（真有 worker 在跑）→ 以它为唯一在途实例：不覆盖 payload、
+          不重新投递（避免两个 worker 同时索引同一版本），其余 PENDING/RETRYING 收敛；
+        - 否则保留 job_id 最小的一条 PENDING/RETRYING 承载本次 payload（同一点击
+          反复触发时 job_id 稳定），其余 PENDING/RETRYING → CANCELED(superseded)；
+        - UNKNOWN 既不打断也不作为保留对象（须先人工对账，和自动化链无关）。
+        """
+        target = session if session is not None else self.session
+        rows = target.execute(
+            text(
+                "SELECT job_id, status FROM job "
+                "WHERE type = :t AND business_key = :k AND deleted_at IS NULL "
+                "AND status IN ('PENDING', 'RETRYING', 'RUNNING', 'UNKNOWN') "
+                "ORDER BY job_id"
+            ),
+            {"t": task_type, "k": business_key},
+        ).all()
+        if not rows:
+            return None
+        jobs = [(int(r[0]), r[1]) for r in rows]
+        running = [job_id for job_id, status in jobs if status == RUNNING]
+        requeueable = [(job_id, status) for job_id, status in jobs
+                       if status in (PENDING, RETRYING)]
+        if running:
+            keep_id, keep_status = running[-1], RUNNING
+        elif requeueable:
+            keep_id, keep_status = requeueable[0]
+        else:
+            return None  # 只剩 UNKNOWN：交给人工对账，本次正常新建
+        superseded: list[int] = []
+        for job_id, status in requeueable:
+            if job_id == keep_id:
+                continue
+            target.execute(
+                text(
+                    "UPDATE job SET status = 'CANCELED', cancel_reason = 'superseded', "
+                    "idempotency_key = NULL, lease_owner = NULL, lease_until = NULL, "
+                    "finished_at = now(), revision = revision + 1, updated_at = now(), "
+                    "updated_by = 'submit.single_active' "
+                    "WHERE job_id = :j AND status IN ('PENDING', 'RETRYING')"
+                ),
+                {"j": job_id},
+            )
+            superseded.append(job_id)
+        if superseded:
+            logger.info("single_active superseded jobs=%s type=%s key=%s",
+                        superseded, task_type, business_key)
+        if keep_status != PENDING and keep_status != RETRYING:
+            logger.info("single_active keep in-flight job=%s(status=%s) type=%s key=%s",
+                        keep_id, keep_status, task_type, business_key)
+            return keep_id
+
+        import json as _json
+
+        target.execute(
+            text(
+                "UPDATE job SET status = 'PENDING', next_retry_at = NULL, "
+                "lease_owner = NULL, lease_until = NULL, heartbeat_at = NULL, "
+                "cancel_requested = false, cancel_reason = NULL, "
+                "payload_json = CAST(:payload AS JSON), revision = revision + 1, "
+                "updated_at = now(), updated_by = 'submit.single_active' "
+                "WHERE job_id = :j AND status IN ('PENDING', 'RETRYING')"
+            ),
+            {"j": keep_id,
+             "payload": _json.dumps(payload) if payload is not None else None},
+        )
+        if session is not None:
+            hooks = session.info.setdefault("after_commit", [])
+            hooks.append(lambda jid=keep_id: _wake_celery(task_type, jid, queue))
+        else:
+            target.commit()
+            _wake_celery(task_type, keep_id, queue)
+        return keep_id
+
     @staticmethod
     def fire_post_commit(session: Any) -> None:
         """事务提交后调用：发送本轮登记的全部投递钩子（bootstrap/测试装配点）。"""
@@ -299,6 +388,8 @@ class TaskEngine:
                 SELECT job_id FROM job
                 WHERE queue = :queue
                   AND status IN ('PENDING', 'RETRYING')
+                  AND deleted_at IS NULL
+                  AND cancel_requested = false
                   AND (lease_until IS NULL OR lease_until < now())
                   AND (next_retry_at IS NULL OR next_retry_at <= now())
                   AND attempts < max_attempts
@@ -341,8 +432,12 @@ class TaskEngine:
     # ---- 心跳 ------------------------------------------------------------
 
     def heartbeat(self, job_id: int, token: int, worker_id: str | None = None,
-                  lease_s: int = DEFAULT_LEASE_S) -> bool:
-        """续租：RUNNING + token 匹配 + 未过租约才续期（02 §9.3 规则 3）。"""
+                  lease_s: int = DEFAULT_LEASE_S, *, commit: bool = True) -> bool:
+        """续租：RUNNING + token 匹配 + 未过租约才续期（02 §9.3 规则 3）。
+
+        commit=False 供调用方在既有事务里续租（如长任务的阶段间心跳），
+        避免引擎内部提前提交调用方事务。
+        """
         stmt = text(
             """
             UPDATE job SET
@@ -358,7 +453,8 @@ class TaskEngine:
         result = self.session.execute(
             stmt, {"jid": job_id, "token": token, "lease_s": lease_s}
         )
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return result.rowcount > 0
 
     # ---- guarded_write（02 §9.3 规则 2）-----------------------------------
@@ -454,6 +550,10 @@ class TaskEngine:
         if to_status in (RETRYING, FAILED):
             self._close_attempt(job_id, job["attempts"], "RETRY" if to_status == RETRYING else "FAIL",
                                 params.get("error_summary"))
+        if to_status == CANCELED:
+            # 已领取过的取消也留执行痕迹（无 open attempt 时为 no-op）
+            self._close_attempt(job_id, job["attempts"], "CANCEL",
+                                params.get("error_summary") or job.get("cancel_reason"))
         if to_status == SUCCEEDED:
             values["result_json"] = params.get("result_json")
             self._close_attempt(job_id, job["attempts"], "OK", None)
@@ -511,7 +611,13 @@ class TaskEngine:
         return FAILED
 
     def request_cancel(self, job_id: int, reason: str, operator: str) -> str:
-        """取消：PENDING/RETRYING 直接 CANCELED；RUNNING 置 cancel_requested 协作退出。"""
+        """取消：PENDING/RETRYING 直接 CANCELED；RUNNING 置 cancel_requested 协作退出。
+
+        两处收敛（针对「取消点了没反应」）：
+        - RUNNING 但租约已过期 = 没有 worker 真正持有 → 不再等协作退出，直接 CANCELED；
+        - 会话结束时由 `sweep_cancel_requested` 兜底把 PENDING/RETRYING 的
+          cancel_requested 落终态，避免取消标志被失租回收"复活"成待执行。
+        """
         job = self._load_job(job_id)
         if job["status"] in (PENDING, RETRYING):
             self.transition(job_id, CANCELED,
@@ -526,8 +632,51 @@ class TaskEngine:
                      "WHERE job_id = :jid"),
                 {"r": reason, "op": operator, "jid": job_id},
             )
+            lease_expired = job["lease_until"] is not None and job["lease_until"] < utcnow()
+            if lease_expired:
+                # 无 worker 持有：直接落终态，不必等一个已经不存在的执行者
+                self.transition(job_id, CANCELED,
+                                params={"execution_token": job.get("execution_token")},
+                                set_values={"cancel_reason": reason, "updated_by": operator})
+                return CANCELED
             return RUNNING
         raise TaskStateError("JOB-1411", details={"job_id": job_id, "status": job["status"]})
+
+    def sweep_cancel_requested(self, limit: int = 200) -> list[int]:
+        """把已置 cancel_requested 的 PENDING/RETRYING 收敛为 CANCELED（06 §13.1）。
+
+        失租回收（lease_recover）会把 RUNNING 打回 PENDING，若该 job 此前已被
+        请求取消，不收敛就会「已取消的任务又自己跑起来」。beat 扫描与
+        pending_rescan 在补投前先调用本方法。
+        """
+        rows = self.session.execute(
+            text(
+                """
+                UPDATE job SET
+                    status = 'CANCELED',
+                    cancel_reason = coalesce(cancel_reason, 'cancel_requested'),
+                    idempotency_key = NULL,
+                    lease_owner = NULL,
+                    lease_until = NULL,
+                    finished_at = now(),
+                    revision = revision + 1,
+                    updated_at = now(),
+                    updated_by = 'job.cancel_sweep'
+                WHERE job_id IN (
+                    SELECT job_id FROM job
+                    WHERE status IN ('PENDING', 'RETRYING')
+                      AND cancel_requested = true
+                      AND deleted_at IS NULL
+                    ORDER BY job_id
+                    LIMIT :limit
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING job_id
+                """
+            ),
+            {"limit": max(1, int(limit))},
+        ).fetchall()
+        return [int(r[0]) for r in rows]
 
     def reconcile_unknown(self, job_id: int, expected_revision: int, outcome: str, basis: str,
                           external_ref: str | None = None, operator: str = "operator") -> str:
@@ -550,10 +699,19 @@ class TaskEngine:
     def list_jobs(
         self, *, status: str | None = None, job_type: str | None = None,
         queue: str | None = None, page: int = 1, page_size: int = 20,
+        deleted: bool = False, include_deleted: bool = False,
     ) -> dict:
-        """分页列表（filter status/type/queue；job_id 倒序）。"""
+        """分页列表（filter status/type/queue；job_id 倒序）。
+
+        M4-63：默认只看未删除；deleted=True 只看「已删除」（可恢复）；
+        include_deleted=True 则两者都返回（排查用）。
+        """
         conds = ["1 = 1"]
         args: dict[str, Any] = {}
+        if deleted:
+            conds.append("deleted_at IS NOT NULL")
+        elif not include_deleted:
+            conds.append("deleted_at IS NULL")
         if status:
             conds.append("status = :status")
             args["status"] = status
@@ -580,6 +738,102 @@ class TaskEngine:
             "page": page,
             "page_size": page_size,
         }
+
+    # 任务可删除状态：挂起 + 终态（RUNNING/RETRYING/UNKNOWN 不可删——
+    # RUNNING 有 worker 在跑、UNKNOWN 须先对账，删了状态链会断）
+    DELETABLE_STATUSES = (PENDING, SUCCEEDED, FAILED, CANCELED)
+
+    def delete_job(self, job_id: int, operator: str = "operator") -> dict:
+        """删除单条任务记录（仅 PENDING/终态；RUNNING/UNKNOWN → JOB-1411）。
+
+        M4-63：改为**软删除**（写 deleted_at/deleted_by，不物理删），并写一条
+        `job_deleted` 审计；列表默认过滤已删除，可在「已删除」视图恢复。
+        这样误删可追溯、可回滚，也不会再出现「任务中心数据凭空消失」。
+
+        - job_attempt 执行尝试记录保留（软删后仍可查历史）；
+        - 存在关联 analysis_run（诊断运行，证据链载体）→ JOB-1411 拒绝删除。
+        """
+        job = self._load_job(job_id)
+        if job.get("deleted_at") is not None:
+            raise TaskStateError("JOB-1411", details={
+                "job_id": job_id, "status": job["status"],
+                "reason": "任务已删除，请到「已删除」视图查看",
+            })
+        if job["status"] not in self.DELETABLE_STATUSES:
+            raise TaskStateError("JOB-1411", details={
+                "job_id": job_id, "status": job["status"],
+                "reason": "仅挂起或终态任务可删除（UNKNOWN 须先对账）",
+            })
+        linked = self.session.execute(
+            text("SELECT count(*) FROM analysis_run WHERE job_id = :i"), {"i": job_id}
+        ).scalar()
+        if int(linked or 0) > 0:
+            raise TaskStateError("JOB-1411", details={
+                "job_id": job_id, "status": job["status"],
+                "reason": "存在关联的诊断运行记录，不可删除",
+            })
+        self.session.execute(
+            text(
+                "UPDATE job SET deleted_at = now(), deleted_by = :op, "
+                "updated_at = now(), updated_by = :op "
+                "WHERE job_id = :i AND deleted_at IS NULL"
+            ),
+            {"i": job_id, "op": operator},
+        )
+        self._audit_job("job_deleted", job, operator)
+        return {"job_id": job_id, "deleted": True, "deleted_by": operator}
+
+    def restore_job(self, job_id: int, operator: str = "operator") -> dict:
+        """恢复软删除的任务（M4-63）：清 deleted_at，写 `job_restored` 审计。"""
+        job = self._load_job(job_id)
+        if job.get("deleted_at") is None:
+            raise TaskStateError("JOB-1411", details={
+                "job_id": job_id, "reason": "任务未删除，无需恢复",
+            })
+        self.session.execute(
+            text(
+                "UPDATE job SET deleted_at = NULL, deleted_by = NULL, "
+                "updated_at = now(), updated_by = :op WHERE job_id = :i"
+            ),
+            {"i": job_id, "op": operator},
+        )
+        self._audit_job("job_restored", job, operator)
+        return {"job_id": job_id, "restored": True, "restored_by": operator}
+
+    def _audit_job(self, event_code: str, job: dict, operator: str) -> None:
+        """任务删除/恢复留痕（M4-63）：同事务写 audit_log，业务回滚则审计回滚。"""
+        from backend.core.modules.audit.recorder import record
+
+        record(
+            self.session,
+            event_code=event_code,
+            subject_type="USER",
+            subject_id=operator,
+            object_type="job",
+            object_id=str(job["job_id"]),
+            detail={
+                "public_id": job.get("public_id"),
+                "type": job.get("type"),
+                "status": job.get("status"),
+                "business_key": job.get("business_key"),
+                "queue": job.get("queue"),
+            },
+            created_by=operator,
+        )
+
+    def delete_jobs(self, job_ids: list[int], operator: str = "operator") -> dict:
+        """批量删除：逐条校验状态，可删的删（软删），不可删的收集原因返回。"""
+        deleted: list[int] = []
+        rejected: list[dict[str, Any]] = []
+        for jid in job_ids:
+            try:
+                self.delete_job(jid, operator)
+                deleted.append(jid)
+            except TaskStateError as exc:
+                rejected.append({"job_id": jid, "status": exc.details.get("status"),
+                                 "reason": str(exc.details.get("reason") or exc.message)})
+        return {"deleted": deleted, "rejected": rejected,
+                "deleted_count": len(deleted), "deleted_by": operator}
 
     def retry_job(self, job_id: int, operator: str = "operator") -> int:
         """终态 FAILED 才可重试：新建 job（同业务键语义），返回新 job_id。
@@ -677,5 +931,3 @@ class TaskEngine:
         )
 
 
-# 组合根兼容别名（原骨架占位类；真实实现已落地，接口向后兼容）
-TaskEngineStub = TaskEngine

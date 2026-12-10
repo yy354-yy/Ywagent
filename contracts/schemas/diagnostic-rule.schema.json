@@ -212,16 +212,28 @@
       "items": {
         "type": "object",
         "required": [
-          "type",
-          "policy"
+          "type"
         ],
         "additionalProperties": false,
         "properties": {
           "type": {
-            "const": "create_ticket"
+            "enum": [
+              "notify",
+              "analysis_task",
+              "attach_evidence",
+              "create_ticket"
+            ],
+            "description": "notify=发通知；analysis_task=生成分析任务；attach_evidence=固化证据；create_ticket=已下线（历史规则兼容，执行时跳过）。"
           },
           "policy": {
             "type": "string"
+          },
+          "channels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "notify 动作的渠道 code 列表；省略=全部启用渠道。"
           }
         }
       }

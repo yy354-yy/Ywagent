@@ -74,11 +74,15 @@ def init_db_engine(settings: Settings, result: BootstrapResult) -> None:
     try:
         from sqlalchemy import create_engine, text
 
+        from backend.shared.persistence.base import db_connect_args
+
         if settings.db_dsn.startswith("kingbase"):
             # 金仓方言注册（01 §2.1 / 06 附录 A.1）
             import backend.shared.persistence.dialects.kingbase.dialect  # noqa: F401
 
-        engine = create_engine(settings.db_dsn, echo=settings.db_echo, pool_pre_ping=True)
+        engine = create_engine(
+            settings.db_dsn, echo=settings.db_echo, pool_pre_ping=True,
+            connect_args=db_connect_args(settings.db_dsn))
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         result.mark(ComponentState("db", "ok", client=engine))

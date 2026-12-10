@@ -5,6 +5,7 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import { CREDENTIAL_STATUS_LABELS, labelOf } from '@/utils/labels'
@@ -244,8 +245,7 @@ async function copyValue(): Promise<void> {
       <div>
         <p class="page-kicker">系统配置 · 开放接口</p>
         <h1 class="page-title">接口管理</h1>
-        <p class="page-desc">管理外部应用调用凭据和嵌入式会话令牌，签发后仅显示一次明文。</p>
-      </div>
+              </div>
       <BaseButton type="primary" @click="begin">{{ tab === 'keys' ? '签发 API Key' : '签发内嵌令牌' }}</BaseButton>
     </header>
 
@@ -282,11 +282,11 @@ async function copyValue(): Promise<void> {
       <template #cell-actions="{ row }">
         <div class="row-actions">
           <BaseButton @click="openUsage(row as AdminRow)">调用统计</BaseButton>
-          <BaseButton
-            type="danger"
-            :disabled="statusOf(row as AdminRow) !== 'ACTIVE'"
-            @click="revoke(row as AdminRow)"
-          >吊销</BaseButton>
+          <MoreActions
+            :actions="[
+              { label: '吊销', danger: true, disabled: statusOf(row as AdminRow) !== 'ACTIVE', onClick: () => revoke(row as AdminRow) },
+            ]"
+          />
         </div>
       </template>
     </BaseTable>
@@ -428,7 +428,7 @@ async function copyValue(): Promise<void> {
           >
             <template #cell-day="{ value }"><span class="mono">{{ fmt(value) }}</span></template>
           </BaseTable>
-          <p v-else class="hint">近 7 天没有调用记录。调用量来自模型网关落库的 usage_log。</p>
+          <p v-else class="hint">近 7 天没有调用记录。</p>
           <template v-if="usageCaps.length">
             <h4>按能力</h4>
             <BaseTable

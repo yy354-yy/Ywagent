@@ -7,8 +7,15 @@
  * nodes: { id, name, group? }；links: { source, target, label? }。
  * id 用业务键（external_key 或 asset_id 字符串），组件内部不做语义解释。
  */
-import * as echarts from 'echarts'
+/* 按需引入（tree-shaking）：只注册本组件用到的能力，避免全量 ECharts（~1MB）打进包里 */
+import * as echarts from 'echarts/core'
+import { GraphChart } from 'echarts/charts'
+import { TooltipComponent, LegendComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { EChartsType } from 'echarts/core'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
+echarts.use([GraphChart, TooltipComponent, LegendComponent, CanvasRenderer])
 
 const props = withDefaults(defineProps<{
   nodes: Array<{ id: string | number; name: string; group?: string; badge?: string }>
@@ -17,7 +24,7 @@ const props = withDefaults(defineProps<{
 }>(), { height: 420 })
 
 const el = ref<HTMLDivElement | null>(null)
-let chart: echarts.ECharts | null = null
+let chart: EChartsType | null = null
 let ro: ResizeObserver | null = null
 
 /* 类目配色（对齐 theme.css 语义色） */

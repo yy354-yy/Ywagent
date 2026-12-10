@@ -57,15 +57,26 @@ class ConversationService:
         session = current_session()
         params = {"user_id": user_id, "limit": page_size, "offset": (page - 1) * page_size}
         rows = session.execute(text(
-            "SELECT public_id AS conversation_id, created_at, last_active_at FROM session_state "
-            "WHERE user_id = :user_id ORDER BY COALESCE(last_active_at, created_at) DESC, session_id DESC "
+            "SELECT s.public_id AS conversation_id, s.created_at, s.last_active_at, "
+            "       (SELECT m.content FROM message m "
+            "         WHERE m.session_id = s.session_id AND m.role = 'user' "
+            "         ORDER BY m.message_id ASC LIMIT 1) AS first_question, "
+            "       (SELECT count(*) FROM message m2 WHERE m2.session_id = s.session_id) AS message_count "
+            "FROM session_state s "
+            "WHERE s.user_id = :user_id "
+            "ORDER BY COALESCE(s.last_active_at, s.created_at) DESC, s.session_id DESC "
             "LIMIT :limit OFFSET :offset"
         ), params).mappings().all()
         total = session.execute(text(
             "SELECT count(*) FROM session_state WHERE user_id = :user_id"
         ), {"user_id": user_id}).scalar_one()
-        return {"data": [dict(row) for row in rows], "page": page,
-                "page_size": page_size, "total": total}
+        data = []
+        for row in rows:
+            item = dict(row)
+            title = " ".join(str(item.pop("first_question") or "").split())
+            item["title"] = (title[:40] + "…") if len(title) > 40 else title
+            data.append(item)
+        return {"data": data, "page": page, "page_size": page_size, "total": total}
 
     @transactional()
     def list_all_conversations(

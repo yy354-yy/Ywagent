@@ -76,7 +76,7 @@ def _mk_session(sessionmaker_, user_id: int, assistant_ref: str | None = None) -
 
 def _save(**kw) -> dict:
     kw.setdefault("name", f"TESTCVP-{_suffix()}")
-    kw.setdefault("capability_routes", {"QA": "ROUTE_QA"})
+    kw.setdefault("capability_routes", {})
     kw.setdefault("knowledge_set_ids", [])
     kw.setdefault("tool_enabled", {})
     return _run(lambda: AssistantService().save_draft(operator=OPERATOR, **kw))
@@ -334,6 +334,60 @@ def test_policy_rest_endpoints(sessionmaker_):
 
         no_auth = api.get(f"/api/v1/conversations/{conversation}/policy")
         assert no_auth.status_code == 401
+    finally:
+        set_authorization_resolver(None)
+        perm_cache.clear()
+
+
+def test_conversation_list_title_and_message_count(sessionmaker_):
+    """侧栏列表：标题取首条用户提问（压缩空白、40 字截断），并回传消息数。"""
+    user_id = _mk_user(sessionmaker_)
+    public_id = _mk_session(sessionmaker_, user_id)
+    with sessionmaker_() as session, session.begin():
+        session_id = session.execute(text(
+            "SELECT session_id FROM session_state WHERE public_id = :p"
+        ), {"p": public_id}).scalar_one()
+        for seq, content in enumerate(["  Redis   连接数偏高怎么办  ", "顺便看看内存"], start=1):
+            session.execute(text(
+                "INSERT INTO message (public_id, session_id, role, content, created_at, "
+                "created_by, updated_at, updated_by) "
+                "VALUES (:p, :s, 'user', :c, now(), :by, now(), :by)"
+            ), {"p": f"TESTCVPMSG{_suffix()}-{seq}", "s": session_id, "c": content, "by": OPERATOR})
+
+    api = _api_client()
+    try:
+        hdr = {"Authorization": f"Bearer {_admin_token(user_id)}"}
+        listed = api.get("/api/v1/conversations?page=1&page_size=10", headers=hdr)
+        assert listed.status_code == 200, listed.text
+        body = listed.json()
+        row = next(item for item in body["data"] if item["conversation_id"] == public_id)
+        assert row["title"] == "Redis 连接数偏高怎么办"
+        assert row["message_count"] == 2
+        assert "first_question" not in row
+
+        # 超长首问按 40 字截断并加省略号
+        long_text = "数" * 45
+        with sessionmaker_() as session, session.begin():
+            session.execute(text(
+                "INSERT INTO message (public_id, session_id, role, content, created_at, "
+                "created_by, updated_at, updated_by) "
+                "VALUES (:p, :s, 'user', :c, now(), :by, now(), :by)"
+            ), {"p": f"TESTCVPMSG{_suffix()}-3", "s": session_id, "c": long_text, "by": OPERATOR})
+        # 首问仍是最早那条，标题不变；用新会话验证截断
+        other = _mk_session(sessionmaker_, user_id)
+        with sessionmaker_() as session, session.begin():
+            sid2 = session.execute(text(
+                "SELECT session_id FROM session_state WHERE public_id = :p"
+            ), {"p": other}).scalar_one()
+            session.execute(text(
+                "INSERT INTO message (public_id, session_id, role, content, created_at, "
+                "created_by, updated_at, updated_by) "
+                "VALUES (:p, :s, 'user', :c, now(), :by, now(), :by)"
+            ), {"p": f"TESTCVPMSG{_suffix()}-4", "s": sid2, "c": long_text, "by": OPERATOR})
+        again = api.get("/api/v1/conversations?page=1&page_size=10", headers=hdr)
+        assert again.status_code == 200, again.text
+        other_row = next(item for item in again.json()["data"] if item["conversation_id"] == other)
+        assert other_row["title"] == "数" * 40 + "…"
     finally:
         set_authorization_resolver(None)
         perm_cache.clear()

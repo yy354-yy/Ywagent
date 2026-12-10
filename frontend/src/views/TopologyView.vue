@@ -1,18 +1,19 @@
 <script setup lang="ts">
 /* M3-03 图谱构建工作台 + M4-21 关系接入：
  * - 关系接入（推荐）：选库表/接口 → 选字段 → 预览 → 构建发布，不用写 YAML；
- * - YAML 五 Tab（高级）：数据预览/资产匹配/关系预览/构建记录/拓扑浏览。
+ * - YAML 五 Tab（高级）：数据预览/节点对象/关系预览/构建记录/拓扑浏览。
  * 后端：core/api/v1/topology.py + core/modules/topology/{service,relation_sources}.py */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useToastStore } from '@/stores/toast'
 import ListPageTemplate from '@/views/templates/ListPageTemplate.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
-import { ASSET_MATCH_ACTION_LABELS, GRAPH_STATUS_LABELS, labelOf } from '@/utils/labels'
+import { GRAPH_STATUS_LABELS, labelOf } from '@/utils/labels'
 import {
   abortGraphBuild,
   buildRelationSource,
@@ -45,7 +46,7 @@ const toast = useToastStore()
 const TABS: Array<{ key: TabKey; label: string; advanced?: boolean }> = [
   { key: 'sources', label: '关系接入' },
   { key: 'preview', label: 'YAML 导入', advanced: true },
-  { key: 'match', label: '资产匹配', advanced: true },
+  { key: 'match', label: '节点对象', advanced: true },
   { key: 'relations', label: '关系预览', advanced: true },
   { key: 'builds', label: '构建记录' },
   { key: 'graph', label: '拓扑浏览' },
@@ -115,7 +116,7 @@ async function runPreview(): Promise<void> {
   try {
     preview.value = await previewTopology(yamlText.value)
     activeTab.value = 'match'
-    toast.success(`预览完成：资产 ${preview.value.summary.assetCount}、关系 ${preview.value.summary.relationCount}`)
+    toast.success(`预览完成：对象 ${preview.value.summary.assetCount}、关系 ${preview.value.summary.relationCount}`)
   } catch (e) {
     previewError.value = msg(e, '预览失败')
   } finally {
@@ -142,7 +143,7 @@ async function runBuild(): Promise<void> {
 const builds = ref<GraphBuildDto[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = 10
 const loading = ref(false)
 const statusFilter = ref('')
 const actingId = ref<number | null>(null)
@@ -343,7 +344,6 @@ const savedPreviewGraph = computed(() => {
       id: a.externalKey,
       name: a.name || a.externalKey,
       group: a.assetType,
-      badge: a.action === 'NEW' ? '新建' : (a.action === 'REUSE' ? '复用' : undefined),
     })),
     links: pv.relations.map((r) => ({
       source: r.from, target: r.to,
@@ -383,7 +383,7 @@ async function loadGraph(buildId?: number): Promise<void> {
 }
 
 const graphColumns: TableColumn[] = [
-  { key: 'assetId', title: '资产 ID', width: '90px', mono: true },
+  { key: 'assetId', title: '对象标识', width: '140px', mono: true },
   { key: 'assetType', title: '类型', width: '150px' },
   { key: 'name', title: '名称', width: '240px' },
   { key: 'environment', title: '环境', width: '110px' },
@@ -449,7 +449,7 @@ const currentStep = computed(() => {
     <section v-show="activeTab === 'sources'" class="pane">
       <p class="lead">
         从数据库表或接口读取“起点-终点-关系”，自动生成图谱边；不需要写 YAML。
-        关系类型限定为依赖 / 调用 / 部署于 / 包含 / 连接，节点复用资产库六类对象。
+        关系类型限定为依赖 / 调用 / 部署于 / 包含 / 连接，节点类型沿用六类运维对象。
       </p>
       <div class="actions">
         <BaseButton :loading="sourcesLoading" @click="loadSources">刷新</BaseButton>
@@ -491,10 +491,12 @@ const currentStep = computed(() => {
             <BaseButton type="primary"
                         :loading="sourceBusy === (row as GraphRelationSourceDto).relationSourceId"
                         @click="buildSaved(row as GraphRelationSourceDto)">构建并发布</BaseButton>
-            <BaseButton @click="openSourceEdit(row as GraphRelationSourceDto)">编辑</BaseButton>
-            <BaseButton type="danger"
-                        :loading="sourceBusy === (row as GraphRelationSourceDto).relationSourceId"
-                        @click="removeSource(row as GraphRelationSourceDto)">删除</BaseButton>
+            <MoreActions
+              :actions="[
+                { label: '编辑', onClick: () => openSourceEdit(row as GraphRelationSourceDto) },
+                { label: '删除', danger: true, onClick: () => removeSource(row as GraphRelationSourceDto) },
+              ]"
+            />
           </div>
         </template>
         <template #empty>
@@ -550,35 +552,28 @@ const currentStep = computed(() => {
       </div>
       <p v-if="previewError" class="err" role="alert">{{ previewError }}</p>
       <div v-if="preview" class="summary">
-        <span>资产 {{ preview.summary.assetCount }}</span>
+        <span>对象 {{ preview.summary.assetCount }}</span>
         <span>关系 {{ preview.summary.relationCount }}</span>
-        <span>复用 {{ preview.summary.matchedCount }}</span>
-        <span>新建 {{ preview.summary.newCount }}</span>
         <span>问题 {{ preview.summary.issueCount }}</span>
         <StatusTag :tone="preview.readyToBuild ? 'ok' : 'critical'" :text="preview.readyToBuild ? '可构建' : '存在问题'" />
       </div>
     </section>
 
-    <!-- 资产匹配 -->
+    <!-- 节点对象 -->
     <section v-show="activeTab === 'match'" class="pane">
       <EmptyState v-if="!preview" text="先在「数据预览」解析 YAML" />
       <BaseTable
         v-else
         :columns="[
-          { key: 'action', title: '动作', width: '90px' },
           { key: 'externalKey', title: '外部唯一键', width: '220px', mono: true },
           { key: 'assetType', title: '类型', width: '150px' },
           { key: 'name', title: '名称', width: '200px' },
           { key: 'environment', title: '环境', width: '110px' },
-          { key: 'assetId', title: '匹配 asset_id', width: '130px', mono: true },
+          { key: 'objectId', title: '对象标识', width: '150px', mono: true },
         ]"
         :rows="preview.assets"
         row-key="externalKey"
-      >
-        <template #cell-action="{ value }">
-          <StatusTag :tone="value === 'REUSE' ? 'ok' : 'warning'" :text="labelOf(ASSET_MATCH_ACTION_LABELS, value)" />
-        </template>
-      </BaseTable>
+      />
       <div v-if="preview?.issues.length" class="issues">
         <h4>校验问题</h4>
         <ul>
@@ -649,14 +644,12 @@ const currentStep = computed(() => {
             >
               发布
             </BaseButton>
-            <BaseButton
+            <MoreActions
               v-if="['READY', 'BUILDING'].includes((row as GraphBuildDto).status)"
-              type="danger"
-              :loading="actingId === (row as GraphBuildDto).buildId"
-              @click="abort(row as GraphBuildDto)"
-            >
-              中止
-            </BaseButton>
+              :actions="[
+                { label: '中止', danger: true, onClick: () => abort(row as GraphBuildDto) },
+              ]"
+            />
           </div>
         </template>
         <template #empty>
@@ -703,8 +696,8 @@ const currentStep = computed(() => {
         <h4 class="sub">关系（{{ graph.edges.length }}）</h4>
         <BaseTable
           :columns="[
-            { key: 'fromAssetId', title: '起点 asset_id', width: '140px', mono: true },
-            { key: 'toAssetId', title: '终点 asset_id', width: '140px', mono: true },
+            { key: 'fromAssetId', title: '起点对象标识', width: '160px', mono: true },
+            { key: 'toAssetId', title: '终点对象标识', width: '160px', mono: true },
             { key: 'relType', title: '关系', width: '160px' },
             { key: 'faultPropagate', title: '故障传播', width: '100px' },
           ]"
@@ -903,7 +896,8 @@ const currentStep = computed(() => {
 .row-actions {
   display: flex;
   gap: 6px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  justify-content: flex-start;
 }
 .sub {
   margin: 6px 0 0;

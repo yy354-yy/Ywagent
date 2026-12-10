@@ -42,11 +42,6 @@ def _ensure_userdict() -> None:
         pass
 
 
-def userdict_path() -> Path:
-    """返回用户词典文件路径（管理接口用）。"""
-    return _USERDICT_PATH
-
-
 def read_userdict() -> list[dict[str, str]]:
     """读取用户词典条目 → [{word, freq, tag}]（跳过注释与空行）。"""
     if not _USERDICT_PATH.is_file():

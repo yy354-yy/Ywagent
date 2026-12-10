@@ -1,0 +1,31 @@
+[Unit]
+Description=Ywagent Celery beat (scheduled scans: lease_recover / outbox / metric / probe)
+Documentation=file:/opt/ywops/docs/部署指南.md
+After=network-online.target redis.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ywops
+Group=ywops
+WorkingDirectory=/opt/ywops
+EnvironmentFile=/opt/ywops/.env
+# Beat 是独立进程：job.lease_recover / job.pending_rescan / job.retry_due /
+# outbox.dispatch_scan / metric.collect / probe.offline_scan 都靠它驱动。
+# 没有 beat，失租任务会永久停在 RUNNING，通知与指标采集也不会自动执行。
+ExecStart=/opt/ywops/.venv/bin/python -m celery -A backend.worker beat \
+    --loglevel=info --schedule /opt/ywops/logs/celerybeat-schedule
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+StandardOutput=append:/opt/ywops/logs/beat.log
+StandardError=append:/opt/ywops/logs/beat.log
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ywops/logs
+
+[Install]
+WantedBy=multi-user.target

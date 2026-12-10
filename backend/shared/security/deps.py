@@ -203,26 +203,20 @@ def _audit_denied(ctx: AuthContext | None, code: str, path: str) -> None:
         pass
 
 
-def require_permission(code: str):
-    """权限依赖工厂：require_permission("incident:read")（03 §20）。"""
+def require_permission(perm: str):
+    """权限依赖（M0-ID-04）：解析请求身份 → 校验权限码 → 缺失 AUTH-1403 + 拒绝审计。
 
-    def _dep(request: Request) -> AuthContext:
-        ctx = _resolve_request_identity(request)
-        if code not in ctx.permission_codes:
-            _audit_denied(ctx, code, request.url.path)
-            raise ApiError("AUTH-1403", details={"required": code})
-        return ctx
-
-    return _dep
-
-
-def require_perm(perm: str):
-    """骨架期直通别名（既有骨架端点兼容；TODO M1：业务端点统一切换 require_permission）。
-
-    与 M0-ID-04 的 require_permission 区分：require_permission 为强制鉴权实现。
+    用法：`user: AuthContext = Depends(require_permission("knowledge:read"))`。
     """
 
-    def _dep(request: Request = None) -> Principal:  # noqa: ARG001
-        return Principal()
+    def _dep(request: Request) -> AuthContext:
+        user = _resolve_request_identity(request)
+        if perm not in user.permission_codes:
+            _audit_denied(user, "AUTH-1403", str(request.url.path))
+            raise ApiError("AUTH-1403", details={
+                "required": perm,
+                "path": request.url.path,
+            })
+        return user
 
     return _dep

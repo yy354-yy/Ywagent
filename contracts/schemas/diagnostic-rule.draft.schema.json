@@ -190,10 +190,16 @@
         "properties": {
           "type": {
             "type": "string",
-            "description": "草稿版放宽；发布版仅允许 create_ticket。"
+            "description": "草稿版放宽；发布版允许 notify / analysis_task / attach_evidence（create_ticket 仅历史兼容）。"
           },
           "policy": {
             "type": "string"
+          },
+          "channels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

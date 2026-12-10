@@ -20,8 +20,11 @@ OpenAI 兼容端点：/chat/completions、/embeddings；rerank 无 OpenAI 兼容
 按业界常见 POST {base_url}/rerank（Cohere/Jina 风格：{model, query, documents, top_n}
 → results[{index, relevance_score}]）实现。
 
-OCR 无统一协议（M4-41）：按供应商/模型名识别三种风格——
+OCR 无统一协议（M4-41）：按供应商/模型名识别四种风格——
 - MINERU：multipart POST {base_url}/file_parse（PDF/图片整包解析，返回 md_content）；
+- MINERU_CLOUD：MinerU 官方云 API（base_url 含 mineru.net 或 /api/v4）——
+  POST /api/v4/file-urls/batch 申请上传链接 → PUT 文件 → 轮询
+  /api/v4/extract-results/batch/{batch_id} → 下载 full_zip_url 解包取 markdown；
 - PADDLE：POST {base_url}/ocr {images:[base64]}（PaddleOCR 3.x / PaddleX 服务），
   404/405 时回退 /predict/ocr_system；
 - GENERIC：POST {base_url}/ocr {image: base64}，兼容自建轻量服务。
@@ -32,10 +35,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from backend.settings import get_settings
@@ -94,6 +98,9 @@ class ResolvedRoute:
     source: str = "db"  # db | env
     quota_ref: str | None = None
     fallback_config_id: int | None = None
+    # 能力专属参数（M4-43）：OCR 的 model_version/enable_formula/enable_table/
+    # language、RERANK 的 top_n 等；结构见 modules/model/capability_specs.py。
+    params: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -218,6 +225,7 @@ class ModelGateway:
                     source="db",
                     quota_ref=route.quota_ref,
                     fallback_config_id=route.fallback_config_id,
+                    params=dict(config.params_json or {}),
                 )
 
         # 环境变量兜底（部署一条命令可配；见 scripts/seed_model_provider.py）
@@ -402,6 +410,9 @@ class ModelGateway:
         """Rerank 无 OpenAI 兼容标准：优先 Cohere/Jina 风格 {base_url}/rerank；
         上游 404/405 时回退同域百炼/DashScope 原生 rerank 端点（见 _dashscope_rerank_url）。"""
         route = self.resolve(CAPABILITY_RERANK, route_key)
+        if top_n is None and route.params.get("top_n") is not None:
+            # 模型级默认 top_n（M4-43）：仅在调用方未指定时生效
+            top_n = int(route.params["top_n"])
         started = time.monotonic()
         try:
             try:
@@ -445,8 +456,11 @@ class ModelGateway:
         started = time.monotonic()
         style = _ocr_style(route, backend)
         try:
-            if style == "MINERU":
-                text = self._ocr_mineru(route, data, filename, lang)
+            if style in ("MINERU", "MINERU_CLOUD"):
+                if style == "MINERU_CLOUD":
+                    text = self._ocr_mineru_cloud(route, data, filename, lang)
+                else:
+                    text = self._ocr_mineru(route, data, filename, lang)
                 page_texts: list[str] = []
             else:
                 page_images = images or (
@@ -478,21 +492,163 @@ class ModelGateway:
         self, route: ResolvedRoute, data: bytes, filename: str, lang: str,
     ) -> str:
         """MinerU 自建服务：multipart POST /file_parse，整包解析 PDF/图片。"""
+        parse_method = str(route.params.get("parse_method") or "auto")
+        if parse_method not in ("auto", "ocr", "txt"):
+            parse_method = "auto"
         body = self._request(
             route, f"{route.base_url.rstrip('/')}/file_parse",
             files={"files": (filename or "document.pdf", data,
                              "application/pdf")},
             data={
-                "parse_method": "auto",
+                "parse_method": parse_method,
                 "lang": lang or "ch",
                 "return_md": "true",
                 "return_content_list": "false",
                 "return_images": "false",
-                "table_enable": "true",
+                "table_enable": "true" if bool(route.params.get("enable_table", True))
+                else "false",
             },
             op="/file_parse",
         )
         return _ocr_text_from_body(body)
+
+    def _ocr_mineru_cloud(
+        self, route: ResolvedRoute, data: bytes, filename: str, lang: str,
+    ) -> str:
+        """MinerU 官方云 API（v4 精准解析）：申请上传链接 → PUT → 轮询 → 取 zip。
+
+        三步均为独立请求，任一步非 2xx 即失败；轮询总时长受
+        OPS_OCR_CLOUD_TIMEOUT_S（默认 900s）约束，避免 Worker 长期占用。
+        """
+        if not route.api_key:
+            raise ApiError(ERR_UNAVAILABLE, details={
+                "op": "mineru_cloud", "reason": "api_key_missing",
+                "hint": "MinerU 云 API 需要 Token：请在供应商 API Key 中填写"})
+        base = _mineru_cloud_base(route.base_url)
+        name = filename or "document.pdf"
+        # 能力专属参数（M4-43）：解析版本 / 公式 / 表格 / 默认语言由模型配置决定
+        params = route.params or {}
+        model_version = str(params.get("model_version") or "")
+        if model_version not in ("vlm", "pipeline"):
+            model_version = "vlm"
+        enable_formula = bool(params.get("enable_formula", True))
+        enable_table = bool(params.get("enable_table", True))
+        language = lang or "ch"
+        submitted = self._request(
+            route, f"{base}/api/v4/file-urls/batch",
+            json={
+                "files": [{"name": name, "is_ocr": True, "data_id": f"yw-{uuid.uuid4().hex[:12]}"}],
+                "model_version": model_version,
+                "enable_formula": enable_formula,
+                "enable_table": enable_table,
+                "language": language,
+            },
+            op="/api/v4/file-urls/batch",
+        )
+        data_obj = _mineru_cloud_data(submitted, "file-urls")
+        batch_id = str(data_obj.get("batch_id") or "")
+        urls = data_obj.get("file_urls") or []
+        if not batch_id or not urls:
+            raise ApiError(ERR_UNAVAILABLE, details={
+                "op": "mineru_cloud", "reason": "no_upload_url",
+                "body": json.dumps(submitted, ensure_ascii=False)[:400]})
+
+        # PUT 上传：MinerU 明确要求不带 Content-Type（签名校验），也不带 Token
+        client = self._client_factory(route.base_url, "model")
+        self._breaker_check(route)
+        try:
+            put = client.put(str(urls[0]), content=data, headers={})
+        except Exception as exc:  # noqa: BLE001
+            self._breaker_fail(route)
+            raise ApiError(ERR_UNAVAILABLE, details={
+                "op": "mineru_cloud_put", "reason": str(exc)[:200]}) from exc
+        if put.status_code >= 300:
+            self._breaker_fail(route)
+            _raise_unavailable("mineru_cloud_put", put.status_code, put.text)
+        self._breaker_success(route)
+
+        result = self._poll_mineru_batch(route, base, batch_id)
+        zip_url = str(result.get("full_zip_url") or "")
+        if not zip_url:
+            raise ApiError(ERR_UNAVAILABLE, details={
+                "op": "mineru_cloud", "reason": "no_zip_url",
+                "body": json.dumps(result, ensure_ascii=False)[:400]})
+        raw = self._fetch_bytes(route, zip_url, op="mineru_cloud_zip")
+        return _markdown_from_zip(raw)
+
+    def _poll_mineru_batch(
+        self, route: ResolvedRoute, base: str, batch_id: str,
+    ) -> dict:
+        deadline = time.monotonic() + _ocr_cloud_timeout_s()
+        interval = _ocr_cloud_poll_s()
+        last: dict = {}
+        while True:
+            body = self._get_json(
+                route, f"{base}/api/v4/extract-results/batch/{batch_id}",
+                op="/api/v4/extract-results/batch")
+            data_obj = _mineru_cloud_data(body, "extract-results")
+            results = data_obj.get("extract_result") or []
+            if not isinstance(results, list):
+                results = [results]
+            if results:
+                last = results[0] if isinstance(results[0], dict) else {}
+            state = str(last.get("state") or "").lower()
+            if state == "done":
+                return last
+            if state == "failed":
+                raise ApiError(ERR_UNAVAILABLE, details={
+                    "op": "mineru_cloud", "reason": "parse_failed",
+                    "err_msg": str(last.get("err_msg") or "")[:300],
+                    "file": last.get("file_name")})
+            if time.monotonic() >= deadline:
+                raise ApiError(ERR_UNAVAILABLE, details={
+                    "op": "mineru_cloud", "reason": "poll_timeout",
+                    "batch_id": batch_id, "state": state or "unknown",
+                    "timeout_s": int(_ocr_cloud_timeout_s())})
+            time.sleep(interval)
+
+    def _get_json(
+        self, route: ResolvedRoute, url: str, *, op: str,
+    ) -> dict:
+        self._breaker_check(route)
+        client = self._client_factory(route.base_url, "model")
+        try:
+            resp = client.get(url, headers=self._headers(route, json_body=False))
+            if resp.status_code >= 300:
+                self._breaker_fail(route)
+                _raise_unavailable(op, resp.status_code, resp.text)
+            body = resp.json()
+        except ApiError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._breaker_fail(route)
+            raise ApiError(ERR_UNAVAILABLE, details={"op": op, "reason": str(exc)}) from exc
+        self._breaker_success(route)
+        return body
+
+    def _fetch_bytes(self, route: ResolvedRoute, url: str, *, op: str) -> bytes:
+        """下载结果包：预签名 CDN 地址，绝不能带 Authorization（避免泄露 Token）。"""
+        from urllib.parse import urljoin
+
+        client = self._client_factory(route.base_url, "model")
+        target = url
+        for _ in range(6):
+            resp = client.get(target, headers={}, timeout=120.0)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                if not location:
+                    break
+                target = urljoin(target, location)
+                continue
+            if resp.status_code >= 300:
+                _raise_unavailable(op, resp.status_code, resp.text)
+            content = resp.content
+            if len(content) > _OCR_CLOUD_MAX_BYTES:
+                raise ApiError(ERR_UNAVAILABLE, details={
+                    "op": op, "reason": "zip_too_large", "bytes": len(content)})
+            return content
+        raise ApiError(ERR_UNAVAILABLE, details={
+            "op": op, "reason": "too_many_redirects", "url": url[:200]})
 
     def _ocr_page_images(
         self, route: ResolvedRoute, style: str, images: list[bytes],
@@ -730,13 +886,17 @@ def _render_pdf_pages(data: bytes) -> list[bytes]:
 
 
 def _ocr_style(route: ResolvedRoute, backend: str | None) -> str:
-    """按显式选择 > 模型名 > 服务地址推断 OCR 协议风格。"""
+    """按显式选择 > 服务地址 > 模型名推断 OCR 协议风格。"""
     chosen = str(backend or "").upper()
-    if chosen in ("MINERU", "PADDLE", "GENERIC"):
+    base = str(route.base_url or "").lower()
+    is_cloud = "mineru.net" in base or "/api/v4" in base
+    if chosen == "MINERU":
+        return "MINERU_CLOUD" if is_cloud else "MINERU"
+    if chosen in ("PADDLE", "GENERIC"):
         return chosen
     name = f"{route.model_name or ''} {route.base_url or ''}".lower()
-    if "mineru" in name:
-        return "MINERU"
+    if is_cloud or "mineru" in name:
+        return "MINERU_CLOUD" if is_cloud else "MINERU"
     if any(hint in name for hint in ("paddle", "pp-ocr", "ppocr", "rapidocr")):
         return "PADDLE"
     return "GENERIC"
@@ -792,6 +952,72 @@ def _ocr_text_from_body(body: Any) -> str:
             seen.add(text)
             parts.append(text)
     return "\n\n".join(parts)
+
+
+# ---- MinerU 官方云 API（v4 精准解析） ----------------------------------------
+_MINERU_CLOUD_DEFAULT_BASE = "https://mineru.net"
+_OCR_CLOUD_MAX_BYTES = 200 * 1024 * 1024   # 结果 zip 上限（官方单文件 ≤200MB）
+
+
+def _mineru_cloud_base(base_url: str | None) -> str:
+    base = (base_url or _MINERU_CLOUD_DEFAULT_BASE).strip().rstrip("/")
+    if base.endswith("/api/v4"):
+        base = base[: -len("/api/v4")]
+    return base or _MINERU_CLOUD_DEFAULT_BASE
+
+
+def _ocr_cloud_timeout_s() -> float:
+    try:
+        return float(os.environ.get("OPS_OCR_CLOUD_TIMEOUT_S") or 900)
+    except (TypeError, ValueError):
+        return 900.0
+
+
+def _ocr_cloud_poll_s() -> float:
+    try:
+        return max(1.0, float(os.environ.get("OPS_OCR_CLOUD_POLL_S") or 5))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def _mineru_cloud_data(body: Any, op: str) -> dict:
+    """校验 MinerU 统一信封 {code,msg,data}：code!=0 直接映射 MODEL-1001。"""
+    if not isinstance(body, dict):
+        raise ApiError(ERR_UNAVAILABLE, details={
+            "op": "mineru_cloud", "reason": "bad_response", "stage": op})
+    code = body.get("code")
+    if code not in (0, "0", None):
+        raise ApiError(ERR_UNAVAILABLE, details={
+            "op": "mineru_cloud", "stage": op, "code": code,
+            "msg": str(body.get("msg") or "")[:300],
+            "trace_id": str(body.get("trace_id") or "")[:64]})
+    data = body.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _markdown_from_zip(raw: bytes) -> str:
+    """从结果 zip 中取 markdown：优先 full.md，否则拼接所有 .md。"""
+    import io
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            names = [n for n in zf.namelist() if n.lower().endswith(".md")]
+            if not names:
+                raise ApiError(ERR_UNAVAILABLE, details={
+                    "op": "mineru_cloud", "reason": "zip_without_markdown",
+                    "files": zf.namelist()[:20]})
+            full = [n for n in names if n.rsplit("/", 1)[-1].lower() == "full.md"]
+            picked = full or sorted(names)
+            parts: list[str] = []
+            for name in picked:
+                text = zf.read(name).decode("utf-8", "ignore").strip()
+                if text:
+                    parts.append(text)
+            return "\n\n".join(parts)
+    except zipfile.BadZipFile as exc:
+        raise ApiError(ERR_UNAVAILABLE, details={
+            "op": "mineru_cloud", "reason": "bad_zip"}) from exc
 
 
 # ---- 异步门面（agent 王国经 shared/contracts.ModelContract.async_gateway 获取） ----
@@ -973,6 +1199,8 @@ class AsyncModelGateway(ModelGateway):
         self, query: str, documents: list[str], *, route_key: str | None = None, top_n: int | None = None,
     ) -> list[dict]:
         route = self.resolve(CAPABILITY_RERANK, route_key)
+        if top_n is None and route.params.get("top_n") is not None:
+            top_n = int(route.params["top_n"])
         started = time.monotonic()
         self._breaker_check(route)
         client = self._async_client_factory(route.base_url, "model")

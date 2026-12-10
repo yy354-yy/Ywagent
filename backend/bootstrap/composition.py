@@ -62,10 +62,10 @@ def register_engines(container: EngineContainer) -> EngineContainer:
     from backend.core.engines.rule.engine import RuleEngine
     from backend.core.engines.task.engine import TaskEngine
 
-    # M1-WO：TICKET purpose → TicketOutboxPort（BUILTIN 回写主单状态；HTTP M4）
-    from backend.core.modules.ticket.service import register_ticket_outbox_port
+    # M4-55：NOTIFY purpose → Webhook 适配器（规则动作 notify）
+    from backend.core.modules.notification.http_port import register_notify_outbox_port
 
-    register_ticket_outbox_port()
+    register_notify_outbox_port()
 
     # M2-AC 检索真实绑定 + assistant 活动配置装配 + 知识工具契约（组合根唯一绑定位置）
     _bind_agent_contracts()

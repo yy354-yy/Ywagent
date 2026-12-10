@@ -6,14 +6,14 @@ import { useToastStore } from '@/stores/toast'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
-import BaseCheckList from '@/components/ui/BaseCheckList.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
+import MoreActions from '@/components/ui/MoreActions.vue'
 import {
   createRiskIndicator,
   evaluateRiskForecasts,
-  fetchAssets,
   fetchMetricDefinitions,
   fetchRiskForecasts,
   fetchRiskIndicators,
@@ -21,7 +21,6 @@ import {
   updateRiskIndicator,
 } from '@/api/endpoints'
 import type {
-  AssetDto,
   MetricDefinitionDto,
   RiskAssetScope,
   RiskForecastDto,
@@ -39,29 +38,6 @@ const error = ref('')
 const actingId = ref<number | null>(null)
 const forecastStatus = ref<'' | 'ACTIVE' | 'HIT' | 'MISSED' | 'EXPIRED'>('')
 const evaluating = ref(false)
-const assets = ref<AssetDto[]>([])
-const assetsLoading = ref(false)
-
-const assetOptions = computed(() =>
-  assets.value.map((a) => ({
-    id: a.assetId,
-    label: a.name,
-    hint: `${a.assetType} · ${a.environment}`,
-    disabled: a.status !== 'ACTIVE',
-  })),
-)
-
-async function loadAssets(): Promise<void> {
-  assetsLoading.value = true
-  try {
-    const res = await fetchAssets({ page: 1, pageSize: 200 })
-    assets.value = res.items
-  } catch {
-    assets.value = []
-  } finally {
-    assetsLoading.value = false
-  }
-}
 
 function message(e: unknown, fallback: string): string {
   return e instanceof Error ? e.message : fallback
@@ -77,7 +53,7 @@ async function load(): Promise<void> {
     ])
     indicators.value = rows
     metrics.value = defs
-    await Promise.all([loadForecasts(), loadAssets()])
+    await loadForecasts()
   } catch (e) {
     error.value = message(e, '风险预测数据加载失败')
   } finally {
@@ -100,11 +76,11 @@ function metricLabel(id: number): string {
 
 function scopeLabel(scope: RiskAssetScope): string {
   const ids = scope?.assetIds ?? []
-  if (ids.length > 0) return `指定资产 ${ids.length} 个`
+  if (ids.length > 0) return `指定对象 ${ids.length} 个`
   const parts: string[] = []
   if (scope?.environment) parts.push(`环境 ${scope.environment}`)
   if (scope?.business) parts.push(`业务 ${scope.business}`)
-  return parts.length > 0 ? parts.join(' · ') : '全部资产'
+  return parts.length > 0 ? parts.join(' · ') : '全部对象'
 }
 
 function humanSeconds(value: number | null | undefined): string {
@@ -139,7 +115,7 @@ function statusText(status: string): string {
 const indicatorColumns: TableColumn[] = [
   { key: 'name', title: '指标名称' },
   { key: 'metric', title: '指标口径' },
-  { key: 'scope', title: '资产范围' },
+  { key: 'scope', title: '对象范围' },
   { key: 'trendWindowS', title: '趋势窗口', width: '110px' },
   { key: 'forecastHorizonS', title: '预测时限', width: '110px' },
   { key: 'threshold', title: '恢复阈值', width: '110px' },
@@ -150,7 +126,7 @@ const indicatorColumns: TableColumn[] = [
 const forecastColumns: TableColumn[] = [
   { key: 'created', title: '生成时间', width: '170px' },
   { key: 'indicator', title: '指标' },
-  { key: 'assetId', title: '资产', width: '90px' },
+  { key: 'assetId', title: '对象', width: '120px' },
   { key: 'predictedTouchAt', title: '预计触线', width: '170px' },
   { key: 'value', title: '当前/阈值', width: '150px' },
   { key: 'status', title: '状态', width: '100px' },
@@ -158,7 +134,7 @@ const forecastColumns: TableColumn[] = [
 ]
 
 /* ---------- 新建 / 编辑 ---------- */
-type ScopeMode = 'all' | 'org' | 'assets'
+type ScopeMode = 'all' | 'org'
 
 const editorOpen = ref(false)
 const editing = ref<RiskIndicatorDto | null>(null)
@@ -171,7 +147,6 @@ const form = reactive({
   scopeMode: 'all' as ScopeMode,
   environment: '',
   business: '',
-  assetIds: [] as number[],
   trendWindowS: '3600',
   forecastHorizonS: '86400',
   recoverThreshold: '90',
@@ -188,7 +163,6 @@ function resetForm(): void {
   form.scopeMode = 'all'
   form.environment = ''
   form.business = ''
-  form.assetIds = []
   form.trendWindowS = '3600'
   form.forecastHorizonS = '86400'
   form.recoverThreshold = '90'
@@ -209,11 +183,9 @@ function openEdit(row: RiskIndicatorDto): void {
   form.name = row.name
   form.metricDefId = String(row.metricDefId)
   const scope = row.assetScope ?? {}
-  const ids = scope.assetIds ?? []
-  form.scopeMode = ids.length > 0 ? 'assets' : (scope.environment || scope.business) ? 'org' : 'all'
+  form.scopeMode = (scope.environment || scope.business) ? 'org' : 'all'
   form.environment = scope.environment ?? ''
   form.business = scope.business ?? ''
-  form.assetIds = ids.map((id) => Number(id))
   form.trendWindowS = String(row.trendWindowS)
   form.forecastHorizonS = String(row.forecastHorizonS)
   form.recoverThreshold = String(row.recoverThreshold)
@@ -225,10 +197,6 @@ function openEdit(row: RiskIndicatorDto): void {
 }
 
 function buildScope(): RiskAssetScope {
-  if (form.scopeMode === 'assets') {
-    const ids = form.assetIds
-    return ids.length > 0 ? { assetIds: [...ids] } : {}
-  }
   if (form.scopeMode === 'org') {
     const scope: RiskAssetScope = {}
     if (form.environment.trim()) scope.environment = form.environment.trim()
@@ -241,7 +209,6 @@ function buildScope(): RiskAssetScope {
 function validate(): string {
   if (!form.name.trim()) return '请填写指标名称'
   if (!form.metricDefId) return '请选择指标口径'
-  if (form.scopeMode === 'assets' && buildScope().assetIds === undefined) return '请选择至少一个资产'
   const numbers: [string, string][] = [
     [form.trendWindowS, '趋势窗口'],
     [form.forecastHorizonS, '预测时限'],
@@ -317,15 +284,15 @@ async function runNow(row: RiskIndicatorDto): Promise<void> {
   }
 }
 
-async function toggle(row: RiskIndicatorDto): Promise<void> {
+async function toggle(row: RiskIndicatorDto, next = !row.enabled): Promise<void> {
   actingId.value = row.indicatorId
   error.value = ''
   try {
     await updateRiskIndicator(row.indicatorId, {
-      enabled: !row.enabled,
+      enabled: next,
       expectedRevision: row.revision,
     })
-    toast.success(`${row.enabled ? '已停用' : '已启用'}指标「${row.name}」`)
+    toast.success(`${next ? '已启用' : '已停用'}指标「${row.name}」`)
     await load()
   } catch (e) {
     error.value = message(e, '切换状态失败')
@@ -368,7 +335,6 @@ function indicatorName(id: number): string {
       <div>
         <p class="page-kicker">通用配置 · 风险预测</p>
         <h1 class="page-title">风险预测</h1>
-        <p class="page-desc">按指标趋势外推预计触线时间；阈值、窗口与时限全部表单化配置，无需填写 JSON。</p>
       </div>
       <div class="toolbar">
         <BaseButton @click="load">刷新</BaseButton>
@@ -389,7 +355,16 @@ function indicatorName(id: number): string {
           <span class="mono">{{ (row as RiskIndicatorDto).recoverThreshold }} {{ (row as RiskIndicatorDto).unit }}</span>
         </template>
         <template #cell-enabled="{ row }">
-          <StatusTag :tone="(row as RiskIndicatorDto).enabled ? 'ok' : 'neutral'" :text="(row as RiskIndicatorDto).enabled ? '启用' : '停用'" />
+          <span class="toggle-cell" :class="{ 'is-off': !(row as RiskIndicatorDto).enabled }">
+            <BaseSwitch
+              size="sm"
+              :model-value="(row as RiskIndicatorDto).enabled"
+              :loading="actingId === (row as RiskIndicatorDto).indicatorId"
+              :label="`指标 ${(row as RiskIndicatorDto).name} 启用状态`"
+              @change="(v: boolean) => toggle(row as RiskIndicatorDto, v)"
+            />
+            <span>{{ (row as RiskIndicatorDto).enabled ? '启用' : '停用' }}</span>
+          </span>
         </template>
         <template #cell-actions="{ row }">
           <div class="actions">
@@ -398,9 +373,6 @@ function indicatorName(id: number): string {
               @click.stop="runNow(row as RiskIndicatorDto)"
             >立即预测</BaseButton>
             <BaseButton @click.stop="openEdit(row as RiskIndicatorDto)">编辑</BaseButton>
-            <BaseButton @click.stop="toggle(row as RiskIndicatorDto)">
-              {{ (row as RiskIndicatorDto).enabled ? '停用' : '启用' }}
-            </BaseButton>
           </div>
         </template>
       </BaseTable>
@@ -420,7 +392,10 @@ function indicatorName(id: number): string {
               <option value="EXPIRED">已过期</option>
             </select>
           </label>
-          <BaseButton :loading="evaluating" @click="evaluate">回判结果</BaseButton>
+          <MoreActions
+            align="left"
+            :actions="[{ label: '回判预测结果', disabled: evaluating, onClick: evaluate }]"
+          />
         </div>
       </div>
       <BaseTable :columns="forecastColumns" :rows="forecasts" row-key="forecastId" :loading="loading">
@@ -460,10 +435,10 @@ function indicatorName(id: number): string {
         <p v-if="isEdit" class="hint">指标口径创建后不可更换；如需更换请停用后新建。</p>
 
         <fieldset class="scope">
-          <legend>资产范围</legend>
+          <legend>对象范围</legend>
           <label class="radio-row">
             <input v-model="form.scopeMode" type="radio" value="all" />
-            <span>全部资产</span>
+            <span>全部对象</span>
           </label>
           <label class="radio-row">
             <input v-model="form.scopeMode" type="radio" value="org" />
@@ -472,18 +447,6 @@ function indicatorName(id: number): string {
           <div v-if="form.scopeMode === 'org'" class="grid-2 indent">
             <BaseInput v-model="form.environment" label="环境（可选）" placeholder="prod" />
             <BaseInput v-model="form.business" label="业务（可选）" placeholder="payment" />
-          </div>
-          <label class="radio-row">
-            <input v-model="form.scopeMode" type="radio" value="assets" />
-            <span>指定资产</span>
-          </label>
-          <div v-if="form.scopeMode === 'assets'" class="indent">
-            <BaseCheckList
-              v-model="form.assetIds"
-              :options="assetOptions"
-              :loading="assetsLoading"
-              empty-text="暂无可选资产：请先登记资产"
-            />
           </div>
         </fieldset>
 
@@ -499,10 +462,15 @@ function indicatorName(id: number): string {
           <BaseInput v-model="form.unit" label="单位" placeholder="%" />
         </div>
 
-        <label class="check-row">
-          <input v-model="form.enabled" type="checkbox" />
-          <span>启用（停用后周期任务与「立即预测」均跳过）</span>
-        </label>
+        <div class="switch-field">
+          <span>启用</span>
+          <BaseSwitch
+            :model-value="form.enabled"
+            label="指标启用状态"
+            @change="(v: boolean) => (form.enabled = v)"
+          />
+          <em>停用后周期任务与「立即预测」均跳过</em>
+        </div>
 
         <p v-if="formError" class="error-text">{{ formError }}</p>
       </div>
@@ -521,7 +489,7 @@ function indicatorName(id: number): string {
 .page-kicker { margin-bottom: 6px; color: var(--acc); font: 9.5px/1 var(--font-mono); letter-spacing: 0.18em; text-transform: uppercase; }
 .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .panel { display: flex; flex-direction: column; gap: 10px; }
-.panel h2 { font-size: 14px; font-weight: 620; color: var(--txt); }
+.panel h2 { font-size: 16px; font-weight: 620; color: var(--txt); }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .muted { margin-left: 6px; font-size: 12px; color: var(--txt-3); font-weight: 400; }
 .actions { display: flex; gap: 6px; flex-wrap: nowrap; }
@@ -533,7 +501,7 @@ function indicatorName(id: number): string {
 .select-field--inline { flex-direction: row; align-items: center; gap: 8px; }
 .select-field--inline select { width: 120px; }
 .hint { font-size: 11.5px; color: var(--txt-3); line-height: 1.5; }
-.scope { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.scope { display: flex; flex-direction: column; gap: 8px; border: 0; border-left: 2px solid var(--border-subtle); border-radius: 0; padding: 2px 0 2px 12px; }
 .scope legend { padding: 0 6px; font-size: 12px; color: var(--txt-2); }
 .radio-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--txt); }
 .indent { margin-left: 22px; }

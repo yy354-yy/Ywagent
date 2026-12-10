@@ -25,6 +25,7 @@ from backend.core.modules.metric.service import MetricService
 from backend.core.modules.risk.models import RiskForecast
 from backend.core.modules.risk.service import RiskService
 from backend.shared.common.errors import ApiError
+from backend.shared.identity.object_key import object_id
 from backend.shared.persistence.base import transactional
 from backend.shared.security import perm_cache
 from backend.shared.security.deps import set_authorization_resolver
@@ -66,14 +67,8 @@ def _mk_metric(session) -> int:
 
 
 def _mk_asset(session) -> int:
-    return int(session.execute(text(
-        "INSERT INTO asset (public_id, asset_type, name, environment, business, "
-        "source_type, external_key, status, created_by, updated_by) "
-        "VALUES (:p, 'Host', :n, :e, NULL, 'TESTRSK', :k, 'ACTIVE', :by, :by) "
-        "RETURNING asset_id"
-    ), {"p": f"TESTRSK{uuid.uuid4().hex[:16]}",
-        "n": f"TESTRSK-host-{uuid.uuid4().hex[:8]}", "e": ENV,
-        "k": f"TESTRSK-{uuid.uuid4().hex[:10]}", "by": OPERATOR}).scalar_one())
+    """M4-56：资产表已下线，对象标识按外部键哈希生成。"""
+    return object_id(f"TESTRSK-{uuid.uuid4().hex[:10]}", source_type="TESTRSK")
 
 
 def _ingest(session, metric_id: int, asset_id: int, base: datetime,

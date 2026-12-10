@@ -24,7 +24,6 @@ DEFAULT_TOOL_NAMES: tuple[str, ...] = (
     "incident.search",        # 按资产/时间窗/状态查事件
     "incident.get",           # 事件详情（授权裁剪）
     "evidence.get",           # 证据摘要与事实卡
-    "ticket.search",          # 工单查询（只读）
     "knowledge.search",       # 知识混合检索（按知识集授权）
     "metric.query",           # 指标样本/聚合查询
     "rule.list",              # 已发布规则清单
@@ -85,15 +84,13 @@ class AuthorizationContract(Protocol):
 
 @runtime_checkable
 class IncidentContract(Protocol):
-    """事件/证据/工单只读面（工具 incident.* / ticket.search）。"""
+    """事件/证据只读面（工具 incident.* / evidence.get）。"""
 
     def search_incidents(self, q: dict[str, Any], run_token: str) -> dict[str, Any]: ...
 
     def get_incident(self, incident_id: str, run_token: str) -> dict[str, Any]: ...
 
     def get_evidence(self, incident_id: str, analysis_version: int | None, run_token: str) -> dict[str, Any]: ...
-
-    def search_tickets(self, q: dict[str, Any], run_token: str) -> dict[str, Any]: ...
 
 
 @runtime_checkable

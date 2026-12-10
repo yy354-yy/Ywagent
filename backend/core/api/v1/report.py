@@ -83,7 +83,7 @@ def compute_metric(
     environment: str | None = Query(default=None, max_length=64),
     user: AuthContext = Depends(require_permission("report:read")),
 ) -> dict:
-    """单项口径计算（03 §18；结果按资产范围 + perm_version 缓存）。"""
+    """单项口径计算（03 §18；结果按对象范围 + perm_version 缓存）。"""
     start_dt, end_dt = _parse_ts(start, "start"), _parse_ts(end, "end")
 
     @transactional()

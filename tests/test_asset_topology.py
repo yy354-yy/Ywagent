@@ -1,10 +1,9 @@
-"""M1-AS-01/02/03 + M1-RL-01 资产/图谱/发布集成测试（真金仓 + 真 Neo4j）。
+﻿"""M1-AS-02/03 + M1-RL-01 图谱/发布集成测试（真金仓 + 真 Neo4j）。
 
 前缀 TESTAS（created_by=pytest-m1as），用例后清理（conftest）；
 Neo4j 测试前 MATCH (n {build_id:'TESTAS'}) DETACH DELETE n，用例后按 build_id 批次清理。
 
-覆盖：
-- resolve 三分支：唯一命中 / MULTI（直键+别名双命中）/ ZERO→pending + 人工绑定；
+覆盖（M4-56 起资产表已下线，节点主键改为外部键稳定哈希）：
 - 导入→BUILDING→VALIDATING→READY（计数校验）→PUBLISH→active_build_id 可查；
 - 激活历史一条（PUBLISH）；rollback 指针切回 + 历史只增不改；
 - query_path：限深（depth>3 按 3 截断并标注 truncated）、build_id 隔离（另一批次为空）；
@@ -24,10 +23,10 @@ from neo4j import GraphDatabase
 from sqlalchemy import text
 
 from backend.core.infrastructure.neo4j.adapter import QUERY_MAX_DEPTH, GraphAdapter
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.release.service import ReleaseService
 from backend.core.modules.topology.service import TopologyService
 from backend.shared.common.errors import ApiError
+from backend.shared.identity.object_key import object_id
 from backend.shared.security import perm_cache
 from backend.shared.security.deps import set_authorization_resolver
 
@@ -156,61 +155,6 @@ def _admin_client() -> TestClient:
     return client
 
 
-# ---------------------------------------------------------------- resolve 三分支
-
-def test_resolve_unique_and_alias(sessionmaker_) -> None:
-    svc = AssetService()
-    created = svc.register_asset(
-        "Service", f"TESTAS-svc-{_uid()}", "TESTAS-cmdb", f"TESTAS-key-{_uid()}",
-        environment="TESTAS", aliases=[f"TESTAS-alias-{_uid()}"], operator=OPERATOR,
-    )
-    hit = svc.resolve_asset(created["source_type"], created["external_key"],
-                            environment="TESTAS", operator=OPERATOR)
-    assert hit == created["asset_id"]
-
-
-def test_resolve_multi_branch_writes_pending(sessionmaker_) -> None:
-    svc = AssetService()
-    uid = _uid()
-    a = svc.register_asset("Service", f"TESTAS-a-{uid}", "TESTAS-cmdb",
-                           f"TESTAS-multikey-{uid}", environment="TESTAS",
-                           operator=OPERATOR)
-    b = svc.register_asset("DatabaseInstance", f"TESTAS-b-{uid}", "TESTAS-cmdb",
-                           f"TESTAS-other-{uid}", environment="TESTAS",
-                           operator=OPERATOR)
-    # 别名与 a 的外部唯一键同名（同 source_type 登记）→ 同键双命中 → MULTI
-    svc.add_alias(b["asset_id"], f"TESTAS-multikey-{uid}", "TESTAS-cmdb",
-                  operator=OPERATOR)
-    resolved = svc.resolve_asset("TESTAS-cmdb", f"TESTAS-multikey-{uid}",
-                                 environment="TESTAS", operator=OPERATOR)
-    assert resolved is None  # MULTI → 返回 None
-    _ = a
-    with sessionmaker_() as s:
-        row = s.execute(text(
-            "SELECT reason, status FROM public.asset_match_pending "
-            "WHERE external_key = :k AND source_type = 'TESTAS-cmdb' "
-            "AND status = 'PENDING' AND reason = 'MULTI'"
-        ), {"k": f"TESTAS-multikey-{uid}"}).first()
-    assert row is not None, "MULTI 分支应写 pending"
-
-
-def test_resolve_zero_branch_and_bind(sessionmaker_) -> None:
-    svc = AssetService()
-    missing = f"TESTAS-zero-{_uid()}"
-    resolved = svc.resolve_asset("TESTAS-cmdb", missing, environment="TESTAS",
-                                 raw={"labels": {"job": missing}},
-                                 operator=OPERATOR)
-    assert resolved is None
-    pending = svc.list_pending()
-    row = next(p for p in pending if p["external_key"] == missing)
-    assert row["reason"] == "ZERO" and row["status"] == "PENDING"
-    asset = svc.register_asset("Host", f"TESTAS-host-{_uid()}", "TESTAS-cmdb",
-                               f"TESTAS-bindkey-{_uid()}", environment="TESTAS",
-                               operator=OPERATOR)
-    bound = svc.bind_pending(row["pending_id"], asset["asset_id"], operator=OPERATOR)
-    assert bound["status"] == "RESOLVED"
-    assert bound["resolved_asset_id"] == asset["asset_id"]
-
 
 # ---------------------------------------------------------------- 导入与发布
 
@@ -308,13 +252,9 @@ def test_rollback_switches_pointer_history_append_only(neo4j_adapter, sessionmak
 def test_query_path_depth_limit_and_truncation(neo4j_adapter) -> None:
     # 4 层链：D-DEPENDS_ON->C->B->A（in 方向自 D 逆推）
     uid = _uid()
-    svc = AssetService()
-    ids = {}
+    ids: dict[str, int] = {}
     for i, t in enumerate(("D", "C", "B", "A")):
-        a = svc.register_asset("Service", f"TESTAS-q{i}-{uid}", "TESTAS-cmdb",
-                               f"TESTAS-q{i}-{uid}", environment="TESTAS",
-                               operator=OPERATOR)
-        ids[t] = int(a["asset_id"])
+        ids[t] = object_id(f"TESTAS-q{i}-{uid}", source_type="TESTAS-cmdb")
     # 依赖链：C-DEPENDS_ON->D、B->C、A->B；in 方向自 D 逆推上游
     nodes = [{"asset_type": "Service", "asset_id": aid, "name": f"n{t}",
               "environment": "TESTAS"} for t, aid in ids.items()]
@@ -355,11 +295,7 @@ def test_query_path_build_id_isolation(neo4j_adapter, sessionmaker_) -> None:
     b2 = svc.import_assets_yaml(_yaml(_uid()), publish=False, operator=OPERATOR)
     _track(b1["build_id"]); _track(b2["build_id"])
     # b1 的起点资产（uid 精确键）用 b2 的批次约束查询 → 空（build_id 隔离）
-    with sessionmaker_() as s:
-        aid = s.execute(text(
-            "SELECT asset_id FROM public.asset "
-            "WHERE external_key = :k AND environment = 'TESTAS'"
-        ), {"k": f"TESTAS-dbkey-{uid}"}).scalar()
+    aid = object_id(f"TESTAS-dbkey-{uid}", source_type="TESTAS-cmdb")
     r = neo4j_adapter.query_path(int(aid), "DEPENDS_ON", "in", 2, build_id=b2["build_id"])
     assert r["paths"] == [] and r["node_count"] == 0
     # 同批次查询有结果（对照）

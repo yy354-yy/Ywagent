@@ -260,10 +260,11 @@ def test_orchestration_success_and_factcard(db, incident, rule_version) -> None:
     assert run["evidence_completeness"] == "COMPLETE"
     assert run["active_key"] == run["input_fingerprint"]  # 成功保留激活键
     assert run["result"]["intents"][0]["type"] == "create_ticket"
-    # M1-WO-02 起处置意图经 disposition 执行：intent 带执行上下文与结果/留痕
+    # M4-55 起工单域下线：历史 create_ticket 动作跳过并留痕，诊断主链路不受影响
     intent = run["result"]["intents"][0]
     assert intent.get("run_id") == r["run_id"]
-    assert "ticket" in intent or "dispatch_error" in intent
+    assert intent["result"]["status"] == "SKIPPED"
+    assert intent["result"]["reason"] == "TICKET_DOMAIN_DISABLED"
 
     card = svc.build_fact_card(db, r["run_id"])["fact_card"]
     assert card["incident"]["id"] == incident.public_id
@@ -506,7 +507,7 @@ def test_endpoints_and_permission(db, incident, rule_version, monkeypatch) -> No
     fc = card.json()["fact_card"]
     assert fc["incident"]["id"] == incident.public_id
     assert fc["root_cause_status"]["conclusion"] == "SUSPECTED"
-    assert "metrics" in fc and "tickets" in fc and "impact" in fc
+    assert "metrics" in fc and "intents" in fc and "impact" in fc
 
     replay = ok.post(f"/api/v1/analyses/{r['run_id']}/replays", json={}, headers=headers)
     assert replay.status_code == 200 and replay.json()["data"]["mode"] == "historical"

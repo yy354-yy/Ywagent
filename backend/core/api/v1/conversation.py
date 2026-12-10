@@ -40,6 +40,12 @@ def list_conversations(
     page_size: int = Query(default=20, ge=1, le=100),
     user: AuthContext = Depends(require_permission("agent:chat")),
 ) -> dict:
+    """当前用户的会话列表（按最近活跃倒序）。
+
+    每项含 `conversation_id`、`created_at`、`last_active_at`、`message_count`，
+    以及 `title`（取该会话首条用户提问，连续空白压缩为单个空格，超过 40 字截断加省略号；
+    没有任何提问的会话 `title` 为空串）。
+    """
     return ConversationService().list_conversations(user.user_id, page, page_size)
 
 
@@ -57,6 +63,11 @@ def list_messages(
     limit: int = Query(default=50, ge=1, le=100),
     user: AuthContext = Depends(require_permission("agent:chat")),
 ) -> dict:
+    """会话消息（仅本人可读）。
+
+    按 `message_id` 倒序返回（最新在前）；前端按时间正序渲染前需自行反转。
+    assistant 消息仅在 `perm_version` 与当前用户权限版本一致时返回，权限变更后旧回答隐藏。
+    """
     return {"data": ConversationService().read_messages(conversation_id, user.user_id, limit)}
 
 

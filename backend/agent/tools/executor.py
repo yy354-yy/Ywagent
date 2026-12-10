@@ -156,7 +156,7 @@ class ToolExecutor:
 def declare_default_tools(registry: ToolRegistry) -> None:
     """登记首期只读工具（M2-AG-04/05；02 §3.3）。
 
-    已落地：incident.search/get、evidence.get、ticket.search、knowledge.search、
+    已落地：incident.search/get、evidence.get、knowledge.search、
     metric.query、rule.list/get、graph.query、datasource.sql_template。
     """
     registry.declare(ToolSpec(
@@ -188,16 +188,6 @@ def declare_default_tools(registry: ToolRegistry) -> None:
         contract_method="IncidentContract.get_evidence",
         mcp_server="incident_mcp", timeout_s=10.0,
         summary_template="证据已取得（分析版本 {result[analysis_version]}）",
-    ))
-    registry.declare(ToolSpec(
-        name="ticket.search", version="1",
-        description="工单查询（只读）",
-        input_schema={"type": "object", "required": ["q"]},
-        output_schema={"type": "object"},
-        required_permissions=("tool:ticket:read",),
-        contract_method="IncidentContract.search_tickets",
-        mcp_server="incident_mcp", timeout_s=10.0,
-        summary_template="工单查询命中 {result[total]} 条",
     ))
     registry.declare(ToolSpec(
         name="knowledge.search", version="1",
@@ -343,7 +333,6 @@ def bind_default_tools(registry: ToolRegistry) -> None:
     registry.bind("incident.get", lambda args, run_token: contracts.contract_impl("incident").get_incident(str(args["incident_id"]), run_token))
     registry.bind("evidence.get", lambda args, run_token: contracts.contract_impl("incident").get_evidence(
         str(args["incident_id"]), args.get("analysis_version"), run_token))
-    registry.bind("ticket.search", lambda args, run_token: contracts.contract_impl("incident").search_tickets(args.get("q") or {}, run_token))
     registry.bind("knowledge.search", lambda args, run_token: contracts.contract_impl("knowledge").retrieve(
         str(args["query"]),
         list(args.get("knowledge_set_ids") or []) or _knowledge_scope_fallback(),

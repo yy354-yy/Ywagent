@@ -4,7 +4,7 @@ import { ref } from 'vue'
 import type { JobDto, JobReconcileBody } from '@/api/types'
 import { mockJobs } from '@/api/mock'
 import { ApiClientError } from '@/api/client'
-import { cancelJob, fetchJob, fetchJobs, reconcileJob, retryJob } from '@/api/endpoints'
+import { cancelJob, deleteJob, deleteJobsBatch, fetchJob, fetchJobs, reconcileJob, restoreJob, retryJob } from '@/api/endpoints'
 
 const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true'
 
@@ -24,14 +24,14 @@ export const useJobStore = defineStore('job', () => {
     page.value = p
   }
 
-  async function load(p = 1) {
+  async function load(p = 1, deleted = false) {
     loading.value = true
     error.value = ''
     try {
       if (USE_MOCK) {
         applyMock(p)
       } else {
-        const result = await fetchJobs(p)
+        const result = await fetchJobs(p, deleted, 10)
         jobs.value = result.items
         total.value = result.total
         page.value = result.page
@@ -67,6 +67,33 @@ export const useJobStore = defineStore('job', () => {
     await cancelJob(id)
   }
 
+  async function remove(id: string): Promise<void> {
+    if (USE_MOCK) {
+      mockStore = mockStore.filter((x) => String(x.jobId) !== id)
+      applyMock(page.value)
+      return
+    }
+    await deleteJob(Number(id))
+  }
+
+  async function removeBatch(ids: number[]): Promise<{ deleted: number[]; rejected: { job_id: number; reason: string }[] }> {
+    if (USE_MOCK) {
+      mockStore = mockStore.filter((x) => !ids.includes(x.jobId))
+      applyMock(page.value)
+      return { deleted: ids, rejected: [] }
+    }
+    return deleteJobsBatch(ids)
+  }
+
+  /** 恢复软删除任务（M4-63）：POST /jobs/{id}/restore */
+  async function restore(id: string): Promise<void> {
+    if (USE_MOCK) {
+      applyMock(page.value)
+      return
+    }
+    await restoreJob(Number(id))
+  }
+
   /** 对账：POST /jobs/{id}/reconcile {expectedRevision, conclusion, basis}；冲突 COMMON-1409 原样抛出 */
   async function reconcile(id: string, body: JobReconcileBody): Promise<void> {
     if (USE_MOCK) {
@@ -94,5 +121,5 @@ export const useJobStore = defineStore('job', () => {
     if (idx >= 0) jobs.value[idx] = one
   }
 
-  return { jobs, total, page, loading, error, load, retry, cancel, reconcile, refreshOne }
+  return { jobs, total, page, loading, error, load, retry, cancel, remove, removeBatch, restore, reconcile, refreshOne }
 })

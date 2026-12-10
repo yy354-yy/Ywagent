@@ -6,7 +6,8 @@
   ACTIVE（刷新该行，不重复堆积）；
 - 结果回判：触线 → HIT（记录提前量）；预测时点后仍未触线 → MISSED；
   超过时限仍无结论 → EXPIRED；
-- 依赖只经 `MetricService`/`AssetService` 只读访问，不直连对方表结构。
+- 依赖只经 `MetricService` 只读访问，不直连对方表结构；资产表已下线（M4-56），
+  资产范围改由环境或 `metric_sample.asset_id` 推出。
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ from typing import Any
 
 from sqlalchemy import select, text
 
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.metric.service import MetricService
 from backend.core.modules.risk.models import RiskForecast, RiskIndicatorConfig
 from backend.shared.common.errors import ApiError
@@ -167,13 +167,28 @@ class RiskService:
         return row
 
     def _scope_assets(self, session: Any, row: RiskIndicatorConfig) -> list[int]:
+        """M4-56：无资产表，对象范围来自已有指标采样。
+
+        - 显式 `asset_ids`：直接使用（对象标识来自外部键哈希，不再校验存活）；
+        - 环境：按 `alert_episode.environment` 反查对象；
+        - 其他：全部有采样的对象。
+        """
         scope = row.asset_scope_json or {}
         explicit = scope.get("asset_ids") or []
         if explicit:
-            return AssetService().filter_active_ids(session, [int(a) for a in explicit])
-        return AssetService().list_ids_by_scope(
-            session, environment=scope.get("environment"),
-            business=scope.get("business"))
+            return [int(a) for a in explicit]
+        environment = scope.get("environment")
+        if environment:
+            rows = session.execute(text(
+                "SELECT DISTINCT asset_id FROM public.alert_episode "
+                " WHERE environment = :env AND asset_id IS NOT NULL"
+            ), {"env": str(environment)}).scalars().all()
+            if rows:
+                return [int(r) for r in rows]
+        rows = session.execute(text(
+            "SELECT DISTINCT asset_id FROM public.metric_sample WHERE asset_id IS NOT NULL"
+        )).scalars().all()
+        return [int(r) for r in rows]
 
     # ── 预测 ───────────────────────────────────────────────────────────────
     def run_indicator(self, session: Any, indicator_id: int, *,

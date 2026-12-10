@@ -21,7 +21,7 @@ fi
 if [ -z "${IMAGES:-}" ] && docker compose -f docker/docker-compose.vm.yml config --images >/dev/null 2>&1; then
     IMAGES="$(docker compose -f docker/docker-compose.vm.yml config --images | sort -u)"
 fi
-IMAGES="${IMAGES:-redis:6-alpine minio/minio:latest neo4j:5-community milvusdb/milvus:v2.4.15}"
+IMAGES="${IMAGES:-redis:6-alpine minio/minio:latest neo4j:5-community dockerproxy.net/milvusdb/milvus:v3.0.7}"
 
 echo "arch=${ARCH}"
 echo "images:"; echo "${IMAGES}" | sed 's/^/  - /'

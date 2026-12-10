@@ -160,7 +160,8 @@ def test_relation_source_crud_and_preview(monkeypatch: pytest.MonkeyPatch) -> No
         assert preview["ready_to_build"] is True
         assert preview["summary"]["relation_count"] == 2
         assert preview["summary"]["rows_read"] == 2
-        assert {a["action"] for a in preview["assets"]} <= {"NEW", "REUSE"}
+        assert all(isinstance(a["object_id"], int) and a["object_id"] > 0
+               for a in preview["assets"])
 
         # 截断透传：truncated=True → RELATION-TRUNCATED warning + summary.truncated
         monkeypatch.setattr(rs, "_fetch_rows", lambda ds, cfg: (

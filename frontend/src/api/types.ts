@@ -54,7 +54,13 @@ export interface FactCard {
     unknown: string[]
   }
   metrics: Array<{ metric_code: string; value: number; unit: string; at: string }>
-  tickets: Array<{ no: string; status: string; biz_no?: string; public_id?: string }>
+  /** M4-55：工单下线，事实卡改为规则动作执行记录 */
+  intents?: Array<{
+    type: string
+    rule_code?: string | null
+    status?: string | null
+    reason?: string | null
+  }>
   meta: {
     analysis_version: number | null
     rule_version_id?: number | null
@@ -166,13 +172,14 @@ export interface RcaResult {
   analysisRun: string
 }
 
-export interface TicketRow {
+export interface DispositionRow {
   type: string
-  no: string
-  system: string
-  status: { text: string; tone: 'ok' | 'warn' | 'na' }
-  reconcile: { text: string; tone: 'ok' | 'warn' | 'na' }
-  note: string
+  ruleCode?: string | null
+  conclusion?: string | null
+  conclusionCode?: string | null
+  status: string
+  reason?: string | null
+  channels?: Array<Record<string, unknown>> | null
 }
 
 export interface EpisodeRow {
@@ -210,7 +217,7 @@ export interface IncidentDetail {
   triggeredAt: string
   timeline: TimelineEntry[]
   rca: RcaResult
-  tickets: TicketRow[]
+  dispositions: DispositionRow[]
   episodes: EpisodeRow[]
   topology: { nodes: TopologyNode[]; edges: TopologyEdge[] }
   reviewNote: string
@@ -250,14 +257,23 @@ export type IncidentSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
 
 /** GET /api/v1/incidents 列表项 */
 export interface IncidentListItem {
-  id: string
+  /* 后端真实列表字段（snake_case 经 client 转 camelCase） */
+  incidentId?: number
+  publicId?: string
   bizNo: string
   title: string
-  severity: IncidentSeverity
   status: string
-  business: string
-  asset: string
-  occurredAt: string
+  business: string | null
+  environment?: string | null
+  firstAlertAt?: string | null
+  recoveredAt?: string | null
+  reviewStatus?: string | null
+  revision?: number
+  /* mock / 旧视图兼容字段（真实列表不再返回，保留避免 mock 报错） */
+  id?: string
+  severity?: IncidentSeverity
+  asset?: string
+  occurredAt?: string
 }
 
 export interface IncidentEpisodeDto {
@@ -323,6 +339,8 @@ export interface IncidentRecordDto {
   }>
   episodes: IncidentEpisodeDto[]
   reviews: IncidentReviewDto[]
+  /** M4-55：处置记录（最近一次分析的规则动作执行结果），响应已转 camelCase */
+  dispositions?: DispositionRow[]
 }
 
 /** POST /api/v1/incidents/{id}/split 请求体（incident_alert_ids 为关联行 ID） */
@@ -364,50 +382,72 @@ export interface ReviewSubmitBody {
   expectedRevision: number
 }
 
-/** GET /api/v1/tickets 工单项 */
-/** 工单操作流水（GET /tickets/{ref} 的 updates） */
-export interface TicketUpdateDto {
-  updateId: number
-  operation: string
-  operationKey: string | null
-  analysisVersion: number | null
-  payload: Record<string, unknown>
-  createdAt: string | null
-}
-
-/** 工单（后端 work_order 投影：GET /tickets 列表 + GET /tickets/{ref} 详情） */
-export interface TicketDto {
-  workOrderId: number
-  publicId: string
-  bizNo: string | null
-  incidentId: number | null
-  ticketTargetId: number | null
-  targetCode: string | null
-  channel?: string | null
-  purpose: string
-  status: string
-  severity?: string | null
-  title?: string | null
-  analysisRunId?: number | null
-  analysisVersion?: number | null
-  externalNo?: string | null
-  externalStatus?: string | null
-  payload?: Record<string, unknown>
+/** 通知渠道（GET /api/v1/notify-channels；规则动作 notify 的投递目标） */
+export interface NotifyChannelDto {
+  channel_id: number
+  public_id: string
+  code: string
+  name: string
+  type: string
+  url: string
+  headers: Record<string, string>
+  secret_ref: number | null
+  enabled: boolean
   revision: number
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface NotifyChannelBody {
+  code: string
+  name: string
+  url: string
+  headers?: Record<string, string> | null
+  secret_ref?: number | null
+  enabled?: boolean
+}
+
+export interface NotifyChannelPatchBody {
+  name?: string
+  url?: string
+  headers?: Record<string, string> | null
+  secret_ref?: number | null
+  enabled?: boolean
+  expected_revision: number
+}
+
+/** 上游接入来源（GET /api/v1/alert-sources；外部推送告警的身份与限额） */
+export interface AlertSourceDto {
+  sourceId: number
+  publicId: string
+  code: string
+  name: string
+  sourceType: string
+  status: string
+  rateLimitPerMin: number
+  revision: number
+  tokenMasked: string
+  lastReceiveAt: string | null
+  received24h: number
+  openEpisodes: number
   createdAt: string | null
-  closedAt?: string | null
-  updates?: TicketUpdateDto[]
+  updatedAt: string | null
+  ingestPath: string
+  /** 只在新建/轮换后返回一次 */
+  token?: string
 }
 
-/** POST /api/v1/tickets/{id}/status 请求体 */
-export interface TicketStatusBody {
-  to: string
-  expectedRevision: number
+export interface AlertSourceBody {
+  code: string
+  name: string
+  sourceType?: string
+  rateLimitPerMin?: number
 }
 
-/** POST /api/v1/tickets/{id}/append 请求体 */
-export interface TicketAppendBody {
-  content: string
+export interface AlertSourcePatchBody {
+  name?: string
+  status?: string
+  rateLimitPerMin?: number
   expectedRevision: number
 }
 
@@ -418,6 +458,7 @@ export type JobStatus = 'PENDING' | 'RUNNING' | 'SUCCESS' | 'FAILED' | 'CANCELED
 export interface JobDto {
   jobId: number
   publicId?: string | null
+  createdBy?: string | null
   type: string
   status: JobStatus
   queue?: string | null
@@ -428,6 +469,9 @@ export interface JobDto {
   startedAt?: string | null
   finishedAt?: string | null
   createdAt: string
+  /** 软删除标记（M4-63）：有值表示已删除，可在「已删除」视图恢复 */
+  deletedAt?: string | null
+  deletedBy?: string | null
   revision: number
 }
 
@@ -659,6 +703,8 @@ export interface RuleReplayDto {
   missing_evidence: Array<Record<string, unknown>>
   conclusion: string
   create_ticket_intent: boolean
+  notify_intent?: boolean
+  analysis_intent?: boolean
   differs_from_baseline: boolean
 }
 
@@ -687,9 +733,7 @@ export interface TopologyPreviewAssetDto {
   name: string
   sourceType: string
   business: string | null
-  matched: boolean
-  assetId: number | null
-  action: 'REUSE' | 'NEW'
+  objectId: number
 }
 
 export interface TopologyPreviewRelationDto {
@@ -707,8 +751,6 @@ export interface TopologyPreviewDto {
   summary: {
     assetCount: number
     relationCount: number
-    matchedCount: number
-    newCount: number
     issueCount: number
   }
   issues: Array<{ code: string; path: string; message: string }>
@@ -746,9 +788,7 @@ export interface GraphRelationAssetDto {
   name: string
   sourceType: string
   environment: string
-  matched: boolean
-  assetId: number | null
-  action: 'REUSE' | 'NEW'
+  objectId: number
 }
 
 export interface GraphRelationPreviewDto {
@@ -764,8 +804,6 @@ export interface GraphRelationPreviewDto {
     rowsRead: number
     assetCount: number
     relationCount: number
-    matchedCount: number
-    newCount: number
     skippedRows: number
     duplicateRelations: number
     issueCount: number
@@ -810,7 +848,7 @@ export interface GraphViewDto {
   truncated: boolean
 }
 
-/* ---------- M3-04 知识库 / Wiki 同步 ---------- */
+/* ---------- M3-04 知识库 / 案例入库 ---------- */
 export interface KnowledgeDocumentRowDto {
   docId: number
   publicId: string
@@ -855,6 +893,37 @@ export interface ChunkConfigDetailDto {
   chunkTotal: number
   parentChunks: number
   childChunks: number
+}
+
+/** 清洗结果回看（GET /knowledge/documents/{id}/clean-result） */
+export interface CleanResultSectionDto {
+  sectionPath: string
+  pageNo: number | null
+  chars: number
+  text: string
+}
+
+export interface CleanResultDto {
+  docVersionId: number
+  status: string
+  /** snapshot=本次入库保存的清洗快照；chunks=旧文档由父段拼接 */
+  source: 'snapshot' | 'chunks'
+  strategy: string
+  strategyId: number | null
+  stepSummary: string
+  /** 每步执行留痕（做了什么/LLM 调了几次模型） */
+  stepTrace?: string[] | null
+  /** 解析后、清洗前的字符数；旧文档无快照时为 null */
+  rawChars: number | null
+  cleanChars: number
+  sectionCount: number
+  warnings: string[]
+  /** 正文超过快照上限被截断（检索仍使用完整分段） */
+  truncated: boolean
+  savedAt: string | null
+  sections: CleanResultSectionDto[]
+  chunkTotal: number
+  note?: string
 }
 
 /* ---------- 知识加工策略（M4-39）：清洗 / 语义分段 ---------- */
@@ -1012,6 +1081,8 @@ export interface KnowledgeSearchItemDto {
   versionId: number
   parentChunkId: number | null
   rrfScore: number
+  rrfScoreBeforeRerank?: number | null
+  rerankScore?: number | null
   channels: string[]
   content: string
   truncated: boolean
@@ -1038,24 +1109,51 @@ export interface KnowledgeSearchResultDto {
   total: number
 }
 
+/** GET /knowledge/vector-index/status（M4-58 BM25 索引诊断） */
+export interface VectorIndexStatusDto {
+  collection: string | null
+  exists: boolean
+  bm25Ready: boolean
+  bm25Enabled: boolean
+  bm25DropRatioSearch: number
+  dim: number | null
+  rows: number
+  dbChunks: number
+  dbVersions: number
+  drift: boolean
+  fields: string[]
+  indexes: string[]
+  reason?: string
+}
+
 export interface KnowledgeSetDto {
   ksId: number
   publicId: string
   name: string
-  /** 知识库分类（如“运维手册”），空表示未分类 */
+  /** 知识库分类名称快照（字典项名称），空表示未分类 */
   category?: string | null
-  /** 知识库分级：PUBLIC / INTERNAL / CONFIDENTIAL */
-  grade?: string
+  /** 分类字典 ID（M4-64）；新建/编辑时按它提交 */
+  categoryId?: number | null
   status: string
   revision: number
   retrieverConfig?: Record<string, unknown>
   memberCount?: number
   documentCount?: number
   assistantRefCount?: number
-  wikiRefCount?: number
   createdAt?: string | null
   updatedAt?: string | null
   members?: KnowledgeSetMemberDto[]
+}
+
+export interface KnowledgeCategoryDto {
+  categoryId: number
+  name: string
+  sortOrder: number
+  status: string
+  /** 引用该分类的知识库数量；>0 时不允许删除 */
+  ksCount: number
+  createdAt?: string | null
+  updatedAt?: string | null
 }
 
 export interface KnowledgeSetMemberDto {
@@ -1116,15 +1214,7 @@ export interface ServiceAuthCatalogDto {
       name: string
       status: string
       category?: string | null
-      grade?: string | null
-    }[]
-    assetScopes: {
-      scopeId: number
-      name: string
-      status: string
-      business: string | null
-      environments: string[]
-      assetCount: number
+      categoryId?: number | null
     }[]
     toolSets: {
       toolSetId: number
@@ -1147,8 +1237,6 @@ export interface ServiceAuthSubjectDto {
   subjectName: string
   grantCount: number
   knowledgeSetCount: number
-  assetCount: number
-  assetScopeCount: number
   toolSetCount: number
   assistantCount: number
   updatedAt: string | null
@@ -1163,12 +1251,10 @@ export interface ServiceAuthDetailDto {
     name: string
     status: string
     category?: string | null
-    grade?: string | null
+    categoryId?: number | null
   }[]
-  assetScopes: { scopeId: number; name: string; assetCount: number }[]
   toolSets: { toolSetId: number; name: string; status: string }[]
   assistants: { configId: number; name: string; status: string }[]
-  ungroupedAssets: { assetId: number; name: string }[]
   grantCount: number
 }
 
@@ -1180,39 +1266,6 @@ export interface ServiceAuthSaveResultDto {
   kept: number
   changed: boolean
   authorization: ServiceAuthDetailDto
-}
-
-export interface WikiSourceDto {
-  sourceId: number
-  publicId: string
-  name: string
-  baseUrl: string
-  spaceKey: string
-  knowledgeSetIds: number[]
-  credentialRef: number | null
-  cursorJson: Record<string, unknown>
-  status: 'ACTIVE' | 'DISABLED'
-  revision: number
-  lastSyncAt: string | null
-  lastError: string | null
-  createdAt: string | null
-  updatedAt: string | null
-}
-
-export interface WikiSyncResultDto {
-  sourceId: number
-  spaceKey: string
-  fetched: number
-  created: number
-  updated: number
-  unchanged: number
-  skipped: number
-  deprecated: number
-  advanced: boolean
-  nextCursor: Record<string, unknown>
-  revision: number
-  lastSyncAt: string | null
-  durationMs: number
 }
 
 export interface CaseIngestResultDto {
@@ -1231,7 +1284,6 @@ export interface AssistantConfigDto {
   name: string
   capability_routes: Record<string, string>
   knowledge_set_ids: number[]
-  asset_scope_id: number | null
   rule_set_id: number | null
   tool_set_id: number | null
   tool_enabled: Record<string, unknown>
@@ -1242,6 +1294,22 @@ export interface AssistantConfigDto {
 }
 
 /* ---- M4-13 对话策略 ---- */
+export interface ConversationSummaryDto {
+  conversationId: string
+  title: string
+  messageCount: number
+  createdAt: string
+  lastActiveAt: string | null
+}
+
+export interface ConversationMessageDto {
+  messageId?: string
+  role: 'user' | 'assistant'
+  content: string
+  citations?: Citation[]
+  createdAt?: string
+}
+
 export interface ConversationPolicyDto {
   memory_enabled: boolean
   long_term_memory_enabled: boolean
@@ -1306,7 +1374,6 @@ export interface AssistantConfigSaveBody {
   name: string
   capability_routes: Record<string, string>
   knowledge_set_ids: number[]
-  asset_scope_id: number | null
   rule_set_id: number | null
   tool_set_id: number | null
   tool_enabled: Record<string, unknown>
@@ -1318,17 +1385,6 @@ export interface AssistantConfigSaveBody {
 
 export interface AssistantPublishResultDto extends AssistantConfigDto {
   release: { release_id: number; public_id: string; version: number; status: string }
-}
-
-export interface AssetScopeDto {
-  scope_id: number
-  public_id: string
-  name: string
-  business: string | null
-  environments: string[]
-  asset_ids: number[]
-  status: 'ACTIVE' | 'DISABLED'
-  revision: number
 }
 
 export interface ToolSetDto {
@@ -1456,33 +1512,6 @@ export interface GraphConnectionProbeBody {
   database?: string | null
 }
 
-/* ---------- 工单目标（M4-06 前端） ---------- */
-
-export interface TicketTargetDto {
-  targetId: number
-  targetCode: string
-  name: string
-  channel: 'BUILTIN' | 'HTTP'
-  params: Record<string, unknown>
-  enabled: boolean
-  revision: number
-  createdAt: string | null
-}
-
-export interface TicketTargetBody {
-  targetCode: string
-  name: string
-  channel: 'BUILTIN' | 'HTTP'
-  params?: Record<string, unknown>
-}
-
-export interface TicketTargetPatchBody {
-  name?: string
-  enabled?: boolean
-  params?: Record<string, unknown>
-  expectedRevision: number
-}
-
 /* ---------- 风险预测（M4-05 前端） ---------- */
 
 /** GET /metrics/definitions */
@@ -1498,7 +1527,7 @@ export interface MetricDefinitionDto {
   enabled: boolean
 }
 
-/** 指标配置的资产范围：显式资产 ID 或按环境/业务圈选（都不填＝全部资产） */
+/** 指标配置的对象范围：显式对象 ID 或按环境/业务圈选（都不填＝全部对象） */
 export interface RiskAssetScope {
   assetIds?: number[]
   environment?: string
@@ -1633,67 +1662,5 @@ export interface ModelUsageDto {
   completionTokens: number
   totalTokens: number
   byDay: ModelUsageDayDto[]
-}
-
-/* ---------- 资产（/assets、/asset-match-pending） ---------- */
-
-export type AssetType =
-  | 'BusinessSystem'
-  | 'Application'
-  | 'Service'
-  | 'Host'
-  | 'DatabaseInstance'
-  | 'Middleware'
-
-export interface AssetDto {
-  assetId: number
-  publicId: string
-  assetType: AssetType | string
-  name: string
-  environment: string
-  business: string | null
-  sourceType: string
-  externalKey: string
-  status: string
-  managedBy: string | null
-  locatedIn: string | null
-  buildId: number | null
-  origin?: string | null
-  attrs?: Record<string, string | number | null>
-  lockedFields?: string[]
-  lastSeenAt?: string | null
-}
-
-export interface AssetUpdateBody {
-  name?: string
-  assetType?: AssetType
-  environment?: string
-  business?: string | null
-  managedBy?: string | null
-  locatedIn?: string | null
-  status?: string
-  unlock?: boolean
-}
-
-export interface AssetCreateBody {
-  assetType: AssetType
-  name: string
-  sourceType: string
-  externalKey: string
-  environment?: string
-  business?: string | null
-  managedBy?: string | null
-  locatedIn?: string | null
-  aliases?: string[]
-}
-
-export interface AssetMatchPendingDto {
-  pendingId: number
-  sourceType: string
-  externalKey: string
-  environment: string
-  reason: string | null
-  status: string
-  resolvedAssetId: number | null
 }
 

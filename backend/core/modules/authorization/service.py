@@ -35,7 +35,6 @@ EVT_SERVICE_GRANT_CHANGED = "authz_service_grant_changed"
 # 服务授权（四维授权中的数据/工具/智能体面）允许的组合；FUNCTION 走角色权限码。
 SERVICE_GRANT_TYPES: tuple[tuple[str, str], ...] = (
     ("DATA", "KNOWLEDGE_SET"),
-    ("DATA", "ASSET"),
     ("TOOL", "TOOL_SET"),
     ("ASSISTANT", "ASSISTANT"),
 )
@@ -364,8 +363,8 @@ class AuthorizationService:
     def list_grant_subjects(session: Any) -> list[dict[str, Any]]:
         """有 ACTIVE 服务授权的主体汇总（矩阵页左侧列表）。
 
-        资源计数按 resource_type 聚合；ASSET 另按 `scope_json.asset_scope_id` 去重计数，
-        避免一个资产范围展开成几十条资产后计数虚高。
+        资源计数按 resource_type 聚合；资产已不是对外授权维度，
+        存量 ASSET 授权只在 grant_count 中体现，不再单列计数。
         """
         rows = session.execute(
             select(ResourceGrant).where(ResourceGrant.status == "ACTIVE")
@@ -375,21 +374,15 @@ class AuthorizationService:
             key = (row.subject_type, int(row.subject_id))
             item = subjects.setdefault(key, {
                 "subject_type": row.subject_type, "subject_id": int(row.subject_id),
-                "grant_count": 0, "knowledge_set_count": 0, "asset_count": 0,
+                "grant_count": 0, "knowledge_set_count": 0,
                 "tool_set_count": 0, "assistant_count": 0,
-                "_ks": set(), "_assets": set(), "_scopes": set(),
-                "_tools": set(), "_assistants": set(),
+                "_ks": set(), "_tools": set(), "_assistants": set(),
                 "updated_at": row.updated_at,
             })
             item["grant_count"] += 1
             rid = int(row.resource_id) if row.resource_id is not None else 0
             if row.resource_type == "KNOWLEDGE_SET":
                 item["_ks"].add(rid)
-            elif row.resource_type == "ASSET":
-                scope_id = int((row.scope_json or {}).get("asset_scope_id") or 0)
-                if scope_id:
-                    item["_scopes"].add(scope_id)
-                item["_assets"].add(rid)
             elif row.resource_type == "TOOL_SET":
                 item["_tools"].add(rid)
             elif row.resource_type == "ASSISTANT":
@@ -401,8 +394,6 @@ class AuthorizationService:
         out: list[dict[str, Any]] = []
         for item in subjects.values():
             item["knowledge_set_count"] = len(item.pop("_ks"))
-            item["asset_count"] = len(item.pop("_assets"))
-            item["asset_scope_count"] = len(item.pop("_scopes"))
             item["tool_set_count"] = len(item.pop("_tools"))
             item["assistant_count"] = len(item.pop("_assistants"))
             out.append(item)

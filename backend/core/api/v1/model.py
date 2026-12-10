@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -69,7 +70,7 @@ class RoutePatchIn(BaseModel):
 
 
 # ---- M4-19 模型接入：供应商 / 模型 / 路由 ------------------------------------
-_CAPABILITY_PATTERN = "^(CHAT|EMBEDDING|RERANK|OCR)$"
+_CAPABILITY_PATTERN = "^(CHAT|EMBEDDING|RERANK|OCR|OTHER)$"
 
 
 class ProviderIn(BaseModel):
@@ -98,6 +99,7 @@ class ConfigIn(BaseModel):
     model_name: str = Field(min_length=1, max_length=256)
     max_tokens: int | None = Field(default=None, ge=1, le=10_000_000)
     temperature: float | None = Field(default=None, ge=0, le=2)
+    params: dict[str, Any] | None = None
     enabled: bool = True
     make_default_route: bool = True
     route_key: str | None = Field(default=None, max_length=64)
@@ -110,6 +112,7 @@ class ConfigPatchIn(BaseModel):
     model_name: str | None = Field(default=None, min_length=1, max_length=256)
     max_tokens: int | None = Field(default=None, ge=1, le=10_000_000)
     temperature: float | None = Field(default=None, ge=0, le=2)
+    params: dict[str, Any] | None = None
     enabled: bool | None = None
 
 
@@ -269,6 +272,20 @@ def list_configs(
     return {"data": _run()}
 
 
+@router.get("/model-capability-specs")
+def capability_specs(
+    _user: AuthContext = Depends(require_permission("model:read")),  # noqa: B008
+) -> dict:
+    """按能力返回模型配置字段规格（M4-43）。
+
+    前端用它渲染「先选模型类型、再显示该类型专属字段」的表单；
+    后端 create/update 用同一份定义校验，避免前后端两套字段。
+    """
+    from backend.core.modules.model.capability_specs import specs_payload
+
+    return {"data": specs_payload()}
+
+
 @router.patch("/model-routes/{route_id}")
 def update_route(
     route_id: int,
@@ -411,6 +428,7 @@ def create_config(
             current_session(), provider_id=body.provider_id,
             capability=body.capability, model_name=body.model_name,
             max_tokens=body.max_tokens, temperature=body.temperature,
+            params=body.params,
             enabled=body.enabled, make_default_route=body.make_default_route,
             route_key=body.route_key, priority=body.priority,
             operator=user.username or "api")

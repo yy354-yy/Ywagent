@@ -40,6 +40,18 @@ def _alembic_upgrade(revision: str = "head") -> None:
     command.upgrade(cfg, revision)
 
 
+@pytest.fixture(autouse=True)
+def _no_external_rerank(monkeypatch):
+    """测试套件不访问外部重排服务（M4-61）：默认关闭，专项用例自行注入假重排器。
+
+    生产默认开启；这里只是让检索用例保持离线、确定、快速。
+    """
+    from backend.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "retrieval_rerank_enabled", False)
+    yield
+
+
 @pytest.fixture(scope="session")
 def kingbase_engine():
     from sqlalchemy import create_engine, text
@@ -159,6 +171,7 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM job WHERE public_id LIKE 'TESTJOB%' OR public_id LIKE 'TESTTK%' OR created_by = 'pytest-m0db'",
         "DELETE FROM job_attempt WHERE job_id IN (SELECT job_id FROM job WHERE idempotency_key LIKE 'retry-%')",
         "DELETE FROM job WHERE idempotency_key LIKE 'retry-%'",
+        "DELETE FROM job WHERE type = 'unit.test'",
         "DELETE FROM reconciliation_record WHERE reconciled_by LIKE 'TESTTKAPI%' OR created_by LIKE 'TESTTKAPI%'",
         "DELETE FROM public.sys_user WHERE username LIKE 'test_user_%' OR created_by = 'pytest-m0db'",
         "DELETE FROM biz_no_seq WHERE prefix LIKE 'T%'",
@@ -178,6 +191,10 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM alert_source WHERE code LIKE 'TESTAL%' OR created_by = 'pytest-m1al'",
         # M1-IN 事件域（TESTIN / pytest-m1in）
         "DELETE FROM review_record WHERE incident_id IN (SELECT incident_id FROM incident WHERE public_id LIKE 'TESTIN%' OR biz_no LIKE 'TESTIN%' OR created_by = 'pytest-m1in') OR created_by = 'pytest-m1in'",
+        # 自动关联出来的事件 created_by='incident.associate'，按来源发作一并清理
+        "DELETE FROM public.review_record WHERE incident_id IN (SELECT ia.incident_id FROM public.incident_alert ia JOIN public.alert_episode ae ON ae.episode_id = ia.alert_episode_id WHERE ae.created_by = 'pytest-m1in' OR ae.public_id LIKE 'TESTIN%' OR ae.source_id IN (SELECT source_id FROM public.alert_source WHERE code LIKE 'TESTIN%'))",
+        "DELETE FROM public.analysis_run WHERE incident_id IN (SELECT ia.incident_id FROM public.incident_alert ia JOIN public.alert_episode ae ON ae.episode_id = ia.alert_episode_id WHERE ae.created_by = 'pytest-m1in' OR ae.public_id LIKE 'TESTIN%' OR ae.source_id IN (SELECT source_id FROM public.alert_source WHERE code LIKE 'TESTIN%'))",
+        "DELETE FROM public.incident WHERE incident_id IN (SELECT ia.incident_id FROM public.incident_alert ia JOIN public.alert_episode ae ON ae.episode_id = ia.alert_episode_id WHERE ae.created_by = 'pytest-m1in' OR ae.public_id LIKE 'TESTIN%' OR ae.source_id IN (SELECT source_id FROM public.alert_source WHERE code LIKE 'TESTIN%'))",
         "DELETE FROM incident_alert WHERE alert_episode_id IN (SELECT episode_id FROM alert_episode WHERE source_id IN (SELECT source_id FROM alert_source WHERE code LIKE 'TESTIN%') OR created_by = 'pytest-m1in' OR public_id LIKE 'TESTIN%') OR incident_id IN (SELECT incident_id FROM incident WHERE public_id LIKE 'TESTIN%' OR biz_no LIKE 'TESTIN%' OR created_by = 'pytest-m1in')",
         "DELETE FROM public.incident WHERE parent_incident_id IN (SELECT incident_id FROM public.incident WHERE public_id LIKE 'TESTIN%' OR biz_no LIKE 'TESTIN%' OR created_by = 'pytest-m1in')",
         "DELETE FROM incident WHERE public_id LIKE 'TESTIN%' OR biz_no LIKE 'TESTIN%' OR created_by = 'pytest-m1in'",
@@ -198,11 +215,23 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM public.audit_log WHERE created_by = 'pytest-fq'",
         "DELETE FROM datasource WHERE name LIKE 'TESTFQ%' OR created_by = 'pytest-fq'",
         # M1-RU 规则域（TESTRU / pytest-m1ru）
+        "DELETE FROM metric_sample WHERE metric_id IN (SELECT metric_id FROM metric_definition WHERE name LIKE 'testmt.%' AND created_by = 'pytest-m1ru')",
+        "DELETE FROM metric_aggregate WHERE metric_id IN (SELECT metric_id FROM metric_definition WHERE name LIKE 'testmt.%' AND created_by = 'pytest-m1ru')",
+        "DELETE FROM metric_definition WHERE name LIKE 'testmt.%' AND created_by = 'pytest-m1ru'",
         "DELETE FROM rule_rule_deps WHERE rule_version_id IN (SELECT rule_version_id FROM rule_version WHERE code LIKE 'TESTRU%' OR created_by = 'pytest-m1ru') OR depends_on_rule_version_id IN (SELECT rule_version_id FROM rule_version WHERE code LIKE 'TESTRU%' OR created_by = 'pytest-m1ru')",
         "DELETE FROM rule_version WHERE code LIKE 'TESTRU%' OR created_by = 'pytest-m1ru'",
         "DELETE FROM rule_set WHERE name LIKE 'TESTRU%' OR created_by = 'pytest-m1ru'",
         "DELETE FROM audit_log WHERE created_by = 'pytest-m1ru' OR event_code LIKE 'RULE_%'",
         "DELETE FROM audit_log WHERE created_by = 'pytest-m1mt' OR event_code LIKE 'DATASOURCE_%'",
+        # M3-02 规则工作台（TESTRW / pytest-m3rw）：每条用例新建规则集+版本+指标，原先无清理规则，长期累积 350+
+        "DELETE FROM absence_state WHERE rule_version_id IN (SELECT rule_version_id FROM rule_version WHERE code LIKE 'TESTRW%' OR created_by = 'pytest-m3rw')",
+        "DELETE FROM rule_rule_deps WHERE rule_version_id IN (SELECT rule_version_id FROM rule_version WHERE code LIKE 'TESTRW%' OR created_by = 'pytest-m3rw') OR depends_on_rule_version_id IN (SELECT rule_version_id FROM rule_version WHERE code LIKE 'TESTRW%' OR created_by = 'pytest-m3rw')",
+        "DELETE FROM rule_version WHERE code LIKE 'TESTRW%' OR created_by = 'pytest-m3rw'",
+        "DELETE FROM rule_set WHERE name LIKE 'TESTRW%' OR created_by = 'pytest-m3rw'",
+        "DELETE FROM metric_sample WHERE metric_id IN (SELECT metric_id FROM metric_definition WHERE (name LIKE 'testrw.%' OR name LIKE 'TESTRW%') AND created_by = 'pytest-m3rw')",
+        "DELETE FROM metric_aggregate WHERE metric_id IN (SELECT metric_id FROM metric_definition WHERE (name LIKE 'testrw.%' OR name LIKE 'TESTRW%') AND created_by = 'pytest-m3rw')",
+        "DELETE FROM metric_definition WHERE (name LIKE 'testrw.%' OR name LIKE 'TESTRW%') AND created_by = 'pytest-m3rw'",
+        "DELETE FROM audit_log WHERE created_by = 'pytest-m3rw'",
         # M1-DG 诊断域（TESTDG / pytest-m1dg）
         "DELETE FROM public.evidence WHERE run_id IN (SELECT run_id FROM public.analysis_run WHERE public_id LIKE 'TESTDG%' OR created_by = 'pytest-m1dg' OR incident_id IN (SELECT incident_id FROM public.incident WHERE biz_no LIKE 'TESTDG%' OR created_by = 'pytest-m1dg'))",
         "DELETE FROM public.analysis_run WHERE public_id LIKE 'TESTDG%' OR created_by = 'pytest-m1dg' OR incident_id IN (SELECT incident_id FROM public.incident WHERE biz_no LIKE 'TESTDG%' OR created_by = 'pytest-m1dg')",
@@ -215,15 +244,14 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM rule_version WHERE code LIKE 'TESTDG%' OR created_by = 'pytest-m1dg'",
         "DELETE FROM rule_set WHERE name LIKE 'TESTDG%' OR created_by = 'pytest-m1dg'",
         "DELETE FROM public.incident WHERE biz_no LIKE 'TESTDG%' OR public_id LIKE 'TESTDG%' OR created_by = 'pytest-m1dg'",
-        # M1-WO 工单域（TESTWO / pytest-m1wo）：工单行经 incident(TESTWO) 反查清理
-        "DELETE FROM work_order_update WHERE work_order_id IN (SELECT work_order_id FROM work_order WHERE incident_id IN (SELECT incident_id FROM incident WHERE biz_no LIKE 'TESTWO%' OR public_id LIKE 'TESTWO%' OR created_by = 'pytest-m1wo') OR created_by = 'pytest-m1wo')",
-        "DELETE FROM outbox WHERE operation_key LIKE '%TESTWO-%' OR operation_key LIKE 'TESTWO%' OR public_id LIKE 'TESTWO%' OR created_by = 'pytest-m1wo' OR destination IN (SELECT biz_no FROM work_order WHERE incident_id IN (SELECT incident_id FROM incident WHERE biz_no LIKE 'TESTWO%' OR created_by = 'pytest-m1wo'))",
-        "DELETE FROM work_order WHERE incident_id IN (SELECT incident_id FROM incident WHERE biz_no LIKE 'TESTWO%' OR public_id LIKE 'TESTWO%' OR created_by = 'pytest-m1wo') OR created_by = 'pytest-m1wo'",
-        "DELETE FROM ticket_target WHERE target_code LIKE 'TESTWO%' OR created_by = 'pytest-m1wo'",
+        # M4-55 工单域已下线（TESTWO / pytest-m1wo）：仅清理历史 outbox 记录
+        "DELETE FROM outbox WHERE operation_key LIKE '%TESTWO-%' OR operation_key LIKE 'TESTWO%' OR public_id LIKE 'TESTWO%' OR created_by = 'pytest-m1wo'",
         # M1-PRB 探针域（TESTPRB / pytest-m1prb）
-        "DELETE FROM probe_report WHERE probe_id IN (SELECT probe_id FROM probe WHERE public_id LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb') OR created_by LIKE 'probe:TESTPRB%'",
-        "DELETE FROM probe_credential WHERE probe_id IN (SELECT probe_id FROM probe WHERE public_id LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb') OR created_by = 'pytest-m1prb'",
-        "DELETE FROM probe_upgrade_history WHERE probe_id IN (SELECT probe_id FROM probe WHERE public_id LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb')",
+        # 注意：probe.public_id 是 ULID（01M9…），TESTPRB- 只出现在 name 上，
+        # 只按 public_id 匹配会导致每次跑测试都残留探针（2026-12-11 实测）。
+        "DELETE FROM probe_report WHERE probe_id IN (SELECT probe_id FROM probe WHERE public_id LIKE 'TESTPRB%' OR name LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb') OR created_by LIKE 'probe:TESTPRB%'",
+        "DELETE FROM probe_credential WHERE probe_id IN (SELECT probe_id FROM probe WHERE public_id LIKE 'TESTPRB%' OR name LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb') OR created_by = 'pytest-m1prb'",
+        "DELETE FROM probe_upgrade_history WHERE probe_id IN (SELECT probe_id FROM probe WHERE public_id LIKE 'TESTPRB%' OR name LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb')",
         "DELETE FROM incident_alert WHERE alert_episode_id IN (SELECT episode_id FROM alert_episode WHERE source_id IN (SELECT source_id FROM alert_source WHERE code LIKE 'probe:TESTPRB%') OR created_by = 'pytest-m1prb')",
         "DELETE FROM delivery_processing WHERE delivery_id IN (SELECT delivery_id FROM alert_delivery WHERE source_id IN (SELECT source_id FROM alert_source WHERE code LIKE 'probe:TESTPRB%'))",
         "DELETE FROM alert_receive_log WHERE request_id LIKE 'probe-TESTPRB%' OR source_id IN (SELECT source_id FROM alert_source WHERE code LIKE 'probe:TESTPRB%')",
@@ -231,7 +259,7 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM alert_delivery WHERE source_id IN (SELECT source_id FROM alert_source WHERE code LIKE 'probe:TESTPRB%')",
         "DELETE FROM alert_source WHERE code LIKE 'probe:TESTPRB%' OR created_by = 'pytest-m1prb' OR name LIKE '%TESTPRB%'",
         "DELETE FROM audit_log WHERE event_code LIKE 'probe_%' AND subject_id LIKE 'TESTPRB%'",
-        "DELETE FROM probe WHERE public_id LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb'",
+        "DELETE FROM probe WHERE public_id LIKE 'TESTPRB%' OR name LIKE 'TESTPRB%' OR created_by = 'pytest-m1prb'",
         "DELETE FROM biz_no_seq WHERE prefix = 'PRB'",
         # M1-AS/RL 资产/图谱/发布域（TESTAS / pytest-m1as；先删子表与指针/历史）
         "DELETE FROM asset_alias WHERE asset_id IN (SELECT asset_id FROM asset WHERE public_id LIKE 'TESTAS%' OR created_by = 'pytest-m1as')",
@@ -259,14 +287,13 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM asset WHERE source_type LIKE 'TESTGW%' OR created_by = 'pytest-m3gw'",
         "DELETE FROM audit_log WHERE created_by = 'pytest-m3gw'",
         "INSERT INTO biz_no_seq (prefix, seq) SELECT 'BLD', coalesce(max(cast(split_part(biz_no, '-', 3) AS bigint)), 0) FROM graph_build WHERE biz_no LIKE 'BLD-%' ON CONFLICT (prefix) DO UPDATE SET seq = greatest(biz_no_seq.seq, excluded.seq)",
-        # M3-04 知识库 Wiki/案例（TESTM3KB / pytest-m3kb）
+        # M3-04 知识库/案例（TESTM3KB / pytest-m3kb）
         "DELETE FROM knowledge_set_member WHERE ks_id IN (SELECT ks_id FROM knowledge_set WHERE name LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb') OR document_version_id IN (SELECT doc_version_id FROM document_version WHERE created_by = 'pytest-m3kb' OR document_id IN (SELECT doc_id FROM knowledge_document WHERE public_id LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb'))",
         "DELETE FROM outbox WHERE purpose = 'VECTOR_PURGE' AND operation_key IN (SELECT 'VECTOR_PURGE:' || doc_version_id::text FROM document_version WHERE created_by = 'pytest-m3kb')",
         "DELETE FROM chunk_term WHERE chunk_id IN (SELECT chunk_id FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE created_by = 'pytest-m3kb' OR document_id IN (SELECT doc_id FROM knowledge_document WHERE public_id LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb')))",
         "DELETE FROM chunk WHERE document_version_id IN (SELECT doc_version_id FROM document_version WHERE created_by = 'pytest-m3kb' OR document_id IN (SELECT doc_id FROM knowledge_document WHERE public_id LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb'))",
         "DELETE FROM job WHERE business_key IN (SELECT 'knowledge:' || doc_version_id::text FROM document_version WHERE created_by = 'pytest-m3kb' OR document_id IN (SELECT doc_id FROM knowledge_document WHERE public_id LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb'))",
         "DELETE FROM document_version WHERE created_by = 'pytest-m3kb' OR document_id IN (SELECT doc_id FROM knowledge_document WHERE public_id LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb')",
-        "DELETE FROM knowledge_wiki_source WHERE name LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb'",
         "DELETE FROM knowledge_document WHERE public_id LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb'",
         "DELETE FROM knowledge_set WHERE name LIKE 'TESTM3KB%' OR created_by = 'pytest-m3kb'",
         "DELETE FROM review_record WHERE incident_id IN (SELECT incident_id FROM incident WHERE biz_no LIKE 'TESTM3KB%' OR public_id LIKE 'TESTM3KB%')",
@@ -276,7 +303,6 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM knowledge_set_member WHERE ks_id IN (SELECT ks_id FROM knowledge_set WHERE name LIKE 'TESTKSC%' OR created_by = 'pytest-ksc') OR document_version_id IN (SELECT doc_version_id FROM document_version WHERE created_by = 'pytest-ksc')",
         "DELETE FROM document_version WHERE created_by = 'pytest-ksc'",
         "DELETE FROM knowledge_document WHERE title LIKE 'TESTKSC%' OR created_by = 'pytest-ksc'",
-        "DELETE FROM knowledge_wiki_source WHERE name LIKE 'TESTKSC%' OR created_by = 'pytest-ksc'",
         "DELETE FROM knowledge_set WHERE name LIKE 'TESTKSC%' OR created_by = 'pytest-ksc'",
         "DELETE FROM assistant_config WHERE name LIKE 'TESTKSC%' OR created_by = 'pytest-ksc'",
         "DELETE FROM audit_log WHERE created_by = 'pytest-ksc'",
@@ -301,6 +327,10 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM public.resource_grant WHERE created_by = 'pytest-e2efx' OR (subject_type = 'USER' AND subject_id = 999001)",
         "DELETE FROM public.knowledge_set WHERE name LIKE 'TESTFX%' OR created_by = 'pytest-e2efx'",
         "DELETE FROM public.audit_log WHERE created_by = 'pytest-e2efx'",
+        # M4-64 知识库分类字典（TESTKC / pytest-kc）
+        "DELETE FROM public.knowledge_set WHERE name LIKE 'TESTKC%' OR created_by = 'pytest-kc'",
+        "DELETE FROM public.knowledge_category WHERE name LIKE 'TESTKC%' OR created_by = 'pytest-kc'",
+        "DELETE FROM public.audit_log WHERE created_by = 'pytest-kc'",
         # M4-14 Neo4j 连接管理（TESTGCN / pytest-gcn）
         "DELETE FROM public.graph_connection WHERE name LIKE 'TESTGCN%' OR created_by = 'pytest-gcn'",
         "DELETE FROM public.graph_build WHERE public_id LIKE 'TESTGCN%' OR created_by = 'pytest-gcn'",
@@ -372,6 +402,11 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM public.model_config WHERE model_name LIKE 'TESTMDL2%' OR created_by = 'pytest-cat'",
         "DELETE FROM public.model_provider WHERE name LIKE 'TESTMDL2%' OR created_by = 'pytest-cat'",
         "DELETE FROM public.audit_log WHERE created_by = 'pytest-cat'",
+        # M4-43 模型能力规格（TESTCAP / pytest-caps）
+        "DELETE FROM public.model_route WHERE created_by = 'pytest-caps' OR config_id IN (SELECT config_id FROM public.model_config WHERE model_name LIKE 'TESTCAP%' OR created_by = 'pytest-caps')",
+        "DELETE FROM public.model_config WHERE model_name LIKE 'TESTCAP%' OR created_by = 'pytest-caps'",
+        "DELETE FROM public.model_provider WHERE name LIKE 'TESTCAP%' OR created_by = 'pytest-caps'",
+        "DELETE FROM public.audit_log WHERE created_by = 'pytest-caps'",
         # M4-03 开放 API / 内嵌令牌（TESTEMB / pytest-m4emb）
         "DELETE FROM public.usage_log WHERE created_by = 'pytest-m4emb' OR app_ref LIKE 'TESTEMB%' OR api_key_id IN (SELECT api_key_id FROM public.sys_api_key WHERE name LIKE 'TESTEMB%' OR owner_app LIKE 'TESTEMB%' OR created_by = 'pytest-m4emb')",
         "DELETE FROM public.audit_log WHERE created_by = 'pytest-m4emb' OR (subject_id LIKE 'TESTEMB%' AND event_code LIKE 'openapi_%')",
@@ -382,11 +417,8 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM public.release_record WHERE created_by = 'pytest-m4emb'",
         "DELETE FROM public.assistant_config WHERE name LIKE 'TESTEMB%' OR created_by = 'pytest-m4emb'",
         "DELETE FROM public.model_quota WHERE subject_ref LIKE 'TESTEMB%' OR created_by = 'pytest-m4emb'",
-        # M4-06 外部工单 HTTP（TESTTKT / pytest-m4tkt）
-        "DELETE FROM public.work_order_update WHERE work_order_id IN (SELECT work_order_id FROM public.work_order WHERE biz_no LIKE 'TESTTKT%' OR created_by = 'pytest-m4tkt')",
-        "DELETE FROM public.work_order WHERE biz_no LIKE 'TESTTKT%' OR created_by = 'pytest-m4tkt'",
+        # M4-06 外部工单 HTTP 已随 M4-55 下线（TESTTKT / pytest-m4tkt）：仅清理事件与审计
         "DELETE FROM public.incident WHERE biz_no LIKE 'TESTTKT%' OR public_id LIKE 'TESTTKT%' OR created_by = 'pytest-m4tkt'",
-        "DELETE FROM public.ticket_target WHERE target_code LIKE 'TESTTKT%' OR created_by = 'pytest-m4tkt'",
         "DELETE FROM public.audit_log WHERE created_by = 'pytest-m4tkt' OR subject_id LIKE 'TESTTKT%'",
         "DELETE FROM public.evidence WHERE run_id IN (SELECT run_id FROM public.analysis_run WHERE public_id LIKE 'TESTWO%' OR created_by = 'pytest-m1wo' OR incident_id IN (SELECT incident_id FROM public.incident WHERE biz_no LIKE 'TESTWO%' OR created_by = 'pytest-m1wo'))",
         "DELETE FROM public.analysis_run WHERE public_id LIKE 'TESTWO%' OR created_by = 'pytest-m1wo' OR incident_id IN (SELECT incident_id FROM public.incident WHERE biz_no LIKE 'TESTWO%' OR created_by = 'pytest-m1wo')",
@@ -410,6 +442,13 @@ def _cleanup_test_rows(kingbase_engine):
         "DELETE FROM knowledge_document WHERE created_by = 'pytest-clean'",
         "DELETE FROM knowledge_clean_strategy WHERE name LIKE 'TESTSCC%' OR created_by = 'pytest-clean'",
         "DELETE FROM audit_log WHERE created_by = 'pytest-clean'",
+        # 兜底：来源已被删除的孤儿发作（episode.merge 自动建行，无来源即无效）
+        "DELETE FROM public.incident_alert WHERE alert_episode_id IN (SELECT episode_id FROM public.alert_episode WHERE source_id IS NOT NULL AND source_id NOT IN (SELECT source_id FROM public.alert_source))",
+        # 兜底：没有任何告警成员的自动关联事件（测试fixture先删发作导致孤儿）
+        "DELETE FROM public.review_record WHERE incident_id IN (SELECT incident_id FROM public.incident WHERE created_by = 'incident.associate' AND incident_id NOT IN (SELECT incident_id FROM public.incident_alert))",
+        "DELETE FROM public.analysis_run WHERE incident_id IN (SELECT incident_id FROM public.incident WHERE created_by = 'incident.associate' AND incident_id NOT IN (SELECT incident_id FROM public.incident_alert))",
+        "DELETE FROM public.incident WHERE created_by = 'incident.associate' AND incident_id NOT IN (SELECT incident_id FROM public.incident_alert)",
+        "DELETE FROM public.alert_episode WHERE source_id IS NOT NULL AND source_id NOT IN (SELECT source_id FROM public.alert_source)",
     ]
     with kingbase_engine.begin() as conn:
         for stmt in stmts:

@@ -36,6 +36,26 @@ def set_default_sessionmaker(sessionmaker_: Any) -> None:
     _default_sessionmaker = sessionmaker_
 
 
+def db_connect_args(dsn: str | None) -> dict:
+    """PG 系（Kingbase/PostgreSQL）连接级超时参数（06 §1 通用规则补充）。
+
+    用 libpq 的 `options` 而不是建连后 `SET`：SET 在事务里会被回滚，且对池内
+    已建连接不生效。`statement_timeout`/`lock_timeout` 为 0 时不注入（沿用服务端）。
+    非 PG 方言（如达梦）返回 {}，避免不支持的启动参数导致建连失败。
+    """
+    if not dsn or not dsn.startswith(("kingbase", "postgresql", "postgres")):
+        return {}
+    settings = get_settings()
+    pairs: list[str] = []
+    statement_ms = int(getattr(settings, "db_statement_timeout_ms", 0) or 0)
+    lock_ms = int(getattr(settings, "db_lock_timeout_ms", 0) or 0)
+    if statement_ms > 0:
+        pairs.append(f"-c statement_timeout={statement_ms}")
+    if lock_ms > 0:
+        pairs.append(f"-c lock_timeout={lock_ms}")
+    return {"options": " ".join(pairs)} if pairs else {}
+
+
 def create_engine_and_sessionmaker(dsn: str | None = None) -> tuple[Any, Any]:
     """SQLAlchemy Engine（同步）+ sessionmaker 工厂（01 §5 步骤 3）。"""
     from sqlalchemy import create_engine
@@ -47,7 +67,8 @@ def create_engine_and_sessionmaker(dsn: str | None = None) -> tuple[Any, Any]:
     if dsn.startswith("kingbase"):
         # 金仓方言注册（01 §2.1 / 06 附录 A.1）：version 串解析与方言差异收口点
         import backend.shared.persistence.dialects.kingbase.dialect  # noqa: F401
-    engine = create_engine(dsn, pool_pre_ping=True)
+    engine = create_engine(
+        dsn, pool_pre_ping=True, connect_args=db_connect_args(dsn))
     return engine, sessionmaker(bind=engine, expire_on_commit=False)
 
 

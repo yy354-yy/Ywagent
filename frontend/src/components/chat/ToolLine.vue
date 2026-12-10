@@ -19,12 +19,9 @@ const TOOL_ACTIONS: Record<string, string> = {
   'knowledge.get_chunk': '读取知识片段',
   'knowledge.list_sets': '列出可用知识库',
   'sql.query': '执行只读 SQL',
-  'assets.search': '查询资产清单',
-  'assets.get': '读取资产详情',
   'incidents.list': '查询事件列表',
   'incidents.get': '读取事件详情',
   'metrics.query': '查询运行指标',
-  'tickets.list': '查询工单',
   'graph.query': '查询图谱关系',
   'graph.neighbors': '查询关联节点',
 }

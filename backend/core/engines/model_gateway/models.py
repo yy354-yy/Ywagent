@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     DateTime,
@@ -52,9 +53,12 @@ class ModelConfig(GatewayBase):
     config_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     provider_id: Mapped[int] = mapped_column(BigInteger)
     model_name: Mapped[str] = mapped_column(String(256))
-    capability: Mapped[str] = mapped_column(String(16))  # CHAT/EMBEDDING/RERANK
+    capability: Mapped[str] = mapped_column(String(16))  # CHAT/EMBEDDING/RERANK/OCR/OTHER
     max_tokens: Mapped[int | None] = mapped_column(Integer)
     temperature: Mapped[Decimal | None] = mapped_column(Numeric(4, 2))
+    # 能力专属参数（M4-43）：结构由 capability_specs 按能力定义，如 OCR 的
+    # model_version/enable_formula/enable_table/language、RERANK 的 top_n。
+    params_json: Mapped[dict | None] = mapped_column(JSON)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_by: Mapped[str] = mapped_column(String(64), default="system")

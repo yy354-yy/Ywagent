@@ -118,7 +118,6 @@ def build_fallback_summary(fact_card: dict[str, Any] | None,
     """校验失败/模型不可用时的排查方向报告（值班人员可读、可直接行动）。"""
     card = fact_card or {}
     incident = card.get("incident") or {}
-    status = card.get("root_cause_status") or {}
 
     biz_no = incident.get("biz_no") or incident.get("id") or "未知事件"
     inc_status = incident.get("status") or "UNKNOWN"
@@ -152,16 +151,6 @@ def build_fallback_summary(fact_card: dict[str, Any] | None,
         )
         lines.append("")
         lines.append("关键指标：" + shown)
-
-    # ---- 关联工单 ----
-    tickets = card.get("tickets") or []
-    if tickets:
-        shown = "、".join(
-            f"{t.get('no') or t.get('biz_no') or '—'}（{t.get('status') or '—'}）"
-            for t in tickets[:5]
-        )
-        lines.append("")
-        lines.append("关联工单：" + shown)
 
     lines.append("")
     lines.append("建议：结合上述信息按处置手册排查；如需进一步定位，"

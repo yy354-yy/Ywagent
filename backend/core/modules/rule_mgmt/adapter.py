@@ -20,11 +20,6 @@ from backend.core.modules.metric.service import MetricService
 
 logger = logging.getLogger(__name__)
 
-# episode.severity 不存在告警模型中（四级在 standard_fields/trigger 层）——M1 简版
-# 直接按 alert_type + 资产计数，severity 过滤由调用方在窗口条件里承担。
-_SEVERITY_RANK = {"info": 0, "warning": 1, "high": 2, "critical": 3}
-
-
 class ServiceEvidenceAdapter:
     """EvidenceSourcePort 实现（经 Service 公开接口，拆服务时换 HTTP）。"""
 

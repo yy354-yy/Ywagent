@@ -16,7 +16,6 @@ from typing import Any
 
 from sqlalchemy import select
 
-from backend.core.modules.asset.service import AssetService
 from backend.core.modules.audit.service import record
 from backend.core.modules.container.models import (
     ApprovalRecord,
@@ -94,11 +93,6 @@ class ContainerService:
         if exists is not None:
             raise ApiError("COMMON-0409", details={
                 "resource": "container_project", "code": code})
-        if asset_id is not None:
-            active = AssetService().filter_active_ids(session, [int(asset_id)])
-            if not active:
-                raise ApiError("COMMON-0404", details={
-                    "resource": "asset", "asset_id": asset_id})
         row = ContainerProject(
             public_id=new_public_id(), code=code[:64], name=name[:128],
             registry_url=registry_url[:512],

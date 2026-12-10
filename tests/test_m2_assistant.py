@@ -457,3 +457,58 @@ def test_data_scope_grant_filter(harness, collection, _cleanup) -> None:
                                   common.mint_token(uid3, jti3))
     assert out4["knowledge_set_scope"] == sorted([ks1, ks2])
     assert out4["total"] >= 1
+
+
+# ---- 删除护栏：只允许删未发布草稿（M4-76） --------------------------------------
+def test_delete_config_only_drafts(client, sessionmaker_) -> None:
+    """未发布草稿可删（写审计行）；已发布对象 409（release_record 不可变）。"""
+    headers = {"Authorization": "Bearer t"}
+
+    resp = client.put("/api/v1/assistant/config", json={
+        "name": f"TESTASST-del-{uuid.uuid4().hex[:6]}",
+        "capability_routes": {},
+        "knowledge_set_ids": [],
+        "tool_enabled": {"knowledge.search": True},
+    }, headers=headers)
+    assert resp.status_code == 200, resp.text
+    draft = resp.json()["data"]
+    # 空能力路由 = 跟随平台默认路由（route_key NULL），保存不应被 422 拦下
+    assert draft["capability_routes"] == {}
+
+    resp = client.delete(f"/api/v1/assistant/configs/{draft['config_id']}",
+                         headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["deleted"] is True
+
+    resp = client.delete(f"/api/v1/assistant/configs/{draft['config_id']}",
+                         headers=headers)
+    assert resp.status_code == 404
+
+    with sessionmaker_() as s:
+        hit = int(s.execute(text(
+            "SELECT count(*) FROM public.audit_log WHERE event_code = "
+            "'assistant_config_deleted' AND object_id = :oid"),
+            {"oid": str(draft["config_id"])}).scalar_one())
+    assert hit >= 1
+
+    # 已发布对象：删除被拒，记录保留
+    resp = client.put("/api/v1/assistant/config", json={
+        "name": f"TESTASST-del-pub-{uuid.uuid4().hex[:6]}",
+        "capability_routes": {},
+        "knowledge_set_ids": [],
+        "tool_enabled": {"knowledge.search": True},
+    }, headers=headers)
+    assert resp.status_code == 200, resp.text
+    cid = resp.json()["data"]["config_id"]
+    resp = client.post("/api/v1/assistant/publish", json={"config_id": cid},
+                       headers=headers)
+    assert resp.status_code == 200, resp.text
+
+    resp = client.delete(f"/api/v1/assistant/configs/{cid}", headers=headers)
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["code"] == "COMMON-0409"
+    assert body["details"]["reason"] == "published"
+
+    rows = client.get("/api/v1/assistant/configs", headers=headers).json()["data"]
+    assert any(int(r["config_id"]) == int(cid) for r in rows)

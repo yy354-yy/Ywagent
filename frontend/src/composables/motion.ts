@@ -49,15 +49,7 @@ function skipMotion() {
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) return
-    /* 页面隐藏时把在跑的动画直接拨到终点：必须触发 onComplete，否则依赖
-     * timeline 收尾的 transition done() 永远不会被调用（页面会卡在离场后空白）。 */
-    gsap.globalTimeline.getChildren(false, true, true).forEach((t) => {
-      try {
-        t.progress(1)
-      } catch {
-        /* 单个 timeline 异常不影响其它 */
-      }
-    })
+    gsap.globalTimeline.getChildren(false, true, true).forEach((t) => t.progress(1, false))
   })
 }
 
@@ -119,57 +111,23 @@ export function trackGlow(event: PointerEvent) {
   el.style.setProperty('--py', `${event.clientY - rect.top}px`)
 }
 
-/* ── 页面切换 ──
- * <Transition mode="out-in" :css="false"> 要求 enter/leave 钩子必须调用 done()，
- * 否则 Vue 会停在「旧页面已离场、新页面未插入」的中间态（主区域空白，切换标签页
- * 或动画被中断时尤其明显）。这里把 done 包成 once，并同时挂在 onComplete 与
- * onInterrupt 上，保证任何路径都恰好收尾一次。 */
-function onceDone(done: () => void): () => void {
-  let called = false
-  return () => {
-    if (called) return
-    called = true
-    done()
-  }
-}
-
+/* ── 页面切换 ── */
 export function pageLeave(el: Element, done: () => void) {
-  const finish = onceDone(done)
-  if (skipMotion()) {
-    gsap.set(el, { clearProps: 'opacity,transform' })
-    setTimeout(finish, 0)
-    return
-  }
-  gsap.to(el, {
-    opacity: 0,
-    scale: 0.988,
-    duration: DUR.pageOut,
-    ease: EASE.exit,
-    onComplete: finish,
-    onInterrupt: finish,
-  })
+  if (skipMotion()) { setTimeout(done, 0); return }
+  gsap.to(el, { opacity: 0, scale: 0.988, duration: DUR.pageOut, ease: EASE.exit, onComplete: done })
 }
 
 export function pageEnter(el: Element, done: () => void) {
   const page = el as HTMLElement
-  const finish = onceDone(done)
-  /* 先挂标记类，避免「类没加、动画也没跑」时 .reveal 停留在 opacity: 0 */
-  page.classList.add('is-entrance-ready')
   if (skipMotion()) {
-    gsap.set(page, { clearProps: 'opacity,transform' })
-    finish()
-    return
+    page.classList.add('is-entrance-ready')
+    return done()
   }
   const items = page.querySelectorAll('.reveal')
   gsap.set(page, { opacity: 1, scale: 0.994 })
   gsap.set(items, { opacity: 0, y: 12 })
-  const settle = () => {
-    /* 收尾时确保页面本身可见，且清掉残留在 .reveal 上的内联透明度 */
-    gsap.set(page, { opacity: 1, clearProps: 'transform' })
-    if (items.length) gsap.set(items, { opacity: 1, clearProps: 'opacity,transform' })
-    finish()
-  }
-  const tl = gsap.timeline({ onComplete: settle, onInterrupt: settle })
+  page.classList.add('is-entrance-ready')
+  const tl = gsap.timeline({ onComplete: () => { gsap.set(page, { clearProps: 'transform' }); done() } })
   tl.to(page, { scale: 1, duration: DUR.pageIn, ease: EASE.glide }, 0)
   tl.to(items, { opacity: 1, y: 0, duration: DUR.pageIn, ease: EASE.reveal, stagger: { each: 0.05, from: 'start' }, clearProps: 'transform' }, 0.04)
 }
@@ -210,9 +168,8 @@ export function slideThumb(thumb: HTMLElement | null, target: HTMLElement | null
 /* ── 浮层 ── */
 export function overlayEnter(el: Element, done: () => void, kind: 'modal' | 'drawer' | 'pop' = 'modal') {
   const panel = el.querySelector('.modal, .drawer, .palette') ?? el
-  const finish = onceDone(done)
-  if (skipMotion()) return finish()
-  const tl = gsap.timeline({ onComplete: finish, onInterrupt: finish })
+  if (skipMotion()) return done()
+  const tl = gsap.timeline({ onComplete: done })
   if (kind === 'pop') {
     tl.fromTo(el, { opacity: 0, y: -6, scale: 0.98 }, { opacity: 1, y: 0, scale: 1, duration: 0.3, ease: EASE.reveal, clearProps: 'transform' })
     return
@@ -226,10 +183,9 @@ export function overlayEnter(el: Element, done: () => void, kind: 'modal' | 'dra
 }
 
 export function overlayLeave(el: Element, done: () => void, kind: 'modal' | 'drawer' | 'pop' = 'modal') {
-  const finish = onceDone(done)
-  if (skipMotion()) return finish()
+  if (skipMotion()) return done()
   const panel = el.querySelector('.modal, .drawer, .palette') ?? el
-  const tl = gsap.timeline({ onComplete: finish, onInterrupt: finish })
+  const tl = gsap.timeline({ onComplete: done })
   if (kind === 'pop') { tl.to(el, { opacity: 0, y: -4, duration: 0.14, ease: EASE.exit }); return }
   if (kind === 'drawer') tl.to(panel, { x: 24, duration: DUR.overlayOut, ease: EASE.exit }, 0)
   else tl.to(panel, { scale: 0.94, opacity: 0, duration: DUR.overlayOut, ease: EASE.exit }, 0)

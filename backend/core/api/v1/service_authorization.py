@@ -1,11 +1,10 @@
-"""服务授权管理面（M4-12）：用户/角色 × 知识集/资产范围/工具集/智能体。
+"""服务授权管理面（M4-12）：用户/角色 × 知识集/工具集/智能体。
 
 设计口径（03 §20 四维授权）：
-- 主体：USER / ROLE；资源：DATA(KNOWLEDGE_SET/ASSET)、TOOL(TOOL_SET)、ASSISTANT(ASSISTANT)。
-- 资产范围在写入时展开为逐资产 ASSET 授权（现有事件/拓扑取数按 ASSET 裁剪），
-  并在 `scope_json.asset_scope_id` 留痕，页面按范围聚合展示。
+- 主体：USER / ROLE；资源：DATA(KNOWLEDGE_SET)、TOOL(TOOL_SET)、ASSISTANT(ASSISTANT)。
+- 资产表已于 M4-56 下线，不再作为授权维度，也不再有逐资产 ASSET 授权；
 - 全量替换语义：缺失项置 REVOKED（保留历史），只递增受影响的 perm_version。
-- 生效状态：知识集与资产已接入运行期裁剪；工具集与智能体授权当前为登记态，
+- 生效状态：知识集已接入运行期裁剪；工具集与智能体授权当前为登记态，
   catalog 的 `dimensions[].enforced` 会明确标注，避免页面误报“已生效”。
 
 权限码：authorization:manage（与角色/权限管理一致）。
@@ -17,7 +16,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import bindparam, text
 
 from backend.shared.common.errors import ApiError
 from backend.shared.persistence.base import transactional
@@ -28,9 +26,6 @@ router = APIRouter(prefix="/service-authorizations", tags=["authorization"])
 DIMENSIONS: list[dict[str, Any]] = [
     {"grant_dim": "DATA", "resource_type": "KNOWLEDGE_SET", "label": "知识集",
      "enforced": True, "note": "检索按用户有效知识集裁剪（resource_grant）"},
-    {"grant_dim": "DATA", "resource_type": "ASSET", "label": "资产范围",
-     "enforced": True,
-     "note": "写入时展开为逐资产授权，事件/拓扑证据按 ASSET 裁剪"},
     {"grant_dim": "TOOL", "resource_type": "TOOL_SET", "label": "工具集",
      "enforced": False,
      "note": "当前运行期按工具权限码校验；工具集授权为登记态，待执行器接入"},
@@ -44,7 +39,6 @@ class SubjectGrantsIn(BaseModel):
     """主体服务授权的全量替换请求（空数组即清空该维度）。"""
 
     knowledge_set_ids: list[int] = Field(default_factory=list)
-    asset_scope_ids: list[int] = Field(default_factory=list)
     tool_set_ids: list[int] = Field(default_factory=list)
     assistant_ids: list[int] = Field(default_factory=list)
 
@@ -71,7 +65,7 @@ def _subject(subject_type: str, subject_id: int) -> tuple[str, int]:
 def service_authorization_catalog(
     user: AuthContext = Depends(require_permission("authorization:manage")),
 ) -> dict:
-    """主体与资源目录（用户/角色、知识集、资产范围、工具集、智能体、维度说明）。"""
+    """主体与资源目录（用户/角色、知识集、工具集、智能体、维度说明）。"""
 
     @transactional()
     def _run() -> dict:
@@ -87,7 +81,6 @@ def service_authorization_catalog(
         roles = authz.list_roles(session)
         knowledge_sets = KnowledgeService().list_knowledge_sets(
             session, include_disabled=True)
-        scopes = AssistantService().list_asset_scopes()
         tool_sets = AssistantService().list_tool_sets()
         assistants = AssistantService().list_configs()
         return {
@@ -106,14 +99,8 @@ def service_authorization_catalog(
                 "knowledge_sets": [{
                     "ks_id": int(k["ks_id"]), "name": k["name"],
                     "status": k["status"], "category": k.get("category"),
-                    "grade": k.get("grade"),
+                    "category_id": k.get("category_id"),
                 } for k in knowledge_sets],
-                "asset_scopes": [{
-                    "scope_id": int(s["scope_id"]), "name": s["name"],
-                    "status": s["status"], "business": s.get("business"),
-                    "environments": list(s.get("environments") or []),
-                    "asset_count": len(s.get("asset_ids") or []),
-                } for s in scopes],
                 "tool_sets": [{
                     "tool_set_id": int(t["tool_set_id"]), "name": t["name"],
                     "status": t["status"], "tools": list(t.get("tools") or []),
@@ -158,7 +145,7 @@ def list_service_authorizations(
 
 
 def _build_detail(session: Any, subject_type: str, subject_id: int) -> dict:
-    """主体当前授权（按资源类型分组，资产按范围聚合）。"""
+    """主体当前授权（按资源类型分组；ASSET 授权不再对外展示）。"""
     from backend.core.modules.assistant.service import AssistantService
     from backend.core.modules.knowledge.service import KnowledgeService
 
@@ -170,8 +157,6 @@ def _build_detail(session: Any, subject_type: str, subject_id: int) -> dict:
     ks_ids: set[int] = set()
     tool_ids: set[int] = set()
     assistant_ids: set[int] = set()
-    scopes: dict[int, int] = {}      # scope_id -> asset count
-    loose_assets: set[int] = set()
     for g in grants:
         rid = g["resource_id"]
         if rid is None:
@@ -182,27 +167,12 @@ def _build_detail(session: Any, subject_type: str, subject_id: int) -> dict:
             tool_ids.add(int(rid))
         elif g["resource_type"] == "ASSISTANT":
             assistant_ids.add(int(rid))
-        elif g["resource_type"] == "ASSET":
-            scope_id = int((g["scope_json"] or {}).get("asset_scope_id") or 0)
-            if scope_id:
-                scopes[scope_id] = scopes.get(scope_id, 0) + 1
-            else:
-                loose_assets.add(int(rid))
 
     ks_map = {int(k["ks_id"]): k for k in KnowledgeService().list_knowledge_sets(
         session, include_disabled=True)}
-    scope_map = {int(s["scope_id"]): s for s in AssistantService().list_asset_scopes()}
     tool_map = {int(t["tool_set_id"]): t for t in AssistantService().list_tool_sets()}
     assistant_map = {int(c["config_id"]): c for c in AssistantService().list_configs()}
     labels = authz.subject_labels(session, subject_type, [subject_id])
-
-    loose_names: dict[int, str] = {}
-    if loose_assets:
-        stmt = text(
-            "SELECT asset_id, name FROM asset WHERE asset_id IN :ids"
-        ).bindparams(bindparam("ids", expanding=True))
-        rows = session.execute(stmt, {"ids": sorted(loose_assets)}).all()
-        loose_names = {int(r[0]): str(r[1]) for r in rows}
 
     knowledge_sets: list[dict[str, Any]] = []
     for ks_id in sorted(ks_ids):
@@ -210,13 +180,7 @@ def _build_detail(session: Any, subject_type: str, subject_id: int) -> dict:
         if item is not None:
             knowledge_sets.append({
                 "ks_id": ks_id, "name": item["name"], "status": item["status"],
-                "category": item.get("category"), "grade": item.get("grade")})
-    asset_scopes: list[dict[str, Any]] = []
-    for scope_id, count in sorted(scopes.items()):
-        item = scope_map.get(scope_id)
-        if item is not None:
-            asset_scopes.append({
-                "scope_id": scope_id, "name": item["name"], "asset_count": count})
+                "category": item.get("category"), "category_id": item.get("category_id")})
     tool_sets: list[dict[str, Any]] = []
     for tool_id in sorted(tool_ids):
         item = tool_map.get(tool_id)
@@ -236,13 +200,8 @@ def _build_detail(session: Any, subject_type: str, subject_id: int) -> dict:
         "subject_type": subject_type, "subject_id": subject_id,
         "subject_name": labels.get(subject_id, f"#{subject_id}"),
         "knowledge_sets": knowledge_sets,
-        "asset_scopes": asset_scopes,
         "tool_sets": tool_sets,
         "assistants": assistants,
-        "ungrouped_assets": [{
-            "asset_id": aid,
-            "name": loose_names.get(aid, f"资产 #{aid}"),
-        } for aid in sorted(loose_assets)],
         "grant_count": len(grants),
     }
 
@@ -253,7 +212,7 @@ def get_service_authorization(
     subject_id: int,
     user: AuthContext = Depends(require_permission("authorization:manage")),
 ) -> dict:
-    """某主体当前服务授权（知识集/资产范围/工具集/智能体）。"""
+    """某主体当前服务授权（知识集/工具集/智能体）。"""
 
     @transactional()
     def _run() -> dict:
@@ -273,14 +232,13 @@ def put_service_authorization(
     body: SubjectGrantsIn,
     user: AuthContext = Depends(require_permission("authorization:manage")),
 ) -> dict:
-    """全量替换主体服务授权：校验资源存在 → 资产范围展开 → 差异替换 → 审计。"""
+    """全量替换主体服务授权：校验资源存在 → 差异替换 → 审计。"""
 
     @transactional()
     def _run() -> dict:
         from backend.shared.persistence.base import current_session
 
         from backend.core.modules.assistant.service import AssistantService
-        from backend.core.modules.asset.service import AssetService
         from backend.core.modules.knowledge.service import KnowledgeService
 
         session = current_session()
@@ -288,7 +246,6 @@ def put_service_authorization(
         st, sid = _subject(subject_type, subject_id)
 
         ks_ids = sorted({int(i) for i in body.knowledge_set_ids if int(i) > 0})
-        scope_ids = sorted({int(i) for i in body.asset_scope_ids if int(i) > 0})
         tool_ids = sorted({int(i) for i in body.tool_set_ids if int(i) > 0})
         assistant_ids = sorted({int(i) for i in body.assistant_ids if int(i) > 0})
 
@@ -296,7 +253,6 @@ def put_service_authorization(
             session, include_disabled=True)}
         tool_map = {int(t["tool_set_id"]): t for t in AssistantService().list_tool_sets()}
         assistant_map = {int(c["config_id"]): c for c in AssistantService().list_configs()}
-        scope_map = {int(s["scope_id"]): s for s in AssistantService().list_asset_scopes()}
 
         for ks in ks_ids:
             item = ks_map.get(ks)
@@ -334,37 +290,6 @@ def put_service_authorization(
              "resource_id": cid, "scope_json": {}}
             for cid in assistant_ids
         ]
-
-        # 资产范围 → 逐资产 ASSET 授权（运行期按 ASSET 裁剪，范围 id 留痕）。
-        asset_svc = AssetService()
-        for scope_id in scope_ids:
-            scope = scope_map.get(scope_id)
-            if scope is None:
-                raise ApiError("COMMON-0404", details={
-                    "resource": "asset_scope", "scope_id": scope_id})
-            if scope["status"] != "ACTIVE":
-                raise ApiError("COMMON-0422", details={
-                    "field": "asset_scope_ids", "reason": "not_active",
-                    "scope_id": scope_id})
-            asset_ids: set[int] = set(scope.get("asset_ids") or [])
-            if scope.get("business"):
-                asset_ids.update(asset_svc.list_ids_by_scope(
-                    session, business=scope["business"]))
-            for env in scope.get("environments") or []:
-                asset_ids.update(asset_svc.list_ids_by_scope(
-                    session, environment=str(env)))
-            active_ids = asset_svc.filter_active_ids(session, sorted(asset_ids))
-            if not active_ids:
-                raise ApiError("COMMON-0422", details={
-                    "field": "asset_scope_ids", "reason": "empty_scope",
-                    "scope_id": scope_id, "name": scope["name"]})
-            for asset_id in active_ids:
-                entries.append({
-                    "grant_dim": "DATA", "resource_type": "ASSET",
-                    "resource_id": int(asset_id),
-                    "scope_json": {"asset_scope_id": scope_id,
-                                   "asset_scope_name": scope["name"]},
-                })
 
         result = authz.apply_grants(
             session, st, sid, entries, operator=_operator(user))

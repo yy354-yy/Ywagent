@@ -8,7 +8,9 @@ mock httpx transport 下 chat / chat_stream / embed（sync + async）成功、
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -83,7 +85,19 @@ def seeded(sessionmaker_, stub_settings):
                               capability="OCR", enabled=True,
                               created_at=now, created_by="pytest-m0mg",
                               updated_at=now, updated_by="pytest-m0mg")
-        s.add_all([chat_cfg, emb_cfg, rr_cfg, ocr_cfg])
+        cloud_provider = ModelProvider(
+            name="TESTMG-mineru-cloud", base_url="https://mineru.net",
+            api_key_cipher=encrypt_secret("sk-TESTMG-mineru-cloud"), enabled=True,
+            created_at=now, created_by="pytest-m0mg",
+            updated_at=now, updated_by="pytest-m0mg",
+        )
+        s.add_all([chat_cfg, emb_cfg, rr_cfg, ocr_cfg, cloud_provider])
+        s.flush()
+        cloud_cfg = ModelConfig(provider_id=cloud_provider.provider_id, model_name="mineru-vlm",
+                                capability="OCR", enabled=True,
+                                created_at=now, created_by="pytest-m0mg",
+                                updated_at=now, updated_by="pytest-m0mg")
+        s.add(cloud_cfg)
         s.flush()
         s.add_all([
             ModelRoute(capability="CHAT", route_key=None, config_id=chat_cfg.config_id,
@@ -104,10 +118,13 @@ def seeded(sessionmaker_, stub_settings):
             ModelRoute(capability="OCR", route_key=None, config_id=ocr_cfg.config_id,
                        priority=1000, enabled=True, created_at=now, created_by="pytest-m0mg",
                        updated_at=now, updated_by="pytest-m0mg"),
+            ModelRoute(capability="OCR", route_key="mineru-cloud", config_id=cloud_cfg.config_id,
+                       priority=10, enabled=True, created_at=now, created_by="pytest-m0mg",
+                       updated_at=now, updated_by="pytest-m0mg"),
         ])
     return {"provider_id": provider.provider_id, "chat_cfg": chat_cfg.config_id,
             "emb_cfg": emb_cfg.config_id, "rerank_cfg": rr_cfg.config_id,
-            "ocr_cfg": ocr_cfg.config_id}
+            "ocr_cfg": ocr_cfg.config_id, "ocr_cloud_cfg": cloud_cfg.config_id}
 
 
 def _gw(sessionmaker_, stub_settings, handler, async_=False):
@@ -392,6 +409,12 @@ def test_api_key_stored_ciphertext(sessionmaker_, seeded, kingbase_engine):
 def test_ocr_mineru_multipart_and_usage(sessionmaker_, seeded, stub_settings):
     seen: dict[str, str] = {}
 
+    # M4-43：解析方式与表格开关来自模型参数
+    with sessionmaker_() as s:
+        cfg = s.get(ModelConfig, seeded["ocr_cfg"])
+        cfg.params_json = {"parse_method": "ocr", "enable_table": False}
+        s.commit()
+
     def handler(request: httpx.Request) -> httpx.Response:
         seen["path"] = request.url.path
         seen["ctype"] = request.headers.get("content-type", "")
@@ -404,7 +427,8 @@ def test_ocr_mineru_multipart_and_usage(sessionmaker_, seeded, stub_settings):
                  lang="ch")
     assert seen["path"].endswith("/file_parse")
     assert seen["ctype"].startswith("multipart/form-data")
-    assert 'name="parse_method"' in seen["body"] or "parse_method" in seen["body"]
+    assert 'name="parse_method"' in seen["body"]
+    assert 'name="table_enable"' in seen["body"] and "false" in seen["body"]
     assert out["engine"] == "mineru"
     assert out["text"].startswith("# 运维手册")
     rows = _usage_rows(sessionmaker_, seeded["ocr_cfg"])
@@ -433,4 +457,117 @@ def test_ocr_empty_text_raises_model_1001(sessionmaker_, seeded, stub_settings):
     with pytest.raises(ApiError) as err:
         gw.ocr(b"fake", filename="blank.png", backend="GENERIC")
     assert err.value.code == ERR_UNAVAILABLE
-    assert err.value.details.get("reason") == "empty_text"
+
+
+def test_ocr_mineru_cloud_upload_poll_and_zip(
+        sessionmaker_, seeded, stub_settings, monkeypatch):
+    """云 API：申请链接 → PUT（不带 Authorization）→ 轮询 → 取 zip 里的 full.md。"""
+    monkeypatch.setenv("OPS_OCR_CLOUD_POLL_S", "1")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("out/full.md", "# 巡检记录\n\nCPU 温度 78 度，建议检查风扇。")
+    zip_bytes = buf.getvalue()
+    seen = {"puts": [], "polls": 0, "names": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            seen["puts"].append(request.headers.get("authorization", ""))
+            return httpx.Response(200, text="ok")
+        if request.method == "POST" and request.url.path == "/api/v4/file-urls/batch":
+            body = json.loads(request.content)
+            seen["names"].append(body["files"][0]["name"])
+            return httpx.Response(200, json={"code": 0, "msg": "ok", "data": {
+                "batch_id": "b1", "file_urls": ["https://upload.testmg.invalid/u1"]}})
+        if request.url.path == "/api/v4/extract-results/batch/b1":
+            seen["polls"] += 1
+            if seen["polls"] == 1:
+                return httpx.Response(200, json={"code": 0, "data": {
+                    "extract_result": [{"state": "running"}]}})
+            return httpx.Response(200, json={"code": 0, "data": {"extract_result": [{
+                "state": "done", "full_zip_url": "https://cdn.testmg.invalid/r.zip"}]}})
+        if request.url.host == "cdn.testmg.invalid":
+            return httpx.Response(200, content=zip_bytes)
+        return httpx.Response(404, json={"detail": "unexpected"})
+
+    gw = _gw(sessionmaker_, stub_settings, handler)
+    out = gw.ocr(b"\x89PNG fake", filename="screen.png",
+                 route_key="mineru-cloud", backend="MINERU")
+    assert seen["names"] == ["screen.png"]
+    assert seen["puts"] == [""]          # 预签名上传链接不能带 Token
+    assert seen["polls"] >= 2
+    assert out["engine"] == "mineru_cloud"
+    assert "78 度" in out["text"]
+    rows = _usage_rows(sessionmaker_, seeded["ocr_cloud_cfg"])
+    assert rows and rows[-1][0].capability == "OCR"
+
+
+def test_ocr_mineru_cloud_rejects_bad_code(sessionmaker_, seeded, stub_settings):
+    gw = _gw(sessionmaker_, stub_settings, lambda r: httpx.Response(
+        200, json={"code": -60001, "msg": "token invalid", "trace_id": "t1"}))
+    with pytest.raises(ApiError) as err:
+        gw.ocr(b"%PDF-1.7 fake", filename="a.pdf",
+               route_key="mineru-cloud", backend="MINERU")
+    assert err.value.code == ERR_UNAVAILABLE
+    assert err.value.details.get("code") == -60001
+
+
+# ---- M4-43 能力专属参数 ------------------------------------------------------
+def test_ocr_cloud_uses_model_params(sessionmaker_, seeded, stub_settings, monkeypatch):
+    """OCR 参数（model_version/公式/表格/语言）来自模型配置，而不是写死 vlm。"""
+    monkeypatch.setenv("OPS_OCR_CLOUD_POLL_S", "1")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("full.md", "ok")
+    zip_bytes = buf.getvalue()
+    bodies: list[dict] = []
+
+    with sessionmaker_() as s:
+        cfg = s.get(ModelConfig, seeded["ocr_cloud_cfg"])
+        cfg.params_json = {"model_version": "pipeline", "enable_formula": False,
+                           "enable_table": False}
+        s.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            return httpx.Response(200, text="ok")
+        if request.url.path == "/api/v4/file-urls/batch":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"code": 0, "data": {
+                "batch_id": "b2", "file_urls": ["https://upload.testmg.invalid/u2"]}})
+        if request.url.path == "/api/v4/extract-results/batch/b2":
+            return httpx.Response(200, json={"code": 0, "data": {"extract_result": [{
+                "state": "done", "full_zip_url": "https://cdn.testmg.invalid/r2.zip"}]}})
+        if request.url.host == "cdn.testmg.invalid":
+            return httpx.Response(200, content=zip_bytes)
+        return httpx.Response(404, json={"detail": "unexpected"})
+
+    gw = _gw(sessionmaker_, stub_settings, handler)
+    gw.ocr(b"\x89PNG fake", filename="scan.png",
+           route_key="mineru-cloud", backend="MINERU")
+    assert bodies, "未提交云 API 任务"
+    body = bodies[0]
+    assert body["model_version"] == "pipeline"
+    assert body["enable_formula"] is False
+    assert body["enable_table"] is False
+
+
+def test_rerank_uses_model_default_top_n(sessionmaker_, seeded, stub_settings):
+    """重排模型配置的 top_n 只在调用方未传参时生效。"""
+    payloads: list[dict] = []
+
+    with sessionmaker_() as s:
+        cfg = s.get(ModelConfig, seeded["rerank_cfg"])
+        cfg.params_json = {"top_n": 3}
+        s.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.5}]})
+
+    gw = _gw(sessionmaker_, stub_settings, handler)
+    gw.rerank("温度", ["a", "b", "c", "d"])
+    assert payloads[0]["top_n"] == 3
+
+    gw.rerank("温度", ["a", "b", "c", "d"], top_n=1)
+    assert payloads[1]["top_n"] == 1
+
