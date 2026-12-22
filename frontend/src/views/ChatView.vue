@@ -119,21 +119,41 @@ async function onSend(text: string, files: File[], accepted: () => void) {
     const fresh = !conversationId
     try {
       let finalMessage = text
+      const images: Array<{ name: string; dataUrl: string }> = []
       if (files.length) {
         const form = new FormData()
         files.forEach(file => form.append('files', file))
-        const { attachments } = await requestForm<{ attachments: Array<{ name: string; text: string; chars: number }> }>(
+        type ExtractedAttachment = {
+          name: string
+          docType: string
+          text: string
+          chars: number
+          dataUrl?: string
+        }
+        const { attachments } = await requestForm<{ attachments: ExtractedAttachment[] }>(
           '/api/v1/conversations/attachments/extract', form)
         if (session.sessionId !== conversationId) return
         if (attachments.length !== files.length) throw new Error('附件未全部解析，请减少文件数量后重试')
-        const failed = attachments.find(a => !a.chars || !a.text.trim())
+        const failed = attachments.find(a =>
+          a.docType === 'IMAGE' ? !a.dataUrl : (!a.chars || !a.text.trim()))
         if (failed) throw new Error(`未能读取“${failed.name}”的内容，请检查文件或移除后重试`)
-        const block = attachments.map(a => `【附件：${a.name}】\n${a.text}`).join('\n\n')
+        for (const a of attachments) {
+          if (a.docType === 'IMAGE' && a.dataUrl) images.push({ name: a.name, dataUrl: a.dataUrl })
+        }
+        const block = attachments
+          .map(a => a.docType === 'IMAGE' ? `【附件：${a.name}】（图片）` : `【附件：${a.name}】\n${a.text}`)
+          .join('\n\n')
         finalMessage = `${text}\n<user_attachments>\n${block}\n</user_attachments>`
       }
+      const payload: Record<string, unknown> = {
+        message: finalMessage,
+        clientMessageId: makeRequestId(),
+        conversationId: session.sessionId ?? undefined,
+      }
+      if (images.length) payload.images = images
       const result = await request<{ runId: string; conversationId: string }>('/api/v1/assistants/default/messages', {
         method: 'POST',
-        body: { message: finalMessage, clientMessageId: makeRequestId(), conversationId: session.sessionId ?? undefined },
+        body: payload,
       })
       if (!result.runId) throw new Error('无法读取运行标识')
       accepted()

@@ -121,6 +121,7 @@ class RunContext:
     capability: str                     # 原始请求能力（AUTO/...）
     resolved_capability: str = ""       # 意图路由输出
     message_text: str = ""
+    images: list[dict[str, str]] = field(default_factory=list)  # 随本轮消息上传的图片（data URL）
     resolved_candidate: dict[str, Any] | None = None   # 候选选择带入的已解析对象
     run_token: str = ""
     perm_version: int = 0               # 建 run 时的 perm_version（CONTEXT_REUSE 复用校验）
@@ -423,10 +424,22 @@ class ComposeNode:
                 "用户已从候选中选定对象：" + safe_json(ctx.resolved_candidate)
             )
         history = await self._history_messages(ctx)
+        # 多模态：有图片时按 OpenAI 兼容 content parts 发送（image_url = data URL），
+        # 纯文本消息保持原字符串格式（兼容不支持多模态的模型/网关）。
+        user_content: Any = ctx.message_text
+        data_images = [
+            str(img.get("data_url") or "") for img in (ctx.images or [])
+            if isinstance(img, dict) and str(img.get("data_url") or "").startswith("data:image/")
+        ]
+        if data_images:
+            user_content = [
+                {"type": "text", "text": ctx.message_text},
+                *({"type": "image_url", "image_url": {"url": url}} for url in data_images),
+            ]
         return [
             {"role": "system", "content": "\n".join(system_parts)},
             *history,
-            {"role": "user", "content": ctx.message_text},
+            {"role": "user", "content": user_content},
         ]
 
     @staticmethod

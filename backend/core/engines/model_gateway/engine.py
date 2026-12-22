@@ -330,7 +330,7 @@ class ModelGateway:
         payload.update(kw)
         client = self._client_factory(route.base_url, "model")
         self._breaker_check(route)
-        prompt_est = _estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        prompt_est = _estimate_messages_tokens(messages)
         completion_chars = 0
         try:
             with client.stream(
@@ -396,7 +396,7 @@ class ModelGateway:
         payload.update(kw)
         client = self._client_factory(route.base_url, "model")
         self._breaker_check(route)
-        prompt_est = _estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        prompt_est = _estimate_messages_tokens(messages)
         completion_chars = 0
         try:
             with client.stream(
@@ -1143,6 +1143,24 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // _ESTIMATED_CHARS_PER_TOKEN)
 
 
+def _estimate_messages_tokens(messages: list[dict]) -> int:
+    """估算提示词 tokens；图片 data URL 体积大且不按字符计价，先压成占位符再估算。"""
+    def _shrink(value: Any) -> Any:
+        if isinstance(value, dict):
+            out: dict[str, Any] = {}
+            for key, item in value.items():
+                if key == "image_url" and isinstance(item, dict) and str(item.get("url") or "").startswith("data:"):
+                    out[key] = {"url": "data:image"}
+                else:
+                    out[key] = _shrink(item)
+            return out
+        if isinstance(value, list):
+            return [_shrink(item) for item in value]
+        return value
+
+    return _estimate_tokens(json.dumps(_shrink(messages), ensure_ascii=False))
+
+
 # ---- Rerank 双风格适配（OpenAI 兼容 MaaS 常见差异） ----
 _DASHSCOPE_RERANK_PATH = "/api/v1/services/rerank/text-rerank/text-rerank"
 
@@ -1485,7 +1503,7 @@ class AsyncModelGateway(ModelGateway):
             raise ApiError(ERR_UNAVAILABLE, details={"op": "chat_stream", "reason": str(exc)}) from exc
         self._record_usage(
             route, CAPABILITY_CHAT,
-            _estimate_tokens(json.dumps(messages, ensure_ascii=False)),
+            _estimate_messages_tokens(messages),
             max(1, completion_chars // _ESTIMATED_CHARS_PER_TOKEN) if completion_chars else 0,
             started, estimated=True, usage_ctx=usage_ctx,
         )
@@ -1549,7 +1567,7 @@ class AsyncModelGateway(ModelGateway):
                 "op": "chat_stream_parts", "reason": str(exc)}) from exc
         self._record_usage(
             route, CAPABILITY_CHAT,
-            _estimate_tokens(json.dumps(messages, ensure_ascii=False)),
+            _estimate_messages_tokens(messages),
             max(1, completion_chars // _ESTIMATED_CHARS_PER_TOKEN) if completion_chars else 0,
             started, estimated=True, usage_ctx=usage_ctx,
         )

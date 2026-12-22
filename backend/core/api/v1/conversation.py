@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+import base64
+import mimetypes
+
 from fastapi import UploadFile, File, Form, APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
@@ -63,6 +66,7 @@ _CHAT_ATTACH_TYPES = {
     ".md": "MD", ".txt": "MD", ".html": "HTML", ".htm": "HTML",
 }
 _CHAT_ATTACH_PER_FILE_CAP = 96000   # 单文件抽取文本上限（字符）
+_CHAT_IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 _CHAT_ATTACH_TOTAL_CAP = 192000     # 全部附件文本总上限
 
 
@@ -71,10 +75,10 @@ def extract_chat_attachments(
     files: list[UploadFile] = File(...),
     user: AuthContext = Depends(require_permission("agent:chat")),
 ) -> dict:
-    """聊天附件文本抽取：PDF/Word/Excel 解析、图片 OCR（走平台 OCR 模型路由）。
+    """聊天附件抽取：PDF/Word/Excel 解析为文本；图片直接返回 data URL 交给多模态模型。
 
-    抽出的纯文本随响应返回，由前端拼进消息上下文；平台不落库附件。
-    限制：单文件 ≤20MB、最多 6 个、单文件文本 ≤16000 字、总计 ≤48000 字。
+    抽出的纯文本/图片 data URL 随响应返回，由前端随消息发送；平台不落库附件。
+    限制：单文件 ≤20MB、最多 6 个、单文件文本 ≤96000 字、总计 ≤192000 字。
     """
     from backend.core.modules.knowledge.pipeline import parse_document
 
@@ -95,9 +99,15 @@ def extract_chat_attachments(
             entry["text"] = "（不支持的文件类型）"
             attachments.append(entry)
             continue
+        if doc_type == "IMAGE":
+            # 图片不走 OCR：直接作为 image_url 内容块交给多模态对话模型
+            mime = _CHAT_IMAGE_MIME.get(ext) or mimetypes.guess_type(name)[0] or "image/png"
+            entry["mime"] = mime
+            entry["data_url"] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+            attachments.append(entry)
+            continue
         try:
-            ocr = {"lang": "ch", "backend": "AUTO"} if doc_type == "IMAGE" else None
-            sections = parse_document(doc_type, data, filename=name, ocr=ocr)
+            sections = parse_document(doc_type, data, filename=name)
             body = "\n\n".join(sec.text for sec in sections)
         except Exception as exc:  # noqa: BLE001 解析失败不阻断，附说明由 AI 告知用户
             entry["text"] = f"（该文件解析失败：{str(exc)[:140]}）"

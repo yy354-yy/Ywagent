@@ -18,7 +18,7 @@ from typing import Any
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from backend.shared.common.errors import ApiError
@@ -38,11 +38,26 @@ HEARTBEAT_INTERVAL_S = 15.0
 TAIL_POLL_INTERVAL_S = 0.4
 
 
+class InlineImage(BaseModel):
+    """随消息内联上传的图片（前端附件抽取接口返回的 data URL）。"""
+
+    name: str = Field(default="image", max_length=255)
+    data_url: str = Field(min_length=32, max_length=28_000_000)
+
+    @field_validator("data_url")
+    @classmethod
+    def _check_data_url(cls, value: str) -> str:
+        if not value.startswith("data:image/") or ";base64," not in value[:64]:
+            raise ValueError("data_url 必须是 data:image/*;base64,... 形式")
+        return value
+
+
 class SendMessageRequest(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
     client_message_id: str = Field(min_length=1, max_length=64)
     capability: str = Field(default="AUTO", pattern="^(AUTO|QA|RETRIEVAL|GENERATION|RCA)$")
     context: dict[str, Any] = Field(default_factory=dict)
+    images: list[InlineImage] = Field(default_factory=list, max_length=6)
 
 
 class SelectCandidateRequest(BaseModel):
@@ -68,6 +83,7 @@ def post_message(session_id: str, body: SendMessageRequest, request: Request) ->
     return get_runtime().start_message(
         session_id, body.message, body.client_message_id, body.capability,
         run_token, principal,
+        images=[img.model_dump() for img in body.images],
     )
 
 
@@ -77,6 +93,7 @@ def post_assistant_message(assistant_id: str, body: AssistantMessageRequest, req
     return {"data": get_runtime().start_assistant_message(
         assistant_id, body.conversation_id, body.message, body.client_message_id, body.capability,
         _run_token(request), principal,
+        images=[img.model_dump() for img in body.images],
     )}
 
 

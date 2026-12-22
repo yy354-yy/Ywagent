@@ -173,6 +173,7 @@ class AgentRuntime:
     def start_assistant_message(
         self, assistant_id: str, conversation_id: str | None, message: str, client_message_id: str,
         capability: str, run_token: str, ctx: contracts.AuthContext,
+        *, images: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         active = self._load_assistant_snapshot(ctx.user_id)  # 无活动智能体 → AGENT-1421
         active_id = active.get("public_id")
@@ -182,12 +183,13 @@ class AgentRuntime:
             open_conversation = contracts.contract_impl("conversation_open")
             conversation_id = open_conversation(ctx.user_id, str(active_id or "default"), client_message_id)
         return self.start_message(conversation_id, message, client_message_id, capability, run_token, ctx,
-                                  assistant_snapshot=active)
+                                  assistant_snapshot=active, images=images)
 
     def start_message(
         self, session_public_id: str, message_text: str, client_message_id: str,
         capability: str, run_token: str, ctx: contracts.AuthContext,
         *, assistant_snapshot: dict[str, Any] | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """取会话串行锁 → 幂等检查 → 建 agent_run → 后台线程跑 graph（04 §11）。"""
         conversation_state = self.memory.require_session(session_public_id)
@@ -248,7 +250,8 @@ class AgentRuntime:
             self._lock_tokens[run_public_id] = lock_token
             threading.Thread(
                 target=self._execute_thread,
-                args=(run_public_id, session_public_id, message_text, lock_token, snapshot),
+                args=(run_public_id, session_public_id, message_text, lock_token, snapshot, None,
+                      [dict(img) for img in (images or [])]),
                 name=f"agent-run-{run_public_id}", daemon=True,
             ).start()
             return {
@@ -265,10 +268,12 @@ class AgentRuntime:
         self, run_public_id: str, session_public_id: str, message_text: str, lock_token: str,
         assistant_snapshot: dict[str, Any],
         resolved_candidate: dict[str, Any] | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> None:
         try:
             asyncio.run(self._run_async(
-                run_public_id, session_public_id, message_text, lock_token, assistant_snapshot, resolved_candidate))
+                run_public_id, session_public_id, message_text, lock_token, assistant_snapshot,
+                resolved_candidate, images))
         finally:
             self._run_tokens.pop(run_public_id, None)
             self._lock_tokens.pop(run_public_id, None)
@@ -276,6 +281,7 @@ class AgentRuntime:
     def _make_ctx(
         self, run_public_id: str, session_public_id: str, message_text: str,
         resolved_capability: str, resolved_candidate: dict[str, Any] | None,
+        images: list[dict[str, Any]] | None = None,
     ) -> RunContext:
         run = self._get_run(run_public_id)
         run_token = self._run_tokens.get(run_public_id, "")
@@ -287,6 +293,7 @@ class AgentRuntime:
             message_text=message_text,
             resolved_candidate=resolved_candidate, run_token=run_token,
             perm_version=int(run.perm_version or 0),
+            images=[dict(img) for img in (images or [])],
         )
         ctx.emit = lambda event, payload, restricted=True: self.emit(
             self._get_run(run_public_id), run_token, event, payload, restricted)
@@ -304,11 +311,12 @@ class AgentRuntime:
     async def _run_async(
         self, run_public_id: str, session_public_id: str, message_text: str,
         lock_token: str, assistant_snapshot: dict[str, Any], resolved_candidate: dict[str, Any] | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> None:
         run = self._get_run(run_public_id)
         run_token = self._run_tokens.get(run_public_id, "")
         ctx = self._make_ctx(run_public_id, session_public_id, message_text,
-                             run.capability, resolved_candidate)
+                             run.capability, resolved_candidate, images)
 
         renew_stop = threading.Event()
 
@@ -338,7 +346,22 @@ class AgentRuntime:
             # 显式能力（QA/RCA/...）走规则快速路径直映射；AUTO 经模型结构化决策解析，
             # 失败一律降级 KNOWLEDGE_RETRIEVAL（含原因记录），不中断 run。
             if ctx.capability == "AUTO":
-                await self._decide_phase(ctx, session_public_id)
+                if ctx.images:
+                    # 多模态直接回答：带图片的消息跳过纯文本决策层（决策模型看不到图片，
+                    # 可能误判为 CLARIFY/RETRIEVAL），直接进 compose 把图片交给多模态模型。
+                    routes = (ctx.state.get("assistant") or {}).get("capability_routes") or {}
+                    ctx.resolved_capability = "DIRECT"
+                    ctx.state["route_key"] = (
+                        routes.get("DIRECT") or routes.get("CHAT")
+                        or routes.get("GENERATION") or routes.get("QA"))
+                    ctx.state["decision"] = {
+                        "action": "DIRECT_ANSWER",
+                        "decision_type": "IMAGE_DIRECT",
+                        "confidence": 1.0,
+                        "reason": "message_with_images",
+                    }
+                else:
+                    await self._decide_phase(ctx, session_public_id)
 
             self.emit(run, run_token, "run.started",
                       {"capability": ctx.capability,
