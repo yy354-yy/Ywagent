@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /* 悬浮玻璃输入岛：Enter 发送 / Shift+Enter 换行；运行中发送键变为停止键
  * 新会话时与欢迎区同处居中竖列，发出首条消息后 450ms 落回底部。 */
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import AgentOrb from './AgentOrb.vue'
 import { setComposerLift } from '@/composables/motion'
@@ -36,17 +36,71 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp'])
+
+function isImageName(name: string): boolean {
+  const ext = name.split('.').pop()?.toLowerCase() ?? ''
+  return IMAGE_EXTS.has(ext)
+}
+
 function fileIcon(name: string): string {
   const ext = name.split('.').pop()?.toLowerCase() ?? ''
   if (ext === 'pdf') return 'doc'
   if (ext === 'xlsx' || ext === 'xlsm' || ext === 'xls') return 'table'
-  if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp') return 'eye'
   return 'doc'
 }
 
 function shortName(name: string): string {
   return name.length > 18 ? name.slice(0, 7) + '…' + name.slice(-10) : name
 }
+
+/* ---- 图片本地缩略图预览（object URL 生命周期跟随文件列表） ---- */
+const imageUrls = new Map<File, string>()
+const lightbox = ref<{ src: string; name: string } | null>(null)
+
+function previewUrl(f: File): string {
+  let url = imageUrls.get(f)
+  if (!url) {
+    url = URL.createObjectURL(f)
+    imageUrls.set(f, url)
+  }
+  return url
+}
+
+function revokeFile(f: File): void {
+  const url = imageUrls.get(f)
+  if (url) {
+    URL.revokeObjectURL(url)
+    imageUrls.delete(f)
+  }
+}
+
+function revokeAll(): void {
+  for (const url of imageUrls.values()) URL.revokeObjectURL(url)
+  imageUrls.clear()
+}
+
+function openLightbox(f: File): void {
+  lightbox.value = { src: previewUrl(f), name: f.name }
+}
+
+function closeLightbox(): void {
+  lightbox.value = null
+}
+
+function onLightboxKey(e: KeyboardEvent): void {
+  if (e.key === 'Escape') closeLightbox()
+}
+
+watch(lightbox, (open) => {
+  if (open) window.addEventListener('keydown', onLightboxKey)
+  else window.removeEventListener('keydown', onLightboxKey)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onLightboxKey)
+  revokeAll()
+})
 
 function submit() {
   if (props.disabled) return
@@ -55,7 +109,9 @@ function submit() {
   fileError.value = ''
   emit('send', text || '请分析我上传的附件', [...selectedFiles.value], () => {
     draft.value = ''
+    closeLightbox()
     selectedFiles.value = []
+    revokeAll()
     void nextTick(grow)
   })
 }
@@ -77,7 +133,9 @@ function onFilePick(ev: Event): void {
 }
 
 function removeFile(i: number): void {
-  selectedFiles.value.splice(i, 1)
+  const [removed] = selectedFiles.value.splice(i, 1)
+  if (removed) revokeFile(removed)
+  if (lightbox.value && removed && lightbox.value.name === removed.name) closeLightbox()
   fileError.value = ''
 }
 
@@ -110,10 +168,26 @@ watch(() => props.centered, () => void settlePosition(), { flush: 'post' })
 
       <!-- 附件独立横向滚动，不挤占输入行 -->
       <div v-if="selectedFiles.length" class="comp-files">
-        <div v-for="(f, i) in selectedFiles" :key="f.name + f.size" class="comp-file" :title="f.name">
+        <div v-for="(f, i) in selectedFiles" :key="f.name + f.size" class="comp-file"
+          :class="{ 'is-image': isImageName(f.name) }" :title="f.name">
           <button class="comp-file-x" type="button" title="移除" :aria-label="'移除 ' + f.name" :disabled="disabled" @click="removeFile(i)">×</button>
-          <div class="comp-file-icon"><AppIcon :name="fileIcon(f.name)" :size="20" /></div>
-          <div class="comp-file-name" :title="f.name">{{ shortName(f.name) }}</div>
+          <template v-if="isImageName(f.name)">
+            <button
+              class="comp-file-thumb"
+              type="button"
+              :title="'点击查看原图：' + f.name"
+              :aria-label="'查看原图 ' + f.name"
+              :disabled="disabled"
+              @click="openLightbox(f)"
+            >
+              <img :src="previewUrl(f)" :alt="f.name" draggable="false" />
+            </button>
+            <div class="comp-file-name" :title="f.name">{{ shortName(f.name) }}</div>
+          </template>
+          <template v-else>
+            <div class="comp-file-icon"><AppIcon :name="fileIcon(f.name)" :size="20" /></div>
+            <div class="comp-file-name" :title="f.name">{{ shortName(f.name) }}</div>
+          </template>
         </div>
       </div>
 
@@ -166,6 +240,19 @@ watch(() => props.centered, () => void settlePosition(), { flush: 'post' })
         </button>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div v-if="lightbox" class="img-lightbox" role="dialog" aria-modal="true"
+        :aria-label="'图片预览 ' + lightbox.name" @click.self="closeLightbox">
+        <figure class="img-lightbox-card">
+          <img :src="lightbox.src" :alt="lightbox.name" draggable="false" />
+          <figcaption>{{ lightbox.name }}</figcaption>
+        </figure>
+        <button class="img-lightbox-close" type="button" title="关闭（Esc）" aria-label="关闭图片预览" @click="closeLightbox">
+          <AppIcon name="close" :size="16" />
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>
 <style scoped>
@@ -263,6 +350,55 @@ watch(() => props.centered, () => void settlePosition(), { flush: 'post' })
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   word-break: break-all; line-height: 1.3;
 }
+.comp-file.is-image {
+  width: 96px; height: 96px; padding: 0; gap: 0; overflow: hidden;
+}
+.comp-file.is-image .comp-file-x {
+  z-index: 2; top: 4px; right: 4px;
+  width: 18px; height: 18px; display: grid; place-items: center;
+  border-radius: 50%; background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 12px;
+}
+.comp-file.is-image .comp-file-x:hover { color: #fff; background: rgba(0, 0, 0, 0.75); }
+.comp-file-thumb {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  padding: 0; border: 0; background: #0b0f16; cursor: zoom-in;
+}
+.comp-file-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.comp-file.is-image .comp-file-name {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; max-width: none;
+  padding: 14px 6px 4px; text-align: left;
+  color: #fff; font-size: 10.5px; white-space: nowrap; text-overflow: ellipsis;
+  display: block; -webkit-line-clamp: unset; word-break: normal;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
+  pointer-events: none;
+}
+.img-lightbox {
+  position: fixed; inset: 0; z-index: 10000; pointer-events: auto;
+  display: flex; align-items: center; justify-content: center;
+  padding: 32px; background: rgba(4, 8, 15, 0.82);
+  backdrop-filter: blur(6px);
+}
+.img-lightbox-card {
+  margin: 0; max-width: 92vw; max-height: 90vh;
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.img-lightbox-card img {
+  display: block; max-width: 92vw; max-height: 82vh;
+  object-fit: contain; border-radius: 10px;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6);
+  background: #0b0f16;
+}
+.img-lightbox-card figcaption {
+  color: rgba(255, 255, 255, 0.82); font-size: 13px; max-width: 70vw;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.img-lightbox-close {
+  position: fixed; top: 18px; right: 22px;
+  width: 36px; height: 36px; display: grid; place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08); color: #fff; cursor: pointer;
+}
+.img-lightbox-close:hover { background: rgba(255, 255, 255, 0.2); }
 .comp-plus:disabled {
   opacity: 0.4;
   cursor: not-allowed;
