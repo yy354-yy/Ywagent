@@ -601,8 +601,8 @@ onBeforeUnmount(() => {
   position: fixed;
   inset: 0;
   z-index: 125;
-  background: rgba(3, 5, 8, 0.58);
-  backdrop-filter: blur(3px);
+  /* 全屏遮罩不用 backdrop-filter（同 BaseModal），用不透明度压暗 */
+  background: rgba(3, 5, 8, 0.72);
 }
 
 /* ---- 历史对话侧栏（DeepSeek 式） ---- */

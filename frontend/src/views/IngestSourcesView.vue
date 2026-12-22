@@ -226,7 +226,7 @@ const ingestHint = computed(() => {
     :loading="loading"
   >
     <template #filters>
-      <BaseButton @click="openCreate">新建接入来源</BaseButton>
+      <BaseButton type="primary" @click="openCreate">新建接入来源</BaseButton>
       <BaseButton @click="load">刷新</BaseButton>
     </template>
 

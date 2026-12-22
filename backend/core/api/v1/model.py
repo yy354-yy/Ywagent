@@ -9,6 +9,7 @@
 - GET      /api/v1/model-configs           模型配置清单（只读，供回退选择）
 - PATCH    /api/v1/model-routes/{id}       更新回退配置/配额引用/优先级/启停（同能力、不得与主模型相同）
 - GET      /api/v1/model-providers/{id}/models  读取供应商 /models 可用模型清单（只读探测）
+- POST     /api/v1/model-configs/test      存前试连单个模型（按能力发一次最小真实调用）
 
 能力（capability）：CHAT / EMBEDDING / RERANK / OCR（M4-41 新增 OCR）。
 
@@ -114,6 +115,15 @@ class ConfigPatchIn(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2)
     params: dict[str, Any] | None = None
     enabled: bool | None = None
+
+
+class ConfigTestIn(BaseModel):
+    provider_id: int = Field(ge=1)
+    capability: str = Field(pattern=_CAPABILITY_PATTERN)
+    model_name: str = Field(min_length=1, max_length=256)
+    max_tokens: int | None = Field(default=None, ge=1, le=10_000_000)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    params: dict[str, Any] | None = None
 
 
 class RouteIn(BaseModel):
@@ -411,6 +421,29 @@ def list_provider_models(
 
         return _catalog.list_remote_models(
             current_session(), provider_id, capability=capability or None)
+
+    return {"data": _run()}
+
+
+@router.post("/model-configs/test")
+def test_config_params(
+    body: ConfigTestIn,
+    user: AuthContext = Depends(require_permission("model:manage")),  # noqa: B008
+) -> dict:
+    """存前试连单个模型：按能力发一次最小真实调用。
+
+    不落库、不写 usage_log、不触发熔断；模型参数（max_tokens/temperature/
+    params）与保存时同一套校验，便于先验证再创建/保存。
+    """
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _catalog.test_config_params(
+            current_session(), provider_id=body.provider_id,
+            capability=body.capability, model_name=body.model_name,
+            max_tokens=body.max_tokens, temperature=body.temperature,
+            params=body.params, operator=user.username or "api")
 
     return {"data": _run()}
 

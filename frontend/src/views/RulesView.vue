@@ -650,17 +650,19 @@ async function runReplay(): Promise<void> {
       <BaseButton type="primary" @click="openCreate">新建规则草稿</BaseButton>
     </template>
     <template #filters>
-      <BaseInput v-model="filterCode" label="规则编码" placeholder="精确匹配" />
-      <label class="field-inline">
-        <span class="label">状态</span>
-        <select v-model="filterStatus">
-          <option value="">全部</option>
-          <option value="DRAFT">草稿</option>
-          <option value="PUBLISHED">已发布</option>
-          <option value="DISABLED">已停用</option>
-        </select>
-      </label>
-      <BaseButton @click="page = 1; load()">查询</BaseButton>
+      <div class="rules-filters">
+        <BaseInput v-model="filterCode" label="规则编码" placeholder="精确匹配" />
+        <label class="ui-field rules-filter-status">
+          <span class="ui-field__label">状态</span>
+          <select v-model="filterStatus" class="rules-select">
+            <option value="">全部</option>
+            <option value="DRAFT">草稿</option>
+            <option value="PUBLISHED">已发布</option>
+            <option value="DISABLED">已停用</option>
+          </select>
+        </label>
+        <BaseButton class="rules-filter-submit" @click="page = 1; load()">查询</BaseButton>
+      </div>
     </template>
 
     <div class="cross-link">
@@ -981,23 +983,52 @@ async function runReplay(): Promise<void> {
   grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
-.field-inline {
+/* 顶部筛选栏：标签在上、控件在下，与 BaseInput 保持同一结构与基线 */
+.rules-filters {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: 100%;
+}
+.rules-filters .rules-filter-status {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 118px;
+  margin: 0;
+  color: var(--txt-2);
+}
+.rules-filter-status .rules-select {
+  box-sizing: border-box;
+  width: 100%;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 34px 0 12px;
+  border-radius: 11px;
+  border: 1px solid var(--field-edge, var(--line));
+  background-color: var(--field-bg, var(--panel-2));
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%238d97a9' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  color: var(--txt);
+  font: 400 14px/36px var(--font-ui);
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+.rules-filter-status .rules-select option {
+  background: var(--panel);
+  color: var(--txt);
+}
+.rules-filters .rules-filter-submit {
+  height: 38px;
+  min-height: 38px;
 }
 .label {
   font-size: 12px;
   color: var(--txt-2);
   margin-right: 6px;
-}
-.field-inline select {
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--panel-2);
-  color: var(--txt);
-  font-size: 12.5px;
 }
 .mode-switch {
   display: flex;

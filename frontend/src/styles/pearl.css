@@ -516,8 +516,9 @@
   border: 1px solid var(--glass-line);
   background: var(--float-bg);
   box-shadow: var(--e3), var(--edge-strong);
-  backdrop-filter: blur(28px) saturate(1.1);
-  -webkit-backdrop-filter: blur(28px) saturate(1.1);
+  /* 4.0 的 --float-bg 是实色（pearl-next.css 里 = var(--panel)），这里再挂 backdrop-filter
+     没有视觉效果，却让菜单在 GSAP 的 opacity/transform 进场动画期间每帧重算背景采样，
+     在部分 GPU 上表现为小窗口闪屏。去掉后外观不变。 */
 }
 .menu-pop .menu-head { padding: 9px 10px 11px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
 .menu-pop .menu-item {
@@ -683,8 +684,8 @@
   display: grid;
   place-items: start center;
   padding: 12vh 20px 20px;
-  background: rgba(4, 6, 8, 0.55);
-  backdrop-filter: blur(4px);
+  /* 去掉全屏 backdrop-filter，改由不透明度压暗，避免合成层闪屏 */
+  background: rgba(4, 6, 8, 0.72);
 }
 .palette {
   width: min(620px, 100%);
@@ -702,6 +703,26 @@
 .palette-item.is-active { background: rgba(255, 255, 255, 0.07); color: var(--txt); }
 .palette-item .pi-group { margin-left: auto; font-size: 10.5px; color: var(--txt-3); }
 .palette-empty { padding: 22px; text-align: center; color: var(--txt-3); font-size: 12px; }
+
+/* ---------- 遮罩打开时暂停背景光斑 ---------- */
+/* 全屏遮罩/浮层打开时，下方两团 blur(64px) 光斑若继续位移，Chrome 会每帧重算背景采样，
+   退化成整屏/弹窗闪屏。遮罩层已去掉 backdrop-filter，这里再暂停光斑动画，关闭后自动恢复。 */
+body:has(.ui-modal-mask) .app-frame::before,
+body:has(.ui-modal-mask) .app-frame::after,
+body:has(.ui-drawer-mask) .app-frame::before,
+body:has(.ui-drawer-mask) .app-frame::after,
+body:has(.palette-overlay) .app-frame::before,
+body:has(.palette-overlay) .app-frame::after,
+body:has(.rail-scrim) .app-frame::before,
+body:has(.rail-scrim) .app-frame::after,
+body:has(.ws-tool-scrim) .app-frame::before,
+body:has(.ws-tool-scrim) .app-frame::after,
+body:has(.menu-pop) .app-frame::before,
+body:has(.menu-pop) .app-frame::after,
+body:has(dialog.action-confirm) .app-frame::before,
+body:has(dialog.action-confirm) .app-frame::after {
+  animation-play-state: paused;
+}
 
 /* ---------- 降级 ---------- */
 @media (prefers-reduced-motion: reduce) {

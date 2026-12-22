@@ -68,9 +68,8 @@ function onKeydown(e: KeyboardEvent): void {
   display: grid;
   place-items: center;
   padding: 32px;
-  background: rgba(4, 7, 13, 0.62);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* 同 BaseModal：全屏遮罩去掉 backdrop-filter，避免合成层整屏/弹窗闪屏。 */
+  background: rgba(4, 7, 13, 0.72);
 }
 .ui-drawer {
   position: relative;

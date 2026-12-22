@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useToastStore } from '@/stores/toast'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseDrawer from '@/components/ui/BaseDrawer.vue'
@@ -27,6 +27,7 @@ import {
   fetchModelRoutes,
   fetchModelUsage,
   fetchProviderModels,
+  testModelConfigParams,
   testModelProvider,
   testModelProviderParams,
   updateModelConfig,
@@ -329,7 +330,9 @@ async function removeProvider(row: AdminRow): Promise<void> {
 /* ---------- 模型配置 ---------- */
 const configOpen = ref(false)
 const configSaving = ref(false)
+const configTesting = ref(false)
 const configTarget = ref<AdminRow | null>(null)
+const configTestResult = ref('')
 const configForm = reactive({
   providerId: '',
   capability: 'CHAT' as Capability,
@@ -507,6 +510,7 @@ function openConfig(row?: AdminRow): void {
   // 编辑时回填该能力已保存的专属参数；新建时用规格默认值（如 OCR 默认 vlm）
   resetParams(cap, row ? (row.params as Record<string, unknown> | null) : null)
   resetRemoteModels()
+  configTestResult.value = ''
   configOpen.value = true
   // 新建时自动探测一次，避免用户不知道可以拉取；失败不影响手填
   if (!row && configForm.providerId) void loadRemoteModels()
@@ -585,7 +589,79 @@ async function loadRemoteModels(): Promise<void> {
   }
 }
 
-async function saveConfig(): Promise<void> {  if (!configForm.providerId) {
+/** 校验并收集对话数值列与专属参数；保存与「测试连接」共用同一套校验。 */
+function configNumbers(): { maxTokens: number | null; temperature: number | null; error: string } {
+  // 数值型参数前端先校验，避免把 NaN 提交到后端才报错
+  for (const field of specFields.value) {
+    if (field.type !== 'int' && field.type !== 'float') continue
+    const text = String(configParams.value[field.key] ?? '').trim()
+    if (!text) continue
+    if (!Number.isFinite(Number(text))) {
+      return { maxTokens: null, temperature: null, error: `「${field.label}」需填写数字` }
+    }
+  }
+  const maxTokens = usesColumn('max_tokens') && configForm.maxTokens.trim()
+    ? Number(configForm.maxTokens) : null
+  const temperature = usesColumn('temperature') && configForm.temperature.trim() !== ''
+    ? Number(configForm.temperature) : null
+  return { maxTokens, temperature, error: '' }
+}
+
+/* 表单任一关键项变动后，旧的测试结果不再对应当前配置，清掉避免误读 */
+watch(
+  () => [
+    configForm.providerId,
+    configForm.capability,
+    configForm.modelName,
+    configForm.maxTokens,
+    configForm.temperature,
+    JSON.stringify(configParams.value),
+  ],
+  () => { configTestResult.value = '' },
+)
+
+async function runConfigTest(): Promise<void> {
+  configTestResult.value = ''
+  if (!configForm.providerId) {
+    configTestResult.value = '请先选择供应商'
+    return
+  }
+  if (!configForm.modelName.trim()) {
+    configTestResult.value = '请先填写模型名称'
+    return
+  }
+  if (configForm.capability === 'OTHER') {
+    configTestResult.value = '「其他模型」仅做登记，暂无内置调用协议可测试'
+    return
+  }
+  const { maxTokens, temperature, error: numberError } = configNumbers()
+  if (numberError) {
+    configTestResult.value = numberError
+    return
+  }
+  const params = collectParams()
+  configTesting.value = true
+  try {
+    const result = await testModelConfigParams({
+      providerId: Number(configForm.providerId),
+      capability: configForm.capability,
+      modelName: configForm.modelName.trim(),
+      maxTokens,
+      temperature,
+      params: Object.keys(params).length ? params : null,
+    })
+    configTestResult.value = result.ok
+      ? `连接成功：${String(result.detail ?? 'ok')}（${String(result.latencyMs ?? 0)} ms）`
+      : `连接失败：${String(result.detail ?? '未知原因')}`
+  } catch (e) {
+    configTestResult.value = message(e, '连接测试失败')
+  } finally {
+    configTesting.value = false
+  }
+}
+
+async function saveConfig(): Promise<void> {
+  if (!configForm.providerId) {
     toast.error('请先在「供应商」页签创建供应商')
     return
   }
@@ -593,20 +669,11 @@ async function saveConfig(): Promise<void> {  if (!configForm.providerId) {
     toast.error('请填写模型名称')
     return
   }
-  // 数值型参数前端先校验，避免把 NaN 提交到后端才报错
-  for (const field of specFields.value) {
-    if (field.type !== 'int' && field.type !== 'float') continue
-    const text = String(configParams.value[field.key] ?? '').trim()
-    if (!text) continue
-    if (!Number.isFinite(Number(text))) {
-      toast.error(`「${field.label}」需填写数字`)
-      return
-    }
+  const { maxTokens, temperature, error: numberError } = configNumbers()
+  if (numberError) {
+    toast.error(numberError)
+    return
   }
-  const maxTokens = usesColumn('max_tokens') && configForm.maxTokens.trim()
-    ? Number(configForm.maxTokens) : null
-  const temperature = usesColumn('temperature') && configForm.temperature.trim() !== ''
-    ? Number(configForm.temperature) : null
   const params = collectParams()
   configSaving.value = true
   try {
@@ -1247,6 +1314,9 @@ async function toggleQuota(row: AdminRow, next = !Boolean(row.enabled)): Promise
             </button>
           </div>
         </div>
+        <p v-if="configTestResult" class="test-result" :class="{ ok: configTestResult.startsWith('连接成功') }">
+          {{ configTestResult }}
+        </p>
         <!-- 只有需要从 /models 候选里挑的对话/向量/重排才显示拉取入口；
              OCR（MinerU、PaddleOCR）与「其他模型」本来就没有模型清单，不显示，避免噪音 -->
         <template v-if="listApplicable">
@@ -1266,7 +1336,7 @@ async function toggleQuota(row: AdminRow, next = !Boolean(row.enabled)): Promise
                 : `另有 ${remoteUnknown} 个能力未识别的模型未列出。` }}
             </template>
           </p>
-          <p class="hint">清单可能包含已下线模型，保存前建议先「测试连通」。</p>
+          <p class="hint">清单可能包含已下线模型，建议先点下方「测试连接」确认该模型实际可用。</p>
         </template>
         <p v-if="configForm.capability === 'OCR'" class="hint">
           OCR 供应商填服务根地址即可：MinerU 自建服务用 <span class="mono">/file_parse</span>（可整包解析 PDF），
@@ -1332,6 +1402,12 @@ async function toggleQuota(row: AdminRow, next = !Boolean(row.enabled)): Promise
         <p class="hint">同一供应商下「模型 + 能力」唯一；已被路由引用的模型不能改能力或换供应商，需先删除路由。</p>
       </div>
       <template #footer>
+        <BaseButton
+          :loading="configTesting"
+          :disabled="configForm.capability === 'OTHER'"
+          @click="runConfigTest"
+        >测试连接</BaseButton>
+        <span class="spacer" />
         <BaseButton @click="configOpen = false">取消</BaseButton>
         <BaseButton type="primary" :loading="configSaving" @click="saveConfig">{{ configTarget ? '保存' : '创建模型' }}</BaseButton>
       </template>

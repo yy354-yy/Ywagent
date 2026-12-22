@@ -6,7 +6,8 @@
 - 模型（model_config）按能力 CHAT/EMBEDDING/RERANK 登记；创建时可同时
   生成平台默认路由（route_key=NULL），让知识库/对话立即可用。
 - 路由（model_route）保留既有回退/配额字段，单独支持新建与删除。
-- 试连只读 `GET {base_url}/models`，经 EgressGuard；不发送业务数据。
+- 试连分两级：供应商试连只读 `GET {base_url}/models`；模型试连（存前）按能力
+  发一次最小真实调用，不落库、不写 usage_log、不触发熔断，均经 EgressGuard。
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ from backend.core.engines.model_gateway.engine import (
     CAPABILITY_EMBEDDING,
     CAPABILITY_OCR,
     CAPABILITY_RERANK,
+    ResolvedRoute,
     decrypt_secret,
     encrypt_secret,
+    probe_route,
 )
 from backend.core.engines.model_gateway.models import (
     ModelConfig,
@@ -515,6 +518,46 @@ class ModelCatalogService:
                detail={"capability": row.capability, "model_name": row.model_name},
                created_by=operator)
         return self._config_view(session, row)
+
+    def test_config_params(
+        self, session: Any, *, provider_id: int, capability: str,
+        model_name: str, max_tokens: int | None = None,
+        temperature: float | None = None,
+        params: dict[str, Any] | None = None, operator: str = "system",
+    ) -> dict[str, Any]:
+        """存前试连单个模型：按能力发一次最小真实调用，验证模型本身可用。
+
+        与供应商「测试连通」（只探测 GET /models）不同，这里会真正请求
+        /chat/completions、/embeddings、/rerank 或 OCR 端点，能发现
+        「清单里有、实际已下线/无权限/欠费」的模型。不落库、不写 usage_log、
+        不触发熔断（临时路由 config_id=None）。
+        """
+        provider = session.get(ModelProvider, int(provider_id))
+        if provider is None:
+            raise ApiError("COMMON-0404", details={
+                "resource": "model_provider", "provider_id": provider_id})
+        capability = self._capability(capability)
+        model_name = self._model_name(model_name)
+        self._validate_limits(max_tokens, temperature)
+        cleaned = validate_params(capability, params)
+        route = ResolvedRoute(
+            base_url=provider.base_url, model_name=model_name,
+            api_key=self._api_key(session, provider),
+            config_id=None, provider_id=int(provider.provider_id),
+            max_tokens=max_tokens,
+            temperature=float(temperature) if temperature is not None else None,
+            source="db", params=cleaned,
+        )
+        ok, detail, latency = probe_route(route, capability=capability)
+        return {
+            "provider_id": int(provider.provider_id),
+            "provider_name": provider.name,
+            "capability": capability,
+            "model_name": model_name,
+            "ok": ok,
+            "detail": detail,
+            "latency_ms": latency,
+        }
 
     def delete_config(self, session: Any, config_id: int, *,
                       operator: str = "system") -> dict[str, Any]:

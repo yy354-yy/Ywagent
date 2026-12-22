@@ -8,6 +8,7 @@ import BaseDrawer from '@/components/ui/BaseDrawer.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTable, { type TableColumn } from '@/components/ui/BaseTable.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
+import ListPageTemplate from '@/views/templates/ListPageTemplate.vue'
 import DataSourceTabs from '@/components/datasource/DataSourceTabs.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
@@ -34,6 +35,8 @@ import { useActionConfirm } from '@/composables/useActionConfirm'
 const ask = useActionConfirm()
 
 const items = ref<GraphConnectionDto[]>([])
+/* 图连接一次性全量返回，不分页；页码按单页展示，与其他页签底栏一致 */
+const pageSize = computed(() => Math.max(items.value.length, 1))
 const loading = ref(false)
 const error = ref('')
 const toast = useToastStore()
@@ -263,20 +266,18 @@ async function remove(row: GraphConnectionDto): Promise<void> {
 </script>
 
 <template>
-  <div class="page">
-    <header class="page-head">
-      <div>
-        <h1 class="page-title">图数据库连接</h1>
-      </div>
+  <ListPageTemplate
+    title="数据源管理"
+    :total="items.length"
+    :page-size="pageSize"
+    :loading="loading"
+  >
+    <template #filters>
       <BaseButton type="primary" @click="openCreate">新建连接</BaseButton>
-    </header>
+      <BaseButton :disabled="loading" @click="load">刷新</BaseButton>
+    </template>
 
     <DataSourceTabs active="graph" />
-
-    <div class="toolbar">
-      <BaseButton :disabled="loading" @click="load">刷新</BaseButton>
-      <span class="total">共 {{ items.length }} 个连接</span>
-    </div>
 
     <ErrorState v-if="error" :text="error" @retry="load" />
     <BaseTable v-else :columns="columns" :rows="items" :loading="loading" row-key="connectionId">
@@ -386,26 +387,11 @@ async function remove(row: GraphConnectionDto): Promise<void> {
         </BaseButton>
       </template>
     </BaseDrawer>
-  </div>
+  </ListPageTemplate>
 </template>
 
 <style scoped>
-.page {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-height: 100%;
-}
 .page-kicker { margin-bottom: 6px; color: var(--acc); font: 9.5px/1 var(--font-mono); letter-spacing: 0.18em; text-transform: uppercase; }
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 0 0 10px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.total,
 .muted {
   font-size: 12px;
   color: var(--txt-3);

@@ -86,7 +86,7 @@ body .ui-field .ui-field__input,body .page :is(select,textarea,input[type=text],
 }
 body :is(.page,.ui-modal,.agent-workspace,.ui-drawer) :is(input,textarea,select):focus-visible{box-shadow:0 0 0 2px var(--acc)!important;outline:none;background:var(--panel)}
 body .ui-field .ui-field__input--error{border-color:var(--sev)}
-body :is(.ui-modal-mask,.ui-drawer-mask){backdrop-filter:blur(7px);background:#111a354d}
+body :is(.ui-modal-mask,.ui-drawer-mask){background:#111a35b8}
 body .ui-modal-mask .ui-modal,body .ui-drawer-mask .ui-drawer{background:var(--panel)!important;color:var(--txt);border:0;box-shadow:var(--e3);border-radius:23px}
 body .ui-drawer .overview .aw-panel{border:0;background:transparent;padding:6px;box-shadow:none}
 body .ui-drawer .overview .aw-panel:first-child h3{display:none}

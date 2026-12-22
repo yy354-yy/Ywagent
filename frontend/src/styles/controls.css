@@ -90,7 +90,7 @@ body .workspace .page .ui-table .action-col:first-child,body .workspace .page .u
 body .page .ui-table .action-col>.more-actions:only-child{margin-left:5px}
 body .workspace .page :is(.pager,.doc-pager){margin-top:18px;font-size:13px;color:var(--txt-2)}
 /* Dialog surfaces and forms */
-body .ui-modal-mask,body .ui-drawer-mask,body dialog.action-confirm::backdrop{background:#10193755;backdrop-filter:blur(5px)}
+body .ui-modal-mask,body .ui-drawer-mask,body dialog.action-confirm::backdrop{background:#101937b8}
 body .ui-modal-mask .ui-modal,body .ui-drawer-mask .ui-drawer,body dialog.action-confirm{
  border:1px solid var(--line);border-radius:22px;box-shadow:0 22px 80px #08112b30,0 3px 12px #08112b0a;background:var(--panel)
 }

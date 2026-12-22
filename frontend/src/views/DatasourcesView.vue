@@ -133,10 +133,8 @@ function fmt(value: string | null): string {
     :loading="loading"
     @update:page="load"
   >
-    <template #actions>
-      <BaseButton type="primary" @click="openCreate">新建数据源</BaseButton>
-    </template>
     <template #filters>
+      <BaseButton type="primary" @click="openCreate">新建数据源</BaseButton>
       <BaseButton @click="load">刷新</BaseButton>
     </template>
 
@@ -173,7 +171,7 @@ function fmt(value: string | null): string {
         </div>
       </template>
       <template #empty>
-        <EmptyState text="暂无数据源，点击右上角新建" />
+        <EmptyState text="暂无数据源，点击上方「新建数据源」创建" />
       </template>
     </BaseTable>
 

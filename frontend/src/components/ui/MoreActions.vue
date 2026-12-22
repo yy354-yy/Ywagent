@@ -169,7 +169,7 @@ async function run(a: MoreAction): Promise<void> {
   z-index: 140;
   min-width: 132px;
   background: var(--float-bg);
-  backdrop-filter: blur(16px);
+  /* 同 .menu-pop：4.0 的 --float-bg 已是实色，去掉 backdrop-filter，避免进场动画期间闪屏 */
   border: 1px solid var(--glass-line);
   border-radius: 8px;
   box-shadow: var(--e2);

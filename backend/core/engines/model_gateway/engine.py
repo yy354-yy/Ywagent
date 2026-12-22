@@ -685,7 +685,8 @@ class ModelGateway:
             resp = client.get(url, headers=self._headers(route, json_body=False))
             if resp.status_code >= 300:
                 self._breaker_fail(route)
-                _raise_unavailable(op, resp.status_code, resp.text)
+                _raise_unavailable(op, resp.status_code, resp.text,
+                                   retry_after=_retry_after_header(resp))
             body = resp.json()
         except ApiError:
             raise
@@ -810,7 +811,8 @@ class ModelGateway:
                 resp = client.post(url, json=json, headers=self._headers(route))
             if resp.status_code >= 300:
                 self._breaker_fail(route)
-                _raise_unavailable(op, resp.status_code, resp.text)
+                _raise_unavailable(op, resp.status_code, resp.text,
+                                   retry_after=_retry_after_header(resp))
             body = resp.json()
         except ApiError:
             raise
@@ -855,12 +857,283 @@ class ModelGateway:
         return latency_ms
 
 
-def _raise_unavailable(op: str, status: int, body: str | None = None) -> None:
+# ---- 单模型连通测试（模型配置抽屉「测试连接」） ----------------------------
+PROBE_TIMEOUT_S = 30.0
+
+
+def _probe_ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+def _probe_image_png() -> bytes:
+    """生成带文字的极小 PNG，供 OCR 试连做最小样例；Pillow 不可用时退回 1x1 白图。"""
+    import base64
+    import io
+
+    try:
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGB", (96, 48), "white")
+        ImageDraw.Draw(image).text((20, 16), "probe", fill="black")
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:  # noqa: BLE001 —— 缺 Pillow 不让试连直接崩
+        return base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8"
+            "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+
+# 试连遇到上游瞬时故障（免费模型常见的 429 共享池限流、网关 502/503）时，
+# 单次失败不代表模型不可用：短退避重试，避免「测试连接」误报。
+_PROBE_RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0)
+_PROBE_RETRYABLE_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+_PROBE_STATUS_HINTS: dict[int, str] = {
+    401: "密钥无效或未授权",
+    402: "账户余额/额度不足，请充值或更换供应商",
+    403: "无权限访问该模型",
+    404: "接口或模型不存在",
+    429: "上游限流或过载，可稍后重试或更换模型",
+}
+
+
+def _probe_json_field(body: str, key: str) -> str:
+    """从可能被截断的 JSON 文本里提取字符串字段（不依赖完整解析）。"""
+    import re
+
+    match = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)', body)
+    if not match:
+        return ""
+    text = match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+    return text.strip()
+
+
+def _probe_body_summary(body: str) -> str:
+    """把上游错误响应压成一行可读原因（OpenRouter/DeepSeek 都放在 error 里）。"""
+    if not body:
+        return ""
+    try:
+        data = json.loads(body)
+    except Exception:  # noqa: BLE001 —— 响应被截断/非 JSON 时走正则提取
+        data = None
+    if not isinstance(data, dict):
+        raw = _probe_json_field(body, "raw")
+        message = _probe_json_field(body, "message")
+        provider = _probe_json_field(body, "provider_name")
+        main = raw or message
+        if main:
+            return f"{main} · provider={provider}"[:220] if provider else main[:220]
+        return body[:200]
+    err = data.get("error")
+    main = ""
+    provider = ""
+    if isinstance(err, dict):
+        meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else {}
+        raw = meta.get("raw") if isinstance(meta.get("raw"), str) else ""
+        message = err.get("message") if isinstance(err.get("message"), str) else ""
+        main = raw.strip() or message.strip()
+        provider = str(meta.get("provider_name") or "").strip()
+    elif isinstance(err, str):
+        main = err.strip()
+    if not main:
+        for key in ("message", "detail"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                main = value.strip()
+                break
+    if not main:
+        return body[:200]
+    if provider:
+        main = f"{main} · provider={provider}"
+    return main[:220]
+
+
+def _probe_retry_delay(details: dict[str, Any], default: float) -> float:
+    """优先遵循上游 Retry-After（秒），限制在 [default, 8s] 内。"""
+    try:
+        hinted = float(str(details.get("retry_after") or ""))
+    except (TypeError, ValueError):
+        return default
+    if hinted <= 0:
+        return default
+    return max(default, min(hinted, 8.0))
+
+
+def _probe_error_detail(exc: ApiError) -> str:
+    details = dict(exc.details or {})
+    status = details.get("status")
+    body = str(details.get("body") or details.get("reason") or "").strip()
+    if status is not None:
+        try:
+            hint = _PROBE_STATUS_HINTS.get(int(status), "")
+        except (TypeError, ValueError):
+            hint = ""
+        prefix = f"HTTP {status}" + (f" {hint}" if hint else "")
+        summary = _probe_body_summary(body)
+        return f"{prefix} · {summary}" if summary else prefix
+    message = str(exc.message or exc.code or "")
+    summary = _probe_body_summary(body)
+    return f"{message} · {summary}" if summary else message
+
+
+def probe_route(
+    route: ResolvedRoute, *, capability: str, timeout_s: float = PROBE_TIMEOUT_S,
+) -> tuple[bool, str, int]:
+    """按能力对一条临时路由发一次最小真实调用，用于「测试连接」。
+
+    route.config_id 必须为 None：不触发/不计入熔断，也不写 usage_log，
+    避免测试调用污染生产用量与熔断状态。429/5xx 等瞬时失败会短退避重试
+    （最多 2 次），仍失败则返回带中文原因与上游摘要的 detail，不抛出。
+    """
+    from backend.shared.security.egress import guard_from_settings
+
+    started = time.monotonic()
+    cap = str(capability or "").upper()
+    # OCR 自建解析（MinerU / PaddleOCR）首包模型加载可能较慢，单独放宽超时
+    effective_timeout = 60.0 if cap == CAPABILITY_OCR else timeout_s
+    gateway = ModelGateway(
+        client_factory=lambda base_url, purpose: guard_from_settings().client(
+            purpose, effective_timeout))
+
+    def _attempt() -> tuple[bool, str]:
+        if cap == CAPABILITY_CHAT:
+            payload: dict[str, Any] = {
+                "model": route.model_name,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": min(int(route.max_tokens or 16), 16),
+            }
+            if route.temperature is not None:
+                payload["temperature"] = route.temperature
+            body = gateway._post(route, "/chat/completions", payload)
+            choices = body.get("choices") if isinstance(body, dict) else None
+            if not isinstance(choices, list) or not choices:
+                return (False, "响应缺少 choices：" + json.dumps(
+                    body, ensure_ascii=False)[:160])
+            return True, f"chat ok · model={body.get('model') or route.model_name}"
+
+        if cap == CAPABILITY_EMBEDDING:
+            body = gateway._post(
+                route, "/embeddings", {"model": route.model_name, "input": ["ping"]})
+            items = body.get("data") if isinstance(body, dict) else None
+            first = items[0] if isinstance(items, list) and items else None
+            vector = first.get("embedding") if isinstance(first, dict) else None
+            if not isinstance(vector, list) or not vector:
+                return (False, "响应缺少向量数据：" + json.dumps(
+                    body, ensure_ascii=False)[:160])
+            return True, f"embedding ok · dim={len(vector)}"
+
+        if cap == CAPABILITY_RERANK:
+            query = "测试"
+            documents = ["测试文档", "另一个文档"]
+            top_n = min(max(1, int(route.params.get("top_n") or 2)), len(documents))
+            try:
+                body = gateway._post(
+                    route, "/rerank",
+                    _rerank_payload("cohere", route.model_name, query, documents, top_n))
+            except ApiError as exc:
+                if exc.code != ERR_UNAVAILABLE or exc.details.get("status") not in (404, 405):
+                    raise
+                body = gateway._post_absolute(
+                    route, _dashscope_rerank_url(route.base_url),
+                    _rerank_payload("dashscope", route.model_name, query,
+                                    documents, top_n),
+                    op="rerank-dashscope")
+            results = _rerank_results(body, documents) if isinstance(body, dict) else []
+            if not results:
+                return (False, "响应缺少 results：" + json.dumps(
+                    body, ensure_ascii=False)[:160])
+            return True, f"rerank ok · results={len(results)}"
+
+        if cap == CAPABILITY_OCR:
+            style = _ocr_style(route, None)
+            image = _probe_image_png()
+            if style == "MINERU_CLOUD":
+                if not route.api_key:
+                    return False, "MinerU 云 API 需要 Token：请在供应商 API Key 中填写"
+                base = _mineru_cloud_base(route.base_url)
+                # 只申请上传链接验证 Token 与接口可达，不上传文件、不提交解析，
+                # 避免一次试连就占用云端解析额度/长时间轮询。
+                body = gateway._request(
+                    route, f"{base}/api/v4/file-urls/batch",
+                    json={
+                        "files": [{"name": "probe.png", "is_ocr": True,
+                                   "data_id": f"yw-probe-{uuid.uuid4().hex[:8]}"}],
+                        "model_version": "pipeline", "enable_formula": False,
+                        "enable_table": False, "language": "ch",
+                    },
+                    op="/api/v4/file-urls/batch")
+                data_obj = _mineru_cloud_data(body, "file-urls")
+                if not data_obj.get("batch_id") or not data_obj.get("file_urls"):
+                    return (False, "云 API 未返回上传地址：" + json.dumps(
+                        body, ensure_ascii=False)[:160])
+                return True, "mineru cloud ok · Token 与上传接口可用（未提交解析）"
+            if style == "MINERU":
+                gateway._request(
+                    route, f"{route.base_url.rstrip('/')}/file_parse",
+                    files={"files": ("probe.png", image, "image/png")},
+                    data={"parse_method": "ocr", "lang": "ch", "return_md": "true",
+                          "return_content_list": "false", "return_images": "false",
+                          "table_enable": "false"},
+                    op="/file_parse")
+                return True, "mineru ok · /file_parse 已响应"
+            texts = gateway._ocr_page_images(
+                route, style, [image], "ch", "probe.png")
+            return True, f"ocr ok · style={style} · pages={len(texts)}"
+
+        if cap == "OTHER":
+            return False, "「其他模型」仅做台账登记，暂无内置调用协议可测试"
+        return False, f"不支持的能力：{cap}"
+
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            ok, detail = _attempt()
+            return ok, detail, _probe_ms(started)
+        except ApiError as exc:
+            details = exc.details if isinstance(exc.details, dict) else {}
+            retryable = (
+                exc.code == ERR_UNAVAILABLE
+                and details.get("status") in _PROBE_RETRYABLE_STATUSES
+                and attempt <= len(_PROBE_RETRY_DELAYS_S)
+            )
+            if retryable:
+                delay = _probe_retry_delay(
+                    details, _PROBE_RETRY_DELAYS_S[attempt - 1])
+                time.sleep(delay)
+                continue
+            detail = _probe_error_detail(exc)
+            if attempt > 1:
+                detail = f"{detail}（已重试 {attempt - 1} 次）"
+            return False, detail, _probe_ms(started)
+        except Exception as exc:  # noqa: BLE001 —— 传输/解析异常统一转失败详情
+            return False, str(exc)[:200] or exc.__class__.__name__, _probe_ms(started)
+
+
+def _retry_after_header(resp: Any) -> str | None:
+    """读取上游 Retry-After（秒或 HTTP 日期文本，试连只取数字秒数）。"""
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get("retry-after")
+    except Exception:  # noqa: BLE001 —— 兼容测试替身
+        return None
+    return str(value).strip()[:32] if value else None
+
+
+def _raise_unavailable(
+    op: str, status: int, body: str | None = None,
+    retry_after: str | None = None,
+) -> None:
     details: dict[str, Any] = {"op": op, "status": status}
     if body:
-        # 上游 400/401 的原因都在响应体里（如 batch size 超限、模型未开通），
-        # 只回状态码会让用户无从下手；截断保存便于前端/日志直接定位。
-        details["body"] = body[:400]
+        # 上游 400/401/429 的原因都在响应体里（如 batch size 超限、模型未开通、
+        # 上游限流），只回状态码会让用户无从下手；截断保存便于前端/日志定位。
+        # 1200 足够容纳 OpenRouter 这类带 metadata 的错误体，又不至于撑爆响应。
+        details["body"] = body[:1200]
+    if retry_after:
+        details["retry_after"] = retry_after
     raise ApiError(ERR_UNAVAILABLE,
                    message=f"模型网关不可用（{op} 返回 HTTP {status}）",
                    details=details)

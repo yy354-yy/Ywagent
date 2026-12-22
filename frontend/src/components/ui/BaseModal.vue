@@ -78,9 +78,9 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   padding: 32px;
-  background: rgba(4, 7, 13, 0.62);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* 全屏遮罩不使用 backdrop-filter：遮罩下方背景每帧重算采样会触发整屏/弹窗闪屏，
+     改用不透明度压暗，视觉几乎一致（与 2.0 同一修复）。 */
+  background: rgba(4, 7, 13, 0.72);
 }
 .ui-modal {
   position: relative;

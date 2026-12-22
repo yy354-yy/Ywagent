@@ -328,6 +328,47 @@ def test_provider_test_params_without_persisting(monkeypatch) -> None:
     assert bad.value.code == "COMMON-0422"
 
 
+def test_config_test_params_probes_single_model_without_persisting(monkeypatch) -> None:
+    """模型配置「测试连接」：用供应商地址/密钥构造临时路由（config_id=None）。"""
+    svc = ModelCatalogService()
+    captured: dict = {}
+
+    def _fake_probe(route, *, capability: str, timeout_s: float = 30.0):
+        captured["route"] = route
+        captured["capability"] = capability
+        return True, "chat ok · model=m1", 12
+
+    monkeypatch.setattr(catalog_module, "probe_route", _fake_probe)
+    provider = _run(lambda s: svc.create_provider(
+        s, name=_name(), base_url="https://gw.example.com/v1/",
+        api_key="sk-probe", operator=OPERATOR))
+    result = _run(lambda s: svc.test_config_params(
+        s, provider_id=provider["provider_id"], capability="CHAT",
+        model_name="m1", max_tokens=8192, temperature=0.3,
+        params=None, operator=OPERATOR))
+    assert result["ok"] is True
+    assert result["detail"] == "chat ok · model=m1"
+    assert result["provider_name"] == provider["name"]
+    route = captured["route"]
+    assert captured["capability"] == "CHAT"
+    assert route.config_id is None, "试连不得进入熔断/用量统计"
+    assert route.base_url == "https://gw.example.com/v1"
+    assert route.api_key == "sk-probe"
+    assert route.max_tokens == 8192 and route.temperature == 0.3
+
+    # 与保存一致：参数校验/不存在的供应商照常报错
+    with pytest.raises(ApiError) as bad:
+        _run(lambda s: svc.test_config_params(
+            s, provider_id=provider["provider_id"], capability="OCR",
+            model_name="m1", params={"unknown": 1}, operator=OPERATOR))
+    assert bad.value.code == "COMMON-0422"
+    with pytest.raises(ApiError) as missing:
+        _run(lambda s: svc.test_config_params(
+            s, provider_id=99_999_999, capability="CHAT", model_name="m1",
+            operator=OPERATOR))
+    assert missing.value.code == "COMMON-0404"
+
+
 # ---- 5. 启动探测读取库内默认 CHAT 路由 ---------------------------------------
 def test_db_chat_endpoint_matches_default_route() -> None:
     svc = ModelCatalogService()

@@ -1403,6 +1403,28 @@ export function fetchProviderModels(
   return request(`/api/v1/model-providers/${id}/models${qs}`)
 }
 
+export interface ModelConfigTestDto {
+  providerId: number
+  providerName: string
+  capability: ModelCapability
+  modelName: string
+  ok: boolean
+  detail: string
+  latencyMs: number
+}
+
+/** 存前试连单个模型：按能力发一次最小真实调用，不落库、不计用量、不触发熔断 */
+export function testModelConfigParams(body: {
+  providerId: number
+  capability: ModelCapability
+  modelName: string
+  maxTokens?: number | null
+  temperature?: number | null
+  params?: Record<string, unknown> | null
+}): Promise<ModelConfigTestDto> {
+  return request('/api/v1/model-configs/test', { method: 'POST', body })
+}
+
 export function createModelConfig(body: {
   providerId: number
   capability: ModelCapability
