@@ -1,4 +1,4 @@
-﻿# Local dev stack controller (Windows PowerShell 5.1)
+# Local dev stack controller (Windows PowerShell 5.1)
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stack_ctl.ps1 -Action start
@@ -53,6 +53,9 @@ if ($Component) {
     New-Item -ItemType Directory -Force -Path $logDir | Out-Null
     $log = Join-Path $logDir "_$Component.log"
     $exe = 'python'
+    # Local compatibility: prefer the project virtualenv when present.
+    $venvPy = Join-Path $root '.venv\Scripts\python.exe'
+    if (Test-Path $venvPy) { $exe = $venvPy }
     $queues = 'q.ingest,q.episode,q.diagnosis,q.document,q.graph,q.metric,q.outbound,q.report,q.risk,q.maintenance,q.task,q.task.long'
     switch ($Component) {
         'api' { $params = @('-m','uvicorn','--factory','backend.app:create_app','--host','0.0.0.0','--port',$ApiPort) }

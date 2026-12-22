@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import socket
 import time
@@ -1367,8 +1368,16 @@ def _connect_table_params(params: dict, credential_ref: int | None, timeout_s: i
             import dmPython
         except ImportError as exc:
             raise ApiError("DS-1001", details={"reason": "driver_not_available:dameng"}) from exc
+        if hasattr(os, "add_dll_directory"):
+            # Windows 版 dmPython 的加密模块 (dmssl) 不在扩展模块目录的默认搜索路径里
+            import importlib.util
+            spec = importlib.util.find_spec("dmPython")
+            base = os.path.dirname(spec.origin) if spec and spec.origin else ""
+            for dll_dir in (base, os.path.join(base, "dmssl") if base else ""):
+                if dll_dir and os.path.isdir(dll_dir):
+                    os.add_dll_directory(dll_dir)
         return dmPython.connect(user=user, password=password,
-                                server=f"{host}/{port}", schema=database)
+                                server=host, port=port, schema=database or None)
     raise ApiError("COMMON-0422", details={
         "field": "params_json.driver", "allowed": sorted(TABLE_DRIVERS)})
 
