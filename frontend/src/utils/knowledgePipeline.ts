@@ -1707,6 +1707,7 @@ const RUNTIME_MODE_FALLBACK_REASON_LABELS: Record<string, string> = {
   semantic_invalid_output: '语义分段输出不合法',
   semantic_model_error: '语义分段模型调用失败',
   semantic_layout_missing: '语义分段布局信息缺失',
+  semantic_layout_invalid: '语义分段布局信息不可用',
 }
 
 export interface PipelineModeRuntimeFallback {
@@ -1828,10 +1829,29 @@ function cleanBindingWarning(rawBinding: unknown): string {
   if (lower.includes('not_found') || lower.includes('missing') || reason.includes('缺失') || reason.includes('不存在')) {
     return `绑定策略${idText}已缺失，运行时回退 ${target}`
   }
-  if (lower.includes('unresolvable') || reason.includes('无法解析')) {
-    return `绑定策略${idText}无法解析，运行时回退 ${target}`
+  if (lower.includes('invalid') || reason.includes('无效')) {
+    return `绑定策略${idText}配置无效，运行时回退 ${target}`
+  }
+  if (lower.includes('unresolvable') || lower.includes('unavailable') || reason.includes('无法解析') || reason.includes('不可用')) {
+    return `绑定策略${idText}不可用，运行时回退 ${target}`
   }
   return `绑定策略${idText}未生效，运行时回退 ${target}`
+}
+
+/** 后端 clean_result.warnings 中的绑定原因代码转为可读中文，不直接展示原始 code。 */
+const CLEAN_WARNING_REASON_LABELS: Record<string, string> = {
+  strategy_disabled: '绑定策略已停用',
+  strategy_missing: '绑定策略已缺失',
+  policy_invalid: '绑定策略配置无效',
+  strategy_unavailable: '绑定策略不可用',
+  strategy_unresolvable: '绑定策略无法解析',
+}
+
+export function humanizeCleanWarning(warning: string): string {
+  return warning.replace(
+    /(原因[：:]\s*)(strategy_disabled|strategy_missing|policy_invalid|strategy_unavailable|strategy_unresolvable)/g,
+    (_m, prefix: string, code: string) => `${prefix}${CLEAN_WARNING_REASON_LABELS[code] ?? '绑定策略未生效'}`,
+  )
 }
 
 function collectCleanWarnings(raw: unknown): string[] {
@@ -1850,13 +1870,13 @@ function collectCleanWarnings(raw: unknown): string[] {
 }
 
 function warningFromCleanWarnings(warnings: string[]): string {
-  return (
+  const hit =
     warnings.find(
       (w) =>
         /(回退|fallback|STANDARD)/i.test(w) ||
         /(策略|清洗)[^。；]{0,24}(停用|禁用|缺失|不存在|不可用)/.test(w),
     ) || ''
-  )
+  return hit ? humanizeCleanWarning(hit) : ''
 }
 
 function extractCleanFallbackWarning(raw: unknown): string {

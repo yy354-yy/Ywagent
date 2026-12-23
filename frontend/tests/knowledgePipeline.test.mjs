@@ -8,6 +8,7 @@ import {
   buildPipelinePayload,
   buildRunCleanView,
   cleanStrategyLabel,
+  humanizeCleanWarning,
   decisionIsFallback,
   defaultModeFallbackReason,
   DEFAULT_FAILURE_POLICIES,
@@ -1137,6 +1138,7 @@ test('phase2 v3 run/decision：adjustments 回退原因、semantic_layout 不泄
     semantic_invalid_output: ['SEMANTIC', '不合法'],
     semantic_model_error: ['SEMANTIC', '调用失败'],
     semantic_layout_missing: ['SEMANTIC', '布局'],
+    semantic_layout_invalid: ['SEMANTIC', '布局'],
   }
   for (const [code, [fromMode, keyword]] of Object.entries(reasonCases)) {
     const view = buildDecisionView({
@@ -1229,6 +1231,42 @@ test('phase2 v3 run/decision：adjustments 回退原因、semantic_layout 不泄
   )
   assert.equal(warningsView.isFallback, true)
   assert.ok(warningsView.fallbackWarning.includes('STANDARD'))
+
+  // 后端实际快照告警文案：原因代码转为可读中文，不暴露 strategy_disabled
+  const backendWarningsView = buildCleanView(
+    {
+      docVersionId: 12,
+      status: 'READY',
+      cleanConfig: { strategy: 'STANDARD' },
+      warnings: ['清洗策略不可用，已确定性回退 STANDARD（原因：strategy_disabled）'],
+    },
+    library,
+  )
+  assert.equal(backendWarningsView.isFallback, true)
+  assert.ok(backendWarningsView.fallbackWarning.includes('STANDARD'))
+  assert.ok(backendWarningsView.fallbackWarning.includes('停用'))
+  assert.ok(!backendWarningsView.fallbackWarning.includes('strategy_disabled'))
+  assert.ok(
+    humanizeCleanWarning('清洗策略不可用，已确定性回退 STANDARD（原因：policy_invalid）').includes('配置无效'),
+  )
+
+  // 后端 binding reason=policy_invalid 的文案
+  const invalidBindingView = buildCleanView(
+    {
+      cleanConfig: { strategy: 'STANDARD' },
+      cleanConfigBinding: {
+        source: 'PIPELINE',
+        requested_strategy: 'CUSTOM',
+        effective_strategy: 'STANDARD',
+        fallback: true,
+        reason: 'policy_invalid',
+      },
+    },
+    library,
+  )
+  assert.equal(invalidBindingView.isFallback, true)
+  assert.ok(invalidBindingView.fallbackWarning.includes('配置无效'))
+  assert.ok(invalidBindingView.fallbackWarning.includes('STANDARD'))
 
   // 非回退绑定：fallback=false 且策略一致，不产生告警
   const bindingOkView = buildRunCleanView(

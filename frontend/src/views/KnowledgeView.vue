@@ -75,6 +75,7 @@ import type {
 } from '@/api/types'
 import {
   buildCleanView,
+  humanizeCleanWarning,
   modeAdjustmentWarning,
   normalizeCleanStrategyLibrary,
 } from '@/utils/knowledgePipeline'
@@ -985,9 +986,9 @@ const cleanResultView = computed(() => {
 })
 
 const cleanResultWarnings = computed(() => {
-  const list = cleanResult.value?.warnings ?? []
+  const list = (cleanResult.value?.warnings ?? []).map((w) => humanizeCleanWarning(String(w)))
   const fallback = cleanResultView.value?.fallbackWarning?.trim() ?? ''
-  return fallback ? list.filter((w) => String(w).trim() !== fallback) : list
+  return fallback ? list.filter((w) => w.trim() !== fallback) : list
 })
 
 const chunkAdjustmentText = computed(() => modeAdjustmentWarning(chunkDetail.value))
