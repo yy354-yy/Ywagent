@@ -280,8 +280,11 @@ def document_process(job_id: int) -> str:
             return TaskEngine(current_session()).fail(
                 job_id, claimed.execution_token, reason, retryable=retryable)
 
-        _fail()
-        if run_id is not None:
+        job_status = _fail()
+        # 旧 worker 失租/取消后 fail 返回 False（或 job 已被他人收敛）时，
+        # 不得覆盖新 worker 已恢复 RUNNING 的 run；仅在本次失败确实落入
+        # RETRYING/FAILED 时收敛 run。
+        if run_id is not None and job_status in ("RETRYING", "FAILED"):
             try:
                 from backend.core.modules.knowledge.pipeline import (
                     mark_pipeline_run_failed,
@@ -295,7 +298,7 @@ def document_process(job_id: int) -> str:
             except Exception as mark_exc:  # noqa: BLE001
                 logger.warning("document.process mark run failed error run=%s: %s",
                                run_id, mark_exc)
-        return "FAILED"
+        return "FAILED" if job_status in ("RETRYING", "FAILED") else "SKIPPED"
     finally:
         keeper.stop()
     if final == "FAILED":
@@ -310,8 +313,8 @@ def document_process(job_id: int) -> str:
                 "document pipeline FAILED（详见 document_version.error_summary）",
                 retryable=retryable)
 
-        _fail2()
-        if run_id is not None:
+        job_status = _fail2()
+        if run_id is not None and job_status in ("RETRYING", "FAILED"):
             try:
                 from backend.core.modules.knowledge.pipeline import (
                     mark_pipeline_run_failed,
@@ -323,6 +326,8 @@ def document_process(job_id: int) -> str:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("document.process mark run failed error run=%s: %s",
                                run_id, exc)
+        if job_status not in ("RETRYING", "FAILED"):
+            return "SKIPPED"
         logger.info("document.process end job=%s final=FAILED elapsed=%.1fs",
                     job_id, perf_counter() - started)
         return "FAILED"

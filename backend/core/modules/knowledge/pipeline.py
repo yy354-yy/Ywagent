@@ -2747,8 +2747,8 @@ def sync_canceled_job_run(
     覆盖 worker 未领取场景（PENDING/RETRYING 直接取消、租约过期 RUNNING 直接
     取消、sweep_cancel_requested 兜底）：此前 run 停留 RUNNING、版本停留
     UPLOADED/PARSING 等中间态，导致 retry/replan/重处理全部被“活动运行”拒绝。
-    与取消 job 处于同一事务（调用方持有 session），幂等；仅更新该 job 关联的
-    RUNNING run，不覆盖已发布/已终态版本。
+    与取消 job 处于同一事务（调用方持有 session），幂等；更新该 job 关联的
+    RUNNING/FAILED run（退避期 run 已先落 FAILED），不覆盖已发布/已终态版本。
     """
     from backend.core.modules.knowledge.models import (
         DocumentVersion,
@@ -2761,7 +2761,7 @@ def sync_canceled_job_run(
     if row is None:
         return False
     run = session.get(KnowledgePipelineRun, int(row[0]), with_for_update=True)
-    if run is None or str(run.status) != "RUNNING":
+    if run is None or str(run.status) not in ("RUNNING", "FAILED"):
         return False
     reason_text = str(reason or "任务被取消")[:400]
     run.status = "CANCELED"
