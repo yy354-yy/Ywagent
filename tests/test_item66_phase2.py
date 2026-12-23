@@ -727,3 +727,49 @@ def test_semantic_fallback_reasons_constant_has_eleven_contract_reasons():
     assert set(SEMANTIC_FALLBACK_REASONS) == expected
     assert "semantic_layout_missing" in SEMANTIC_FALLBACK_REASONS
     assert "semantic_layout_invalid" not in SEMANTIC_FALLBACK_REASONS
+
+
+def test_semantic_llm_api_error_mapping_model_1001_vs_1003(monkeypatch):
+    from backend.core.engines.model_gateway.engine import ModelGateway
+
+    body = "语义分段上游错误映射测试正文，保持内容完整并大于门槛。" * 8
+    sections = [Section(section_path="章节A", text=body)]
+    cfg = {"mode": "SEMANTIC", "separator_preset": "PARAGRAPH",
+           "separator": "\n\n", "chunk_size": 64, "overlap": 0,
+           "parent_size": 512}
+
+    def _raise(exc):
+        return lambda self, messages, **kw: (_ for _ in ()).throw(exc)
+
+    # MODEL-1001 = 上游不可用/HTTP 非 2xx/连接失败 → semantic_model_error
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        _raise(ApiError("MODEL-1001", message="HTTP 500")))
+    with pytest.raises(SemanticChunkFallback) as err_1001:
+        semantic_llm_chunk_fn(sections, cfg)
+    assert err_1001.value.reason == "semantic_model_error"
+
+    # 非 ApiError 的 HTTP500 也不得泛化为 unavailable
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        _raise(RuntimeError("HTTP 500 Internal Server Error")))
+    with pytest.raises(SemanticChunkFallback) as err_http500:
+        semantic_llm_chunk_fn(sections, cfg)
+    assert err_http500.value.reason == "semantic_model_error"
+
+    # 仅路由/端点未配置 MODEL-1003 → semantic_model_unavailable
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        _raise(ApiError("MODEL-1003")))
+    with pytest.raises(SemanticChunkFallback) as err_1003:
+        semantic_llm_chunk_fn(sections, cfg)
+    assert err_1003.value.reason == "semantic_model_unavailable"
+
+    # 经 chunk_sections_with_meta 运行期回退原因一致
+    drafts, fallback = chunk_sections_with_meta(
+        sections, cfg,
+        semantic_fn=lambda secs, c: semantic_llm_chunk_fn(secs, c))
+    assert fallback is not None
+    assert fallback["runtime_fallback_reason"] == "semantic_model_unavailable"
+    assert fallback["applied_mode"] == "GENERAL"
+    assert drafts

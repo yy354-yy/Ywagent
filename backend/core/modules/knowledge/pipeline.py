@@ -918,17 +918,17 @@ def _semantic_llm_complete(
         raise
     except ApiError as exc:
         code = str(getattr(exc, "code", "") or "").upper()
-        msg = f"{getattr(exc, 'message', '')} {exc}".lower()
-        if (code in ("MODEL-1001", "MODEL-1003")
-                or any(token in msg for token in (
-                    "route", "not configured", "unavailable", "不可用",
-                    "未配置", "无可用", "no model"))):
+        # 仅路由未配置（MODEL-1003）归 semantic_model_unavailable；
+        # MODEL-1001/熔断/其他上游 ApiError（含 HTTP500）归 semantic_model_error。
+        if code == "MODEL-1003":
             raise SemanticChunkFallback("semantic_model_unavailable") from None
         raise SemanticChunkFallback("semantic_model_error") from None
-    except Exception as exc:  # noqa: BLE001 — 网关/网络异常按 v2 原因收敛
+    except Exception as exc:  # noqa: BLE001 — 网关/网络异常按 v3 原因收敛
         msg = str(exc).lower()
+        # 非 ApiError 仅明确路由未配置才归 unavailable；HTTP500/网络错误归 model_error。
         if any(token in msg for token in (
-                "route", "unavailable", "不可用", "no model")):
+                "route", "路由", "not configured", "未配置",
+                "无可用", "no model")):
             raise SemanticChunkFallback("semantic_model_unavailable") from None
         raise SemanticChunkFallback("semantic_model_error") from None
     if not isinstance(result, dict):
