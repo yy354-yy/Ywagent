@@ -182,6 +182,7 @@ class Section:
     section_path: str
     text: str
     page_no: int | None = None
+    heading_level: int | None = None
 
 
 def doc_type_for(filename: str) -> str:
@@ -415,7 +416,8 @@ def clean_sections(sections: list[Section], *,
                                      exclude_patterns=exclude_patterns)
         if cleaned:
             out.append(Section(section_path=sec.section_path, text=cleaned,
-                               page_no=sec.page_no))
+                               page_no=sec.page_no,
+                               heading_level=sec.heading_level))
     return out
 
 
@@ -425,6 +427,7 @@ DEFAULT_CLEAN_STRATEGY = CLEAN_STRATEGY_STANDARD
 CLEAN_STRATEGY_STRATEGY = "STRATEGY"   # 引用策略库（steps 快照写进版本元数据）
 
 LLM_SPLIT_MARKER = "@@YWSPLIT@@"
+_SEMANTIC_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 LLM_FAILURE_FALLBACK = "FALLBACK"      # LLM 失败保留规则清洗结果继续入库
 LLM_FAILURE_FAIL = "FAIL"              # LLM 失败整篇 FAILED（可重试）
 LLM_FAILURE_POLICIES = (LLM_FAILURE_FALLBACK, LLM_FAILURE_FAIL)
@@ -849,7 +852,7 @@ def _llm_split_section(sec: Section, step: dict[str, Any]) -> list[Section]:
     if len(text) > _LLM_SPLIT_MAX_CHARS:
         # 超长章节机械回退，避免把整章塞进模型上下文
         return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
-                        page_no=sec.page_no)
+                        page_no=sec.page_no, heading_level=sec.heading_level)
                 for i, piece in enumerate(_split_text(text, target, "\n\n", 0))]
     instruction = str(step.get("instruction") or "").strip()
     system = str(step.get("system_prompt") or "").strip() or DEFAULT_LLM_SPLIT_SYSTEM
@@ -872,7 +875,7 @@ def _llm_split_section(sec: Section, step: dict[str, Any]) -> list[Section]:
         # 模型没插入标记或明显改写/截断：回退机械切分，保证不丢内容
         parts = _split_text(text, target, "\n\n", 0)
     return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
-                    page_no=sec.page_no)
+                    page_no=sec.page_no, heading_level=sec.heading_level)
             for i, piece in enumerate(parts) if piece.strip()]
 
 
@@ -964,6 +967,8 @@ def semantic_llm_chunk_fn(
     target = semantic_target_chars(cfg.get("chunk_size") or CHILD_MAX_TOKENS)
     _semantic_precheck(
         sections, max_total_chars=max_total_chars, max_calls=max_calls)
+    if float(total_timeout_s) <= 0:
+        raise SemanticChunkFallback("semantic_budget_exceeded")
     calls = 0
     out: list[dict[str, Any]] = []
     usage_ctx = {
@@ -1002,7 +1007,14 @@ def semantic_llm_chunk_fn(
                 route_key, _messages, usage_ctx=usage_ctx),
             min(float(timeout_s), remaining),
         ))
-        parts = [p.strip() for p in content.split(LLM_SPLIT_MARKER) if p.strip()]
+        if _SEMANTIC_CTRL_RE.search(content):
+            raise SemanticChunkFallback("semantic_invalid_output")
+        raw_parts = content.split(LLM_SPLIT_MARKER)
+        if len(raw_parts) < 2:
+            raise SemanticChunkFallback("semantic_no_boundary")
+        if any(not p.strip() for p in raw_parts):
+            raise SemanticChunkFallback("semantic_invalid_output")
+        parts = [p.strip() for p in raw_parts]
         if len(parts) < 2:
             raise SemanticChunkFallback("semantic_no_boundary")
         src_norm = "".join(text.split())
@@ -1021,9 +1033,8 @@ def semantic_llm_chunk_fn(
             else:
                 pieces.append(part)
         base_path = sec.section_path or "SEMANTIC"
-        multi = len(pieces) > 1
         for idx, piece in enumerate(pieces):
-            path = f"{base_path} · 片段{idx + 1}" if multi else base_path
+            path = f"{base_path} · 语义{idx + 1}"
             out.append({
                 "content": piece, "section_path": path[:255],
                 "page_no": sec.page_no,
@@ -1239,7 +1250,7 @@ def _split_sections_by_separator(
     if len(parts) <= 1:
         return [sec]
     return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
-                    page_no=sec.page_no)
+                    page_no=sec.page_no, heading_level=sec.heading_level)
             for i, piece in enumerate(parts)]
 
 
@@ -1365,7 +1376,8 @@ def apply_clean_strategy(
             cleaned = _apply_text_step(sec.text, step, warnings, policy)
             if cleaned.strip():
                 nxt.append(Section(section_path=sec.section_path, text=cleaned,
-                                   page_no=sec.page_no))
+                                   page_no=sec.page_no,
+                                   heading_level=sec.heading_level))
         current = nxt
         if stype == CLEAN_STEP_LLM_CLEAN:
             calls = _llm_calls.get()
@@ -1424,7 +1436,8 @@ def preview_clean_text(
                     cleaned = _apply_text_step(sec.text, step, warnings, policy)
                     if cleaned.strip():
                         nxt.append(Section(section_path=sec.section_path,
-                                           text=cleaned, page_no=sec.page_no))
+                                           text=cleaned, page_no=sec.page_no,
+                                           heading_level=sec.heading_level))
                 current = nxt
         except ApiError as exc:
             if policy == LLM_FAILURE_FAIL:
@@ -1467,12 +1480,14 @@ def _parse_text(content: str) -> list[Section]:
     sections: list[Section] = []
     path: list[str] = []
     buf: list[str] = []
+    current_level: int | None = None
 
     def _flush() -> None:
         text_body = "\n".join(buf).strip()
         if text_body:
             sections.append(Section(section_path=" / ".join(path) or "ROOT",
-                                    text=text_body))
+                                    text=text_body,
+                                    heading_level=current_level))
         buf.clear()
 
     for line in content.splitlines():
@@ -1481,6 +1496,7 @@ def _parse_text(content: str) -> list[Section]:
             _flush()
             level = len(m.group(1))
             path = path[: level - 1] + [m.group(2).strip()]
+            current_level = level
         else:
             buf.append(line)
     _flush()
@@ -1545,23 +1561,28 @@ def _parse_docx(data: bytes) -> list[Section]:
     sections: list[Section] = []
     path: list[str] = []
     buf: list[str] = []
+    current_level: int | None = None
     for para in document.paragraphs:
         style = (para.style.name or "").lower()
         body = para.text.strip()
         if style.startswith("heading") and body:
             if buf:
                 sections.append(Section(" / ".join(path) or "ROOT",
-                                        "\n".join(buf).strip()))
+                                        "\n".join(buf).strip(),
+                                        heading_level=current_level))
                 buf.clear()
             try:
                 level = int(style.rsplit(" ", 1)[-1])
             except ValueError:
                 level = 1
             path = path[: level - 1] + [body]
+            current_level = level
         elif body:
             buf.append(para.text)
     if buf:
-        sections.append(Section(" / ".join(path) or "ROOT", "\n".join(buf).strip()))
+        sections.append(Section(" / ".join(path) or "ROOT",
+                                "\n".join(buf).strip(),
+                                heading_level=current_level))
     if not sections:
         raise ApiError(ERR_PARSE_FAILED, details={"reason": "no extractable text"})
     return sections
@@ -1671,9 +1692,14 @@ _HEADING_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\d+(?:\.\d+)*[、.．)]?\s+\S"),
 )
 _QA_QUESTION_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?(?:\*{0,2})(?:(?:Q(?:uestion)?|问题?|【问题?】)"
-    r"\s*[0-9一二三四五六七八九十]*)(?:\*{0,2})\s*[:：.、)）]\s*"
-    r"(?:\*{0,2})\s*(.*)$",
+    r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{0,2})"
+    r"(?:Q(?:uestion)?|问题?|FAQ)[ \t]*[0-9一二三四五六七八九十]*"
+    r"[ \t]*(?:\*{0,2})[ \t]*[:：.、)）][ \t]*(.*)$",
+    re.IGNORECASE)
+_QA_ANSWER_RE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{0,2})"
+    r"(?:A(?:nswer)?|回答?|答案?)[ \t]*[0-9一二三四五六七八九十]*"
+    r"[ \t]*(?:\*{0,2})[ \t]*[:：.、)）][ \t]*(.*)$",
     re.IGNORECASE)
 _GENERIC_SECTION_PATHS = {"ROOT", "-", "OCR"}
 
@@ -1805,82 +1831,119 @@ def chunk_sections_with_meta(
         return _parent_child(), None
 
     if mode == CHUNK_MODE_HEADING:
-        blocks: list[tuple[Section, str, str | None, bool]] = []
-        anchors = 0
-        for sec in sections:
-            if not (sec.text or "").strip():
-                continue
-            lines = (sec.text or "").splitlines()
-            heading_indexes: list[int] = []
-            in_fence = False
-            for idx, line in enumerate(lines):
-                stripped_line = line.strip()
-                if stripped_line.startswith("```") or stripped_line.startswith("~~~"):
-                    in_fence = not in_fence
-                    continue
-                if not in_fence and _is_heading_line(line):
-                    heading_indexes.append(idx)
-            base_path = sec.section_path if _meaningful_section_path(
-                sec.section_path) else ""
-            if not heading_indexes:
-                path = base_path or None
-                if path:
-                    anchors += 1
-                blocks.append((sec, sec.text, path, bool(path)))
-                continue
-            prefix = "\n".join(lines[:heading_indexes[0]]).strip()
-            if prefix:
-                blocks.append((sec, prefix, base_path or None, False))
-            for pos, idx in enumerate(heading_indexes):
-                end = (heading_indexes[pos + 1] if pos + 1 < len(heading_indexes)
-                       else len(lines))
-                title = _heading_title(lines[idx])
-                path = f"{base_path} / {title}" if base_path else title
-                block_text = "\n".join(lines[idx:end]).strip()
-                if block_text:
-                    anchors += 1
-                    blocks.append((sec, block_text, path, True))
-        if anchors == 0:
-            return _fallback("no_headings_detected")
-        if anchors < 2:
-            return _fallback("too_few_headings")
+        nonempty = [sec for sec in sections if (sec.text or "").strip()]
+        if not any(sec.heading_level is not None for sec in nonempty):
+            return _fallback("heading_structure_unavailable")
+        groups: list[tuple[str, list[Section]]] = []
+        for sec in nonempty:
+            top = (sec.section_path or "ROOT").split(" / ", 1)[0].strip() or "ROOT"
+            if groups and groups[-1][0] == top:
+                groups[-1][1].append(sec)
+            else:
+                groups.append((top, [sec]))
         drafts: list[ChunkDraft] = []
-        for sec, block_text, path, _anchor in blocks:
-            drafts.extend(_emit_flat(sec, block_text, path))
+        for _top, group_secs in groups:
+            pending_text = ""
+            pending_sec: Section | None = None
+            pending_path: str | None = None
+            for sec in group_secs:
+                text_body = sec.text or ""
+                if len(text_body) > chunk_size:
+                    if pending_text and pending_sec is not None:
+                        drafts.extend(_emit_flat(
+                            pending_sec, pending_text, pending_path))
+                    pending_text = ""
+                    pending_sec = None
+                    pending_path = None
+                    drafts.extend(_emit_flat(sec, text_body, sec.section_path))
+                    continue
+                candidate = (f"{pending_text}\n\n{text_body}"
+                             if pending_text else text_body)
+                if pending_text and len(candidate) <= chunk_size:
+                    pending_text = candidate
+                else:
+                    if pending_text and pending_sec is not None:
+                        drafts.extend(_emit_flat(
+                            pending_sec, pending_text, pending_path))
+                    pending_text = text_body
+                    pending_sec = sec
+                    pending_path = sec.section_path
+            if pending_text and pending_sec is not None:
+                drafts.extend(_emit_flat(
+                    pending_sec, pending_text, pending_path))
         return drafts, None
 
     if mode == CHUNK_MODE_QA:
-        pairs: list[tuple[Section, list[str], str]] = []
-        saw_question = False
+        emissions: list[tuple[str, Section, str, str]] = []
         for sec in sections:
             if not (sec.text or "").strip():
                 continue
-            lines = (sec.text or "").splitlines()
-            current: list[str] = []
-            current_idx = 0
-            for line in lines:
+            residual: list[str] = []
+            current_q: str | None = None
+            current_raw: list[str] = []
+            answer_lines: list[str] = []
+            has_answer = False
+            pair_idx = 0
+
+            def _flush_residual(_sec: Section = sec,
+                                _residual: list[str] = residual) -> None:
+                if _residual:
+                    joined = "\n".join(_residual).strip()
+                    if joined:
+                        emissions.append(
+                            ("residual", _sec, joined, _sec.section_path))
+                    _residual.clear()
+
+            def _finish_q(_sec: Section = sec) -> None:
+                nonlocal current_q, current_raw, answer_lines, has_answer, pair_idx
+                if current_q is None:
+                    return
+                answer = "\n".join(
+                    line for line in answer_lines if line.strip()).strip()
+                if has_answer and answer:
+                    _flush_residual()
+                    pair_idx += 1
+                    pair_text = f"Q: {current_q}\nA: {answer}"
+                    emissions.append((
+                        "pair", _sec, pair_text,
+                        f"{_sec.section_path} / 问答{pair_idx}"))
+                else:
+                    residual.extend(current_raw)
+                current_q = None
+                current_raw = []
+                answer_lines = []
+                has_answer = False
+
+            for line in (sec.text or "").splitlines():
                 qmatch = _QA_QUESTION_RE.match(line)
                 if qmatch:
-                    if current:
-                        joined = "\n".join(current).strip()
-                        if len(joined) >= 10:
-                            pairs.append((sec, current, f"{sec.section_path} / 问答{current_idx}"))
-                    saw_question = True
-                    current_idx += 1
-                    current = [line]
-                elif current:
-                    current.append(line)
-            if current:
-                joined = "\n".join(current).strip()
-                if len(joined) >= 10:
-                    pairs.append((sec, current, f"{sec.section_path} / 问答{current_idx}"))
-        if not pairs:
-            return _fallback("qa_too_short" if saw_question else "no_qa_pairs_detected")
-        if sum(len("\n".join(lines)) for _s, lines, _p in pairs) < 20:
-            return _fallback("qa_too_short")
+                    _finish_q()
+                    current_q = (qmatch.group(1) or "").strip()
+                    current_raw = [line]
+                    answer_lines = []
+                    has_answer = False
+                    continue
+                if current_q is not None:
+                    amatch = _QA_ANSWER_RE.match(line)
+                    if amatch and not has_answer:
+                        has_answer = True
+                        first = (amatch.group(1) or "").strip()
+                        if first:
+                            answer_lines.append(first)
+                        current_raw.append(line)
+                        continue
+                    if has_answer:
+                        answer_lines.append(line.strip())
+                    current_raw.append(line)
+                    continue
+                residual.append(line)
+            _finish_q()
+            _flush_residual()
+        if not any(kind == "pair" for kind, *_rest in emissions):
+            return _fallback("qa_structure_unavailable")
         drafts = []
-        for sec, pair_lines, path in pairs:
-            drafts.extend(_emit_flat(sec, "\n".join(pair_lines).strip(), path))
+        for kind, sec, text_body, path in emissions:
+            drafts.extend(_emit_flat(sec, text_body, path))
         return drafts, None
 
     if mode == CHUNK_MODE_SEMANTIC:
@@ -1913,6 +1976,8 @@ def chunk_sections_with_meta(
             else:
                 return _fallback("semantic_invalid_output")
             if not isinstance(content, str) or not content.strip():
+                return _fallback("semantic_invalid_output")
+            if _SEMANTIC_CTRL_RE.search(content):
                 return _fallback("semantic_invalid_output")
             parsed.append((content, str(path) if path else None,
                            page_no if isinstance(page_no, int) else None))
@@ -2416,6 +2481,8 @@ def _resolve_pipeline_decision(
 
                 decision = manual_chunk_decision(
                     applied, prompt_version=PLANNER_PROMPT_VERSION)
+                if route_key and not decision.get("route_key"):
+                    decision["route_key"] = route_key
                 _save_plan(doc_version_id, effective_run_id, applied, decision,
                            model_route_key=route_key)
                 return applied, decision
@@ -2433,6 +2500,8 @@ def _resolve_pipeline_decision(
                 decision = dict(snapshot)
                 decision["applied_config"] = applied
                 decision["fallback"] = bool(decision.get("fallback"))
+                if route_key and not decision.get("route_key"):
+                    decision["route_key"] = route_key
                 _save_plan(doc_version_id, effective_run_id, applied, decision,
                            model_route_key=route_key)
                 return applied, decision

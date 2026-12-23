@@ -554,25 +554,28 @@ def normalize_pipeline_policy(raw: Any) -> dict[str, Any]:
 def effective_pipeline_policy(pipeline: Any) -> dict[str, Any]:
     """模板有效策略：兼容旧默认 seed 行，不扩大旧自定义模板的显式 allowed_modes。
 
-    - 旧默认 seed（public_id=kp_default_000000000000001）且 policy_json 无
-      policy_schema_version：读时补全 allowed_modes=5 项，其余 defaults/bounds
-      保持原值（默认回退仍 PARENT_CHILD/PARAGRAPH/128/0/512）；
-    - 旧自定义/其他模板缺 version：保留其显式 allowed_modes；
+    - 旧默认 seed（public_id=kp_default_000000000000001 或 is_default 且 policy 缺
+      clean_config）且 policy_json 无 policy_schema_version：读时补全 allowed_modes=5 项，
+      其余 defaults/bounds 保持原值（默认回退仍 PARENT_CHILD/PARAGRAPH/128/0/512）；
+    - 旧自定义模板缺 version：保留其显式 allowed_modes；
     - 新/改模板写 policy_schema_version=2 + 显式 allowed_modes：读时不再扩回。
     """
     raw_policy: Any = None
     public_id = ""
+    is_default = False
     if isinstance(pipeline, dict):
         if any(key in pipeline for key in (
                 "policy_json", "policy", "public_id", "is_default")):
             raw_policy = pipeline.get(
                 "policy_json", pipeline.get("policy"))
             public_id = str(pipeline.get("public_id") or "")
+            is_default = bool(pipeline.get("is_default"))
         else:
             raw_policy = pipeline
     elif pipeline is not None:
         raw_policy = getattr(pipeline, "policy_json", None)
         public_id = str(getattr(pipeline, "public_id", "") or "")
+        is_default = bool(getattr(pipeline, "is_default", False))
     if isinstance(raw_policy, str):
         try:
             raw_policy = json.loads(raw_policy or "{}")
@@ -581,9 +584,11 @@ def effective_pipeline_policy(pipeline: Any) -> dict[str, Any]:
     payload = dict(raw_policy) if isinstance(raw_policy, dict) else {}
     normalized_keys = _snake_keys(payload) if payload else {}
     has_version = "policy_schema_version" in normalized_keys
+    has_clean = "clean_config" in normalized_keys
     is_legacy_seed = (
         not has_version
-        and public_id == DEFAULT_PIPELINE_PUBLIC_ID)
+        and (public_id == DEFAULT_PIPELINE_PUBLIC_ID
+             or (is_default and not has_clean)))
     if is_legacy_seed:
         payload["allowed_modes"] = list(_ALLOWED_MODES)
     return normalize_pipeline_policy(payload)

@@ -83,7 +83,8 @@ def test_effective_policy_legacy_default_seed_expands_five_modes_only():
     assert effective_pipeline_policy(v2_custom)["allowed_modes"] == [
         "GENERAL", "PARENT_CHILD"]
 
-    # v3：仅 public_id 默认 seed 缺 version 时扩为 5 项；其他旧模板保持显式
+    # is_default 且缺 version 且缺 clean_config 的旧默认行兼容 5 项；
+    # 旧自定义模板（显式 clean_config）保持显式 allowed_modes
     old_default_row = {
         "public_id": "kp_other_legacy", "is_default": True,
         "policy_json": {
@@ -91,7 +92,16 @@ def test_effective_policy_legacy_default_seed_expands_five_modes_only():
             "defaults": {**old_policy["defaults"], "mode": "HEADING"},
         },
     }
-    assert effective_pipeline_policy(old_default_row)["allowed_modes"] == [
+    assert effective_pipeline_policy(old_default_row)["allowed_modes"] == _ALL_FIVE
+    old_custom_row = {
+        "public_id": "kp_custom_legacy", "is_default": False,
+        "policy_json": {
+            "allowed_modes": ["GENERAL", "HEADING"],
+            "defaults": {**old_policy["defaults"], "mode": "HEADING"},
+            "clean_config": {"strategy": "STANDARD"},
+        },
+    }
+    assert effective_pipeline_policy(old_custom_row)["allowed_modes"] == [
         "GENERAL", "HEADING"]
 
 
@@ -207,6 +217,53 @@ def test_semantic_reasons_model_unavailable_error_and_flat_constraints(monkeypat
     assert len(drafts) >= 2
     assert all(d.parent is None for d in drafts)
     assert all(len(d.content) <= 32 for d in drafts)
+
+
+def test_semantic_path_control_chars_and_zero_call_budget(monkeypatch):
+    from backend.core.engines.model_gateway.engine import ModelGateway
+
+    body = ("语义段路径与控制字符校验正文，内容足够长并且保持原文完整。") * 8
+    section = Section(section_path="章节A", text=body, page_no=3)
+    cfg = {**_cfg(CHUNK_MODE_SEMANTIC), "chunk_size": 500}
+    mid = len(body) // 2
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        lambda self, messages, **kw: {
+            "content": body[:mid] + "\n@@YWSPLIT@@\n" + body[mid:],
+            "finish_reason": "stop"})
+    raw = semantic_llm_chunk_fn([section], cfg)
+    assert [c["section_path"] for c in raw] == [
+        "章节A · 语义1", "章节A · 语义2"]
+    assert all(c["page_no"] == 3 for c in raw)
+
+    # 控制字符 → semantic_invalid_output
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        lambda self, messages, **kw: {
+            "content": body[:mid] + "\x07\n@@YWSPLIT@@\n" + body[mid:],
+            "finish_reason": "stop"})
+    with pytest.raises(SemanticChunkFallback) as ctrl:
+        semantic_llm_chunk_fn([section], cfg)
+    assert ctrl.value.reason == "semantic_invalid_output"
+
+    # 预计算超调用数 / 总墙钟<=0 → 零调用 semantic_budget_exceeded
+    called = {"n": 0}
+
+    def _count(self, messages, **kw):
+        called["n"] += 1
+        return {"content": body[:mid] + "\n@@YWSPLIT@@\n" + body[mid:],
+                "finish_reason": "stop"}
+
+    monkeypatch.setattr(ModelGateway, "chat", _count)
+    many = [Section(section_path=f"S{i}", text="短章节正文内容足够多。") for i in range(21)]
+    with pytest.raises(SemanticChunkFallback) as many_budget:
+        semantic_llm_chunk_fn(many, cfg)
+    assert many_budget.value.reason == "semantic_budget_exceeded"
+    assert called["n"] == 0
+    with pytest.raises(SemanticChunkFallback) as wall_budget:
+        semantic_llm_chunk_fn([section], cfg, total_timeout_s=0)
+    assert wall_budget.value.reason == "semantic_budget_exceeded"
+    assert called["n"] == 0
 
 
 def test_semantic_layout_build_and_replay_without_llm():

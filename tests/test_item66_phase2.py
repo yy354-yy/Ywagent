@@ -18,7 +18,10 @@ from backend.core.modules.knowledge.pipeline import (
     LLM_SPLIT_MARKER,
     Section,
     SemanticChunkFallback,
+    _llm_split_section,
     chunk_sections_with_meta,
+    clean_sections,
+    parse_document,
     semantic_llm_chunk_fn,
 )
 from backend.core.modules.knowledge.planner import (
@@ -154,8 +157,10 @@ def _cfg(mode: str):
 
 def test_heading_mode_chunks_by_headings_without_parent():
     sections = [
-        Section(section_path="ROOT", text="# 第一章 安装\n安装步骤正文内容。"),
-        Section(section_path="第二章 使用", text="使用说明正文内容。"),
+        Section(section_path="第一章 安装 / 安装步骤", text="安装步骤正文内容。",
+                heading_level=1),
+        Section(section_path="第二章 使用", text="使用说明正文内容。",
+                heading_level=1),
     ]
     drafts, fallback = chunk_sections_with_meta(sections, _cfg(CHUNK_MODE_HEADING))
     assert fallback is None
@@ -164,6 +169,26 @@ def test_heading_mode_chunks_by_headings_without_parent():
     assert "第一章" in drafts[0].section_path
     assert "第二章" in drafts[1].section_path
 
+    # 同顶层相邻小章节贪心合并至 chunk_size；不跨顶层合并
+    merged_sections = [
+        Section(section_path="A / a1", text="aa", heading_level=2),
+        Section(section_path="A / a2", text="bb", heading_level=2),
+        Section(section_path="B / b1", text="cc", heading_level=1),
+    ]
+    merged, fb = chunk_sections_with_meta(
+        merged_sections, _cfg(CHUNK_MODE_HEADING))
+    assert fb is None
+    assert [d.content for d in merged] == ["aa\n\nbb", "cc"]
+    assert all(d.parent is None for d in merged)
+
+    # 单章节 > chunk_size 用 _split_text 切
+    large = [Section(section_path="C / c1", text="x" * 130, heading_level=1)]
+    large_drafts, fb2 = chunk_sections_with_meta(
+        large, _cfg(CHUNK_MODE_HEADING))
+    assert fb2 is None
+    assert len(large_drafts) >= 2
+    assert all(len(d.content) <= 64 for d in large_drafts)
+
 
 def test_heading_mode_falls_back_when_no_or_too_few_headings():
     no_heading = [Section(section_path="page 1", text="普通正文，没有标题。")]
@@ -171,14 +196,35 @@ def test_heading_mode_falls_back_when_no_or_too_few_headings():
         no_heading, _cfg(CHUNK_MODE_HEADING))
     assert fallback["runtime_fallback"] is True
     assert fallback["runtime_fallback_from_mode"] == "HEADING"
-    assert fallback["runtime_fallback_reason"] == "no_headings_detected"
+    assert fallback["runtime_fallback_reason"] == "heading_structure_unavailable"
     assert fallback["applied_mode"] == "GENERAL"
     assert drafts and drafts[0].parent is None
 
-    one_heading = [Section(section_path="ROOT", text="# 唯一标题\n正文内容。")]
-    _, fallback2 = chunk_sections_with_meta(
+    # 至少一个可用标题即生效（不依赖正文正则）
+    one_heading = [Section(section_path="唯一标题", text="正文内容。",
+                           heading_level=1)]
+    one_drafts, fallback2 = chunk_sections_with_meta(
         one_heading, _cfg(CHUNK_MODE_HEADING))
-    assert fallback2["runtime_fallback_reason"] == "too_few_headings"
+    assert fallback2 is None and one_drafts
+
+    # 解析器 heading_level：MD 标题有值、纯文本无值；clean 继承
+    md_sections = parse_document("MD", b"# H1\nbody\n## H2\nmore")
+    assert [s.heading_level for s in md_sections] == [1, 2]
+    txt_sections = parse_document("MD", b"plain text without headings")
+    assert txt_sections[0].heading_level is None
+    cleaned = clean_sections(md_sections)
+    assert [s.heading_level for s in cleaned] == [1, 2]
+
+    # LLM_SPLIT 继承 heading_level
+    step = {"type": "LLM_SPLIT", "target_chars": 10000, "system_prompt": "",
+            "prompt_template": "", "route_key": None,
+            "instruction": "split"}
+    src = Section(section_path="H1", text="abcd", heading_level=1)
+    # 不实际调用模型：直接验证长文本机械分支继承
+    src_long = Section(section_path="H1", text="x" * 20001, heading_level=2)
+    pieces = _llm_split_section(src_long, step)
+    assert pieces and all(p.heading_level == 2 for p in pieces)
+    assert src.heading_level == 1
 
 
 def test_qa_mode_chunks_pairs_and_falls_back_without_qa():
@@ -189,14 +235,45 @@ def test_qa_mode_chunks_pairs_and_falls_back_without_qa():
     assert fallback is None
     assert len(drafts) == 2
     assert "问答1" in drafts[0].section_path
-    assert "如何重置密码" in drafts[0].content
-    assert "如何导出数据" in drafts[1].content
+    assert drafts[0].content == "Q: 如何重置密码？\nA: 进入个人中心点击重置。"
+    assert drafts[1].content == "Q: 如何导出数据？\nA: 在数据页面点击导出按钮。"
 
     _, fb = chunk_sections_with_meta(
         [Section(section_path="ROOT", text="这是一段没有问答标记的普通正文内容。")],
         _cfg(CHUNK_MODE_QA))
-    assert fb["runtime_fallback_reason"] == "no_qa_pairs_detected"
+    assert fb["runtime_fallback_reason"] == "qa_structure_unavailable"
     assert fb["applied_mode"] == "GENERAL"
+
+    # 混合文档：残留按 GENERAL 切且不丢；孤立 Q 不进配对
+    mixed = ("前言残留内容。\n"
+             "question 1: What is X?\nanswer 1: X is a value.\n"
+             "Q: 孤立问题\n"
+             "answer: 回答内容。\n"
+             "FAQ 2: 第二个问题？\n答：第二个回答。\n"
+             "结尾残留。")
+    mixed_drafts, fb_mixed = chunk_sections_with_meta(
+        [Section(section_path="FAQ", text=mixed)], _cfg(CHUNK_MODE_QA))
+    assert fb_mixed is None
+    contents = "\n".join(d.content for d in mixed_drafts)
+    assert "前言残留内容。" in contents and "结尾残留。" in contents
+    assert "Q: What is X?\nA: X is a value." in contents
+    assert "Q: 第二个问题？\nA: 第二个回答。" in contents
+    assert "Q: 孤立问题" in contents
+    assert all(d.parent is None for d in mixed_drafts)
+
+    # 跨 section 不配对 → 回退 GENERAL
+    split_secs = [Section(section_path="S1", text="Q: 跨段问题？"),
+                  Section(section_path="S2", text="A: 跨段回答。")]
+    _, fb_split = chunk_sections_with_meta(
+        split_secs, _cfg(CHUNK_MODE_QA))
+    assert fb_split["runtime_fallback_reason"] == "qa_structure_unavailable"
+
+    # 长答整对 > chunk_size 用 _split_text 切
+    long_text = "Q: 长问题？\nA: " + "回答内容" * 30
+    long_drafts, fb_long = chunk_sections_with_meta(
+        [Section(section_path="FAQ", text=long_text)], _cfg(CHUNK_MODE_QA))
+    assert fb_long is None and len(long_drafts) >= 2
+    assert all(len(d.content) <= 64 for d in long_drafts)
 
 
 def test_semantic_mode_pluggable_and_fallback():
