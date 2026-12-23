@@ -645,3 +645,61 @@ def test_query_endpoints_expose_chunk_adjustment_and_clean_config_binding():
     assert "chunk_adjustment" not in got_plain_chunk
     got_plain_clean = svc.get_clean_config(_QuerySession(plain), 7)
     assert "clean_config_binding" not in got_plain_clean
+
+
+def test_semantic_initial_and_layout_replay_chunks_are_identical(monkeypatch):
+    from backend.core.engines.model_gateway.engine import ModelGateway
+    from backend.core.modules.knowledge.pipeline import (
+        LLM_SPLIT_MARKER,
+        Section,
+        _build_semantic_layout_from_raw,
+        chunk_sections_with_meta,
+        semantic_layout_chunk_fn,
+        semantic_llm_chunk_fn,
+    )
+
+    body = "第一章语义分段内容说明。" * 10
+    sections = [
+        Section(section_path="A章", text=body, page_no=1),
+        Section(section_path="B章", text=body, page_no=2),
+    ]
+    cfg = {"mode": "SEMANTIC", "separator_preset": "PARAGRAPH",
+           "separator": "\n\n", "chunk_size": 32, "overlap": 0,
+           "parent_size": 512}
+    half = len(body) // 2
+    reply = body[:half] + "\n" + LLM_SPLIT_MARKER + "\n" + body[half:]
+
+    def fake_chat(self, messages, **kw):
+        return {"content": reply, "finish_reason": "stop"}
+
+    monkeypatch.setattr(ModelGateway, "chat", fake_chat)
+
+    def llm_fn(secs, c):
+        return semantic_llm_chunk_fn(secs, c)
+
+    initial, fallback1 = chunk_sections_with_meta(
+        sections, cfg, semantic_fn=llm_fn)
+    assert fallback1 is None
+    assert initial and all(
+        " · 语义" in d.section_path for d in initial)
+
+    raw = semantic_llm_chunk_fn(sections, cfg)
+    layout = _build_semantic_layout_from_raw(sections, raw)
+    assert layout is not None
+    assert "text" not in layout and "content" not in layout
+    assert all("section_path" not in seg for seg in layout["segments"])
+
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("layout 复用不得调 LLM")))
+    replayed, fallback2 = chunk_sections_with_meta(
+        sections, cfg,
+        semantic_fn=lambda secs, c: semantic_layout_chunk_fn(secs, layout))
+    assert fallback2 is None
+    def sig(ds):
+        return [(d.content, d.section_path, d.page_no, d.parent is None)
+                for d in ds]
+
+    assert sig(replayed) == sig(initial)
+    assert any(" · 片段" in d.section_path for d in initial)

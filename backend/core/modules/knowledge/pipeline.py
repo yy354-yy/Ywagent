@@ -1097,12 +1097,20 @@ def _build_semantic_layout_from_raw(
             if pos >= 0:
                 end = pos + len(piece)
                 chapters[sec_idx]["offsets"].append([pos, end])
-                segments.append({
+                segment: dict[str, Any] = {
                     "chapter_index": sec_idx,
                     "source_hash": chapters[sec_idx]["source_hash"],
                     "start": pos,
                     "end": end,
-                })
+                }
+                base_path = nonempty[sec_idx].section_path or "SEMANTIC"
+                piece_no = len(chapters[sec_idx]["offsets"])
+                canonical_path = f"{base_path} · 语义{piece_no}"[:255]
+                # 仅在旧/非规范路径时保留展示路径以兼容历史快照；规范初始路径不写入，
+                # layout 结构保持 version/mode/chapters/segments 既有字段。
+                if _path and _path[:255] != canonical_path:
+                    segment["section_path"] = _path[:255]
+                segments.append(segment)
                 cursor = end
                 break
             sec_idx += 1
@@ -1132,6 +1140,8 @@ def semantic_layout_chunk_fn(
     if len(chapters) != len(nonempty):
         raise SemanticChunkFallback("semantic_layout_missing")
     out: list[dict[str, Any]] = []
+    segments = layout.get("segments")
+    segment_cursor = 0
     for idx, (sec, chapter) in enumerate(zip(nonempty, chapters)):
         text = sec.text or ""
         if not isinstance(chapter, dict):
@@ -1157,10 +1167,14 @@ def semantic_layout_chunk_fn(
             pieces.append(piece)
             last_end = end
         base_path = sec.section_path or "SEMANTIC"
-        multi = len(pieces) > 1
         for piece_idx, piece in enumerate(pieces):
-            path = (f"{base_path} · 片段{piece_idx + 1}"
-                    if multi else base_path)
+            path = f"{base_path} · 语义{piece_idx + 1}"
+            if isinstance(segments, list) and segment_cursor < len(segments):
+                seg = segments[segment_cursor]
+                if isinstance(seg, dict) and isinstance(
+                        seg.get("section_path"), str) and seg["section_path"]:
+                    path = seg["section_path"]
+            segment_cursor += 1
             out.append({
                 "content": piece,
                 "section_path": path[:255],
