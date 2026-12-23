@@ -190,6 +190,34 @@ def document_process(job_id: int) -> str:
     claimed = _claim()
     if claimed is None:
         return "SKIPPED"
+    payload = claimed.payload_json or {}
+    doc_version_id = int((payload or {}).get("doc_version_id") or 0)
+
+    def _payload_int(key: str) -> int | None:
+        value = (payload or {}).get(key)
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed > 0 else None
+
+    run_id = _payload_int("run_id")
+    pipeline_id = _payload_int("pipeline_id")
+    replan = bool((payload or {}).get("replan"))
+
+    def _mark_run_canceled(reason: str) -> None:
+        if run_id is None:
+            return
+        try:
+            from backend.core.modules.knowledge.pipeline import mark_pipeline_run_canceled
+
+            mark_pipeline_run_canceled(run_id, doc_version_id, reason)
+        except Exception as exc:  # noqa: BLE001 — 运行留痕失败不改变任务取消结果
+            logger.warning("document.process mark run canceled failed run=%s: %s",
+                           run_id, exc)
+
     if claimed.cancel_requested:
         # 领取即认取消（点在"待执行/重试中"的取消已直接 CANCELED；这里覆盖
         # lease_recover 回收回来的 cancel_requested 残留，避免白跑一遍管道）
@@ -197,14 +225,14 @@ def document_process(job_id: int) -> str:
             _transition(CANCELED)
         except Exception:  # noqa: BLE001 — 已被他人收敛（revision 冲突）视为完成
             logger.info("document.process job=%s already canceled elsewhere", job_id)
+        _mark_run_canceled("任务领取前已取消")
         return "CANCELED"
-    doc_version_id = int((claimed.payload_json or {}).get("doc_version_id") or 0)
-    payload = claimed.payload_json or {}
     from time import perf_counter
 
     started = perf_counter()
-    logger.info("document.process start job=%s doc_version=%s mode=%s attempt=%s",
-                job_id, doc_version_id, payload.get("mode") or "full", claimed.attempts)
+    logger.info("document.process start job=%s doc_version=%s mode=%s attempt=%s run=%s",
+                job_id, doc_version_id, payload.get("mode") or "full",
+                claimed.attempts, run_id)
     keeper = _LeaseKeeper(job_id, int(claimed.execution_token)).start()
     try:
         if payload.get("mode") == "vectors":
@@ -212,14 +240,28 @@ def document_process(job_id: int) -> str:
 
             final = reindex_vectors(
                 doc_version_id,
-                rebuild_collection=payload.get("rebuild_collection"))
+                rebuild_collection=payload.get("rebuild_collection"),
+                run_id=run_id)
         else:
             final = process_document(
                 doc_version_id,
-                rebuild_collection=payload.get("rebuild_collection"))
+                rebuild_collection=payload.get("rebuild_collection"),
+                run_id=run_id, pipeline_id=pipeline_id, replan=replan)
     except Exception as exc:  # noqa: BLE001 — 管道异常 → job FAILED（retryable）
         logger.error("document.process failed job=%s: %s", job_id, exc)
         reason = f"{type(exc).__name__}: {exc}"[:500]
+        if run_id is not None:
+            try:
+                from backend.core.modules.knowledge.pipeline import (
+                    mark_pipeline_run_failed,
+                )
+
+                mark_pipeline_run_failed(
+                    run_id, doc_version_id, "KB-1001",
+                    f"worker exception: {type(exc).__name__}: {exc}"[:500])
+            except Exception as mark_exc:  # noqa: BLE001
+                logger.warning("document.process mark run failed error run=%s: %s",
+                               run_id, mark_exc)
 
         @transactional()
         def _fail():
@@ -233,6 +275,16 @@ def document_process(job_id: int) -> str:
     finally:
         keeper.stop()
     if final == "FAILED":
+        if run_id is not None:
+            try:
+                from backend.core.modules.knowledge.pipeline import mark_pipeline_run_failed
+
+                mark_pipeline_run_failed(
+                    run_id, doc_version_id, "KB-1001", "document pipeline FAILED")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("document.process mark run failed error run=%s: %s",
+                               run_id, exc)
+
         @transactional()
         def _fail2():
             from backend.shared.persistence.base import current_session
@@ -250,6 +302,7 @@ def document_process(job_id: int) -> str:
     if _cancel_requested(job_id):
         try:
             _transition(CANCELED)
+            _mark_run_canceled("任务执行收尾时检测到取消")
             logger.info("document.process end job=%s final=CANCELED(gil) elapsed=%.1fs",
                         job_id, perf_counter() - started)
             return "CANCELED"

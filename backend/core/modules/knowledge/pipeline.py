@@ -15,6 +15,7 @@ PUBLISHED / FAILED（KB-1001 记 error_summary，可从 process_step 重跑）�
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -1380,11 +1381,16 @@ def process_document(
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     collection: str | None = None,
     rebuild_collection: str | None = None,
+    run_id: int | None = None,
+    pipeline_id: int | None = None,
+    replan: bool = False,
 ) -> str:
-    """单版本全管道（parse→chunk→embed→index→publish）；返回终态状态串。
+    """单版本全管道（parse→clean→[plan]→chunk→embed→index→publish）；返回终态状态串。
 
     - embed_fn/collection 可注入（测试用确定性 TestEmbeddingPort）；缺省走
       ModelGateway EMBEDDING 路由。
+    - run_id/pipeline_id/replan：流水线文档携带运行记录与可选强制重新规划；
+      缺省（None/False）完全保持原有人工上传处理语义。
     - 各阶段短事务推进状态（04 §8）；Milvus/embed 为阶段间阶段外 IO。
     - 全程留痕：start/stage/end 各一行日志（stage 由 `_stage` 打），
       便于现场定位「卡在哪一步」。
@@ -1392,12 +1398,13 @@ def process_document(
     from time import perf_counter
 
     started = perf_counter()
-    logger.info("knowledge.process start doc_version=%s rebuild_collection=%s",
-                doc_version_id, rebuild_collection)
+    logger.info("knowledge.process start doc_version=%s rebuild_collection=%s run_id=%s",
+                doc_version_id, rebuild_collection, run_id)
     try:
         final = _process_document(
             doc_version_id, embed_fn=embed_fn, collection=collection,
-            rebuild_collection=rebuild_collection)
+            rebuild_collection=rebuild_collection, run_id=run_id,
+            pipeline_id=pipeline_id, replan=replan)
     except Exception:
         logger.exception("knowledge.process error doc_version=%s elapsed=%.1fs",
                          doc_version_id, perf_counter() - started)
@@ -1412,10 +1419,17 @@ def _process_document(
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     collection: str | None = None,
     rebuild_collection: str | None = None,
+    run_id: int | None = None,
+    pipeline_id: int | None = None,
+    replan: bool = False,
 ) -> str:
     """`process_document` 的实现体（保持原有阶段顺序与终态语义）。"""
     if not _stage(doc_version_id, "PARSE", "PARSING"):
+        if run_id is not None:
+            _finish_run_noop(run_id, doc_version_id)
         return "PUBLISHED"
+    if run_id is not None:
+        _run_stage(run_id, "PARSE")
     meta = _load_for_parse(doc_version_id)  # (doc_id, doc_type, minio_key)
 
     # ---- parse + 清洗（按上传时选定的策略） ----
@@ -1430,6 +1444,8 @@ def _process_document(
             ocr_cfg = ocr_request_from_steps(clean_cfg.get("steps"))
         filename = "document.pdf" if meta[1] == "PDF" else "image.png"
         sections = parse_document(meta[1], raw, ocr=ocr_cfg, filename=filename)
+        if run_id is not None:
+            _run_stage(run_id, "CLEAN")
         raw_chars = sum(len(sec.text or "") for sec in sections)
         clean_trace: list[str] = []
         if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
@@ -1453,28 +1469,47 @@ def _process_document(
                            clean_cfg=clean_cfg, warnings=clean_warnings,
                            trace=clean_trace)
     except ApiError as exc:
-        _mark_failed(doc_version_id, "PARSE", exc.code, str(exc.details or exc.message))
+        _mark_failed(doc_version_id, "PARSE", exc.code,
+                     str(exc.details or exc.message), run_id=run_id)
         return "FAILED"
     except Exception as exc:  # noqa: BLE001 — 对象存储缺失/不可达等 → FAILED 可重跑 PARSE
-        _mark_failed(doc_version_id, "PARSE", ERR_PARSE_FAILED, str(exc)[:500])
+        _mark_failed(doc_version_id, "PARSE", ERR_PARSE_FAILED, str(exc)[:500],
+                     run_id=run_id)
         return "FAILED"
     logger.info("knowledge.parse done doc_version=%s sections=%s raw_chars=%s clean_chars=%s",
                 doc_version_id, len(sections), raw_chars,
                 sum(len(sec.text or "") for sec in sections))
+
+    # ---- pipeline plan（仅流水线运行；失败回退，不阻断文档入库） ----
+    decision: dict[str, Any] | None = None
+    chunk_config: dict[str, Any] | None = None
+    if run_id is not None or pipeline_id is not None:
+        chunk_config, decision = _resolve_pipeline_decision(
+            doc_version_id, doc_id=meta[0], doc_type=meta[1], sections=sections,
+            run_id=run_id, pipeline_id=pipeline_id, replan=replan)
     _stage(doc_version_id, "CHUNK", "CHUNKING")
+    if run_id is not None:
+        _run_stage(run_id, "CHUNK")
 
     # ---- chunk ----
     try:
-        drafts = chunk_sections(sections, _load_chunk_config(doc_version_id))
+        drafts = chunk_sections(
+            sections,
+            chunk_config if chunk_config is not None
+            else _load_chunk_config(doc_version_id))
         _write_chunks(doc_version_id, drafts)
     except ApiError as exc:
-        _mark_failed(doc_version_id, "CHUNK", exc.code, str(exc.details or exc.message))
+        _mark_failed(doc_version_id, "CHUNK", exc.code,
+                     str(exc.details or exc.message), run_id=run_id)
         return "FAILED"
     except Exception as exc:  # noqa: BLE001
-        _mark_failed(doc_version_id, "CHUNK", ERR_PARSE_FAILED, str(exc)[:500])
+        _mark_failed(doc_version_id, "CHUNK", ERR_PARSE_FAILED, str(exc)[:500],
+                     run_id=run_id)
         return "FAILED"
     logger.info("knowledge.chunk done doc_version=%s chunks=%s", doc_version_id, len(drafts))
     _stage(doc_version_id, "INDEX", "INDEXING")
+    if run_id is not None:
+        _run_stage(run_id, "INDEX")
 
     # ---- embed（未配置 → 停 INDEXING 前置，标 KN-1001 等待配置） ----
     try:
@@ -1492,12 +1527,15 @@ def _process_document(
                     doc_version_id, len(vectors))
     except ApiError as exc:
         if exc.code == ERR_EMBED_NOT_CONFIGURED:
-            _mark_awaiting_config(doc_version_id, str(exc.details or exc.message))
+            _mark_awaiting_config(doc_version_id,
+                                  str(exc.details or exc.message), run_id=run_id)
             return "INDEXING"
-        _mark_failed(doc_version_id, "INDEX", exc.code, str(exc.details or exc.message))
+        _mark_failed(doc_version_id, "INDEX", exc.code,
+                     str(exc.details or exc.message), run_id=run_id)
         return "FAILED"
     except Exception as exc:  # noqa: BLE001 — 网关/向量库异常可重跑 INDEX
-        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE, str(exc)[:500])
+        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE,
+                     str(exc)[:500], run_id=run_id)
         return "FAILED"
 
     # ---- 写 Milvus（阶段外 IO，失败 → FAILED 可重跑 INDEX）----
@@ -1508,12 +1546,368 @@ def _process_document(
             MilvusVectorStore(rebuild_collection).delete_by_version(doc_version_id)
         _index_vectors(collection, doc_version_id, meta[0], drafts, vectors)
     except Exception as exc:  # noqa: BLE001
-        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE, str(exc)[:500])
+        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE,
+                     str(exc)[:500], run_id=run_id)
         return "FAILED"
 
     # ---- publish（可空激活键切换；04 §8 PROCESSING→PUBLISHED 动作） ----
-    _publish(meta[0], doc_version_id, collection)
+    _publish(meta[0], doc_version_id, collection, run_id=run_id,
+             fallback=bool((decision or {}).get("fallback")),
+             decision=decision)
     return "PUBLISHED"
+
+
+# ---- 内部：流水线运行/规划（m4_0033） -------------------------------------------
+def _run_stage(run_id: int | None, stage: str) -> None:
+    """推进 knowledge_pipeline_run.stage（仅 RUNNING 运行；失败只告警不阻断文档）。"""
+    if run_id is None:
+        return
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> None:
+        from backend.shared.persistence.base import current_session
+
+        s = current_session()
+        run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+        if run is None or run.status != "RUNNING":
+            return
+        if run.stage == stage:
+            return
+        run.stage = stage
+        run.updated_at = utcnow()
+        run.updated_by = "pipeline"
+        run.revision = int(run.revision or 1) + 1
+
+    try:
+        _run()
+    except Exception as exc:  # noqa: BLE001 — 运行阶段留痕失败不得导致入库失败
+        logger.warning("knowledge.pipeline run stage update failed run=%s stage=%s: %s",
+                       run_id, stage, exc)
+
+
+def _load_run_context(run_id: int) -> dict[str, Any] | None:
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> dict[str, Any] | None:
+        from backend.shared.persistence.base import current_session
+
+        run = current_session().get(KnowledgePipelineRun, int(run_id))
+        if run is None:
+            return None
+        return {
+            "run_id": int(run.run_id),
+            "pipeline_id": int(run.pipeline_id),
+            "doc_version_id": int(run.doc_version_id),
+            "model_route_key": run.model_route_key,
+            "status": run.status,
+        }
+
+    return _run()
+
+
+def _load_pipeline_policy(pipeline_id: int) -> tuple[dict[str, Any], str | None]:
+    from backend.core.modules.knowledge.models import KnowledgePipeline
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> tuple[dict[str, Any], str | None]:
+        from backend.shared.persistence.base import current_session
+
+        row = current_session().get(KnowledgePipeline, int(pipeline_id))
+        if row is None:
+            return {}, None
+        raw = row.policy_json
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw or "{}")
+            except ValueError:
+                raw = {}
+        return (raw if isinstance(raw, dict) else {}), row.model_route_key
+
+    return _run()
+
+
+def _synthetic_fallback(
+    policy: dict[str, Any], route_key: str | None, error_text: str,
+) -> dict[str, Any]:
+    """planner 自身异常时的最后一道确定性回退快照（保证不阻断文档）。"""
+    from backend.core.modules.knowledge.planner import (
+        PLANNER_PROMPT_VERSION,
+        fallback_chunk_config,
+    )
+
+    applied = fallback_chunk_config(policy)
+    safe_error = str(error_text)[:300]
+    reason = f"LLM 规划失败，使用确定性回退配置：{safe_error}"[:1000]
+    return {
+        "prompt_version": PLANNER_PROMPT_VERSION,
+        "source": "FALLBACK",
+        "fallback": True,
+        "fallback_reason": safe_error,
+        "parse_error": None,
+        "error_code": None,
+        "error_reason": safe_error,
+        "route_key": route_key,
+        "model_name": None,
+        "provider": None,
+        "config_id": None,
+        "finish_reason": None,
+        "tokens": None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "latency_ms": 0,
+        "reason": reason,
+        "confidence": None,
+        "adjustments": [],
+        "applied_config": applied,
+        "requested_config": None,
+        "input_digest": None,
+        "input_stats": None,
+    }
+
+
+def _resolve_pipeline_decision(
+    doc_version_id: int, *, doc_id: int, doc_type: str,
+    sections: list[Section], run_id: int | None, pipeline_id: int | None,
+    replan: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """决定流水线分段配置：人工覆盖 > 复用决策快照 > LLM 规划（失败回退）。
+
+    返回 (applied_config, decision_snapshot)。非流水线文档不会被调用。
+    """
+    from backend.core.modules.knowledge.planner import (
+        PLANNER_PROMPT_VERSION,
+        normalize_pipeline_policy,
+        plan_chunk_config,
+    )
+
+    meta = _load_parse_meta(doc_version_id)
+    meta = meta if isinstance(meta, dict) else {}
+    ctx = _load_run_context(run_id) if run_id is not None else None
+    effective_run_id = int(run_id) if run_id is not None else None
+    effective_pipeline_id = (
+        ctx["pipeline_id"] if ctx is not None
+        else (int(pipeline_id) if pipeline_id is not None else None))
+    route_key = ctx.get("model_route_key") if ctx is not None else None
+    policy_raw: dict[str, Any] = {}
+    if effective_pipeline_id is not None:
+        policy_raw, pipeline_route = _load_pipeline_policy(effective_pipeline_id)
+        if route_key is None:
+            route_key = pipeline_route
+    if effective_pipeline_id is None and effective_run_id is None:
+        return None, None
+    try:
+        policy = normalize_pipeline_policy(policy_raw)
+    except ApiError:
+        policy = normalize_pipeline_policy({})
+
+    # 1) 人工覆盖：PUT chunk-config 明确调整过分段 → 优先于历史/LLM 决策
+    override = meta.get("pipeline_manual_override")
+    if not replan and isinstance(override, dict):
+        override_cfg = override.get("chunk_config")
+        if isinstance(override_cfg, dict):
+            try:
+                applied = normalize_chunk_config(override_cfg)
+            except ApiError:
+                applied = None
+            if applied is not None:
+                from backend.core.modules.knowledge.planner import (
+                    manual_chunk_decision,
+                )
+
+                decision = manual_chunk_decision(
+                    applied, prompt_version=PLANNER_PROMPT_VERSION)
+                _save_plan(doc_version_id, effective_run_id, applied, decision,
+                           model_route_key=route_key)
+                return applied, decision
+
+    # 2) 复用决策快照（重试/重建索引/改清洗策略默认不重新调用 LLM）
+    snapshot = meta.get("pipeline_decision")
+    if not replan and isinstance(snapshot, dict):
+        snapshot_cfg = snapshot.get("applied_config")
+        if isinstance(snapshot_cfg, dict):
+            try:
+                applied = normalize_chunk_config(snapshot_cfg)
+            except ApiError:
+                applied = None
+            if applied is not None:
+                decision = dict(snapshot)
+                decision["applied_config"] = applied
+                decision["fallback"] = bool(decision.get("fallback"))
+                _save_plan(doc_version_id, effective_run_id, applied, decision,
+                           model_route_key=route_key)
+                return applied, decision
+
+    # 3) LLM 规划（planner 内部对所有失败回退；此处再兜底一次）
+    _run_stage(effective_run_id, "PLAN")
+    try:
+        decision = plan_chunk_config(
+            sections, doc_type=doc_type, route_key=route_key, policy=policy,
+            run_id=effective_run_id, doc_id=doc_id,
+            doc_version_id=doc_version_id)
+        if not isinstance(decision, dict):
+            decision = _synthetic_fallback(policy, route_key, "invalid_decision_snapshot")
+        try:
+            applied = normalize_chunk_config(decision.get("applied_config") or {})
+        except ApiError as exc:
+            decision = _synthetic_fallback(
+                policy, route_key, f"invalid_applied_config:{exc.code}")
+            applied = decision["applied_config"]
+        decision["applied_config"] = applied
+        if not isinstance(decision.get("fallback"), bool):
+            decision["fallback"] = False
+    except Exception as exc:  # noqa: BLE001 — 规划意外异常也不得中断入库
+        logger.exception("knowledge.pipeline planner unexpected error doc_version=%s",
+                         doc_version_id)
+        decision = _synthetic_fallback(
+            policy, route_key, f"planner_exception:{type(exc).__name__}:{exc}"[:250])
+        applied = decision["applied_config"]
+    _save_plan(doc_version_id, effective_run_id, applied, decision,
+               model_route_key=route_key)
+    return applied, decision
+
+
+def _save_plan(
+    doc_version_id: int, run_id: int | None, chunk_config: dict[str, Any],
+    decision: dict[str, Any], *, model_route_key: str | None = None,
+) -> None:
+    """同事务保存 parse_meta_json(chunk_config + pipeline_decision) 与 run 快照。"""
+    from backend.core.modules.knowledge.models import (
+        DocumentVersion,
+        KnowledgePipelineRun,
+    )
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> None:
+        from backend.shared.persistence.base import current_session
+
+        s = current_session()
+        version = s.get(DocumentVersion, int(doc_version_id), with_for_update=True)
+        if version is None:
+            raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
+        run = None
+        if run_id is not None:
+            run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+            latest_run_id = s.execute(
+                text(
+                    "SELECT run_id FROM knowledge_pipeline_run "
+                    "WHERE doc_version_id = :v ORDER BY run_id DESC LIMIT 1"),
+                {"v": int(doc_version_id)}).scalar()
+            # 旧任务写回保护：非当前运行/已终态/非本版本直接丢弃，不覆盖新运行快照
+            if (run is None or int(run.doc_version_id) != int(doc_version_id)
+                    or latest_run_id is None or int(latest_run_id) != int(run_id)
+                    or run.status != "RUNNING"):
+                return
+        meta = dict(version.parse_meta_json or {})
+        meta["chunk_config"] = chunk_config
+        meta["pipeline_decision"] = decision
+        meta.pop("pipeline_manual_override", None)
+        if run is not None:
+            pipeline_meta = dict(meta.get("pipeline") or {})
+            pipeline_meta["run_id"] = int(run_id)
+            pipeline_meta["generation"] = int(run.generation or 1)
+            pipeline_meta["pipeline_revision"] = int(run.pipeline_revision or 1)
+            meta["pipeline"] = pipeline_meta
+        version.parse_meta_json = meta
+        if run is not None:
+            run.stage = "PLAN"
+            run.decision_json = decision
+            run.chunk_config_json = chunk_config
+            if model_route_key is not None:
+                run.model_route_key = model_route_key
+            run.error_code = None
+            run.error_summary = None
+            run.updated_at = utcnow()
+            run.updated_by = "pipeline"
+            run.revision = int(run.revision or 1) + 1
+        s.flush()
+
+    _run()
+
+
+def _finish_run_noop(run_id: int, doc_version_id: int) -> None:
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> None:
+        from backend.shared.persistence.base import current_session
+
+        s = current_session()
+        run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+        if run is None or run.status != "RUNNING":
+            return
+        if int(run.doc_version_id) != int(doc_version_id):
+            return
+        run.status = "CANCELED"
+        run.error_code = "ALREADY_PUBLISHED"
+        run.error_summary = "文档已发布，忽略流水线重跑"
+        run.finished_at = utcnow()
+        run.updated_at = utcnow()
+        run.updated_by = "pipeline"
+        run.revision = int(run.revision or 1) + 1
+
+    _run()
+
+
+def mark_pipeline_run_failed(
+    run_id: int | None, doc_version_id: int, error_code: str,
+    error_summary: str, *, stage: str | None = None,
+) -> None:
+    """Worker 兜底：流水线任务异常未被管道内部捕获时把运行置 FAILED。"""
+    if run_id is None:
+        return
+    mark_pipeline_run_terminal(
+        run_id, doc_version_id, status="FAILED", error_code=error_code,
+        error_summary=error_summary, stage=stage)
+
+
+def mark_pipeline_run_canceled(
+    run_id: int | None, doc_version_id: int, reason: str = "任务被取消",
+) -> None:
+    mark_pipeline_run_terminal(
+        run_id, doc_version_id, status="CANCELED", error_code="CANCELED",
+        error_summary=reason)
+
+
+def mark_pipeline_run_terminal(
+    run_id: int | None, doc_version_id: int, *, status: str,
+    error_code: str, error_summary: str, stage: str | None = None,
+) -> None:
+    if run_id is None:
+        return
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
+    from backend.shared.persistence.base import transactional
+
+    if status not in ("FAILED", "CANCELED"):
+        status = "FAILED"
+
+    @transactional()
+    def _run() -> None:
+        from backend.shared.persistence.base import current_session
+
+        s = current_session()
+        run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+        if run is None or int(run.doc_version_id) != int(doc_version_id):
+            return
+        if run.status != "RUNNING":
+            return
+        run.status = status
+        if stage in ("PARSE", "CLEAN", "PLAN", "CHUNK", "INDEX", "DONE"):
+            run.stage = stage
+        run.error_code = str(error_code)[:64]
+        run.error_summary = f"{error_code}: {error_summary}"[:900]
+        run.finished_at = utcnow()
+        run.updated_at = utcnow()
+        run.updated_by = "pipeline"
+        run.revision = int(run.revision or 1) + 1
+
+    _run()
 
 
 # ---- 内部：状态推进与落库（均短事务） --------------------------------------------
@@ -1735,20 +2129,27 @@ def reindex_vectors(
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     collection: str | None = None,
     rebuild_collection: str | None = None,
+    run_id: int | None = None,
 ) -> str:
     """只重建向量与 BM25 索引：复用已落库分段，不重跑解析/清洗/分段。
 
     适用场景：Milvus 集合丢失、BM25 升级、索引巡检发现行数漂移。
     重跑解析会再次调用 LLM 清洗（结果不确定），导致分段内容变化并触发
     KN-1003 chunk_layout_changed；向量修复不应有这种副作用。
+    run_id：流水线文档的向量重建运行记录（复用 parse_meta_json 决策快照）。
     """
     meta = _load_for_parse(doc_version_id)  # (doc_id, doc_type, minio_key)
     if not _stage(doc_version_id, "INDEX", "INDEXING"):
+        if run_id is not None:
+            _finish_run_noop(run_id, doc_version_id)
         return "PUBLISHED"
+    if run_id is not None:
+        _run_stage(run_id, "INDEX")
     rows = _load_chunks_for_reindex(doc_version_id)
     if not rows:
         logger.warning("knowledge.reindex no chunks doc_version=%s → FAILED", doc_version_id)
-        _mark_failed(doc_version_id, "INDEX", ERR_DOC_STATE, "no_chunks_to_reindex")
+        _mark_failed(doc_version_id, "INDEX", ERR_DOC_STATE,
+                     "no_chunks_to_reindex", run_id=run_id)
         return "FAILED"
     logger.info("knowledge.reindex start doc_version=%s chunks=%s collection=%s",
                 doc_version_id, len(rows), collection or "embed_route")
@@ -1763,12 +2164,15 @@ def reindex_vectors(
             raise RuntimeError(f"embed 返回 {len(vectors)} 向量 != {len(rows)} 段")
     except ApiError as exc:
         if exc.code == ERR_EMBED_NOT_CONFIGURED:
-            _mark_awaiting_config(doc_version_id, str(exc.details or exc.message))
+            _mark_awaiting_config(doc_version_id,
+                                  str(exc.details or exc.message), run_id=run_id)
             return "INDEXING"
-        _mark_failed(doc_version_id, "INDEX", exc.code, str(exc.details or exc.message))
+        _mark_failed(doc_version_id, "INDEX", exc.code,
+                     str(exc.details or exc.message), run_id=run_id)
         return "FAILED"
     except Exception as exc:  # noqa: BLE001
-        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE, str(exc)[:500])
+        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE,
+                     str(exc)[:500], run_id=run_id)
         return "FAILED"
 
     try:
@@ -1782,9 +2186,18 @@ def reindex_vectors(
                   for cid, seq, content in rows]
         _index_vectors(collection, doc_version_id, meta[0], drafts, vectors)
     except Exception as exc:  # noqa: BLE001
-        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE, str(exc)[:500])
+        _mark_failed(doc_version_id, "INDEX", ERR_VECTOR_UNAVAILABLE,
+                     str(exc)[:500], run_id=run_id)
         return "FAILED"
-    _publish(meta[0], doc_version_id, collection)
+    decision: dict[str, Any] | None = None
+    if run_id is not None:
+        meta_json = _load_parse_meta(doc_version_id)
+        snap = meta_json.get("pipeline_decision") if isinstance(meta_json, dict) else None
+        if isinstance(snap, dict):
+            decision = snap
+    _publish(meta[0], doc_version_id, collection, run_id=run_id,
+             fallback=bool((decision or {}).get("fallback")),
+             decision=decision)
     logger.info("knowledge.reindex done doc_version=%s chunks=%s collection=%s",
                 doc_version_id, len(rows), collection)
     return "PUBLISHED"
@@ -1839,9 +2252,17 @@ def _index_vectors(collection: str, doc_version_id: int, doc_id: int,
     _mark()
 
 
-def _publish(doc_id: int, doc_version_id: int, collection: str) -> int:
-    """PUBLISHED + 激活键切换 + 旧版本 SUPERSEDED 下架（04 §8 同事务动作）。"""
+def _publish(
+    doc_id: int, doc_version_id: int, collection: str, *,
+    run_id: int | None = None, fallback: bool = False,
+    decision: dict[str, Any] | None = None,
+) -> int:
+    """PUBLISHED + 激活键切换 + 旧版本 SUPERSEDED 下架（04 §8 同事务动作）。
+
+    流水线运行时同事务把 run 置 SUCCEEDED/FALLBACK、stage=DONE 并落决策快照。
+    """
     from backend.core.engines.task.models import Outbox
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
     from backend.shared.persistence.base import transactional
 
     @transactional()
@@ -1904,44 +2325,91 @@ def _publish(doc_id: int, doc_version_id: int, collection: str) -> int:
                  "updated_by = 'pipeline' WHERE doc_id = :d"),
             {"i": doc_version_id, "now": now, "d": doc_id},
         )
+        if run_id is not None:
+            run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+            if run is not None and int(run.doc_version_id) == int(doc_version_id):
+                if run.status == "RUNNING":
+                    run.status = "FALLBACK" if fallback else "SUCCEEDED"
+                    run.stage = "DONE"
+                    if decision is not None:
+                        run.decision_json = decision
+                    run.error_code = None
+                    run.error_summary = None
+                    run.finished_at = now
+                    run.updated_at = now
+                    run.updated_by = "pipeline"
+                    run.revision = int(run.revision or 1) + 1
         return 1 if old is not None else 0
 
     return _run()
 
 
-def _mark_failed(doc_version_id: int, step: str, code: str, detail: str) -> None:
+def _mark_failed(
+    doc_version_id: int, step: str, code: str, detail: str,
+    *, run_id: int | None = None,
+) -> None:
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
     from backend.shared.persistence.base import transactional
 
     @transactional()
     def _run() -> None:
         from backend.shared.persistence.base import current_session
 
-        current_session().execute(
+        s = current_session()
+        s.execute(
             text("UPDATE document_version SET status = 'FAILED', process_step = :p, "
                  "error_summary = :e, revision = revision + 1, updated_at = now(), "
                  "updated_by = 'pipeline' WHERE doc_version_id = :i"),
             {"p": step, "e": f"{code}: {detail}"[:900], "i": doc_version_id},
         )
+        if run_id is not None:
+            run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+            if (run is not None and run.status == "RUNNING"
+                    and int(run.doc_version_id) == int(doc_version_id)):
+                run.status = "FAILED"
+                if step in ("PARSE", "CLEAN", "PLAN", "CHUNK", "INDEX", "DONE"):
+                    run.stage = step
+                run.error_code = str(code)[:64]
+                run.error_summary = f"{code}: {detail}"[:900]
+                run.finished_at = utcnow()
+                run.updated_at = utcnow()
+                run.updated_by = "pipeline"
+                run.revision = int(run.revision or 1) + 1
 
     _run()
     logger.warning("knowledge.pipeline FAILED step=%s code=%s doc_version=%s detail=%s",
                    step, code, doc_version_id, str(detail)[:200])
 
 
-def _mark_awaiting_config(doc_version_id: int, message: str) -> None:
+def _mark_awaiting_config(
+    doc_version_id: int, message: str, *, run_id: int | None = None,
+) -> None:
     """KN-1001：停 INDEXING 前置等待配置（process_step=INDEX，重试续跑）。"""
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
     from backend.shared.persistence.base import transactional
 
     @transactional()
     def _run() -> None:
         from backend.shared.persistence.base import current_session
 
-        current_session().execute(
+        s = current_session()
+        summary = f"{ERR_EMBED_NOT_CONFIGURED}: {message}"[:900]
+        s.execute(
             text("UPDATE document_version SET status = 'INDEXING', process_step = 'INDEX', "
                  "error_summary = :e, revision = revision + 1, updated_at = now(), "
                  "updated_by = 'pipeline' WHERE doc_version_id = :i"),
-            {"e": f"{ERR_EMBED_NOT_CONFIGURED}: {message}"[:900], "i": doc_version_id},
+            {"e": summary, "i": doc_version_id},
         )
+        if run_id is not None:
+            run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+            if (run is not None and run.status == "RUNNING"
+                    and int(run.doc_version_id) == int(doc_version_id)):
+                run.stage = "INDEX"
+                run.error_code = ERR_EMBED_NOT_CONFIGURED
+                run.error_summary = summary
+                run.updated_at = utcnow()
+                run.updated_by = "pipeline"
+                run.revision = int(run.revision or 1) + 1
 
     _run()
 

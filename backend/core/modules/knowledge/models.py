@@ -167,6 +167,58 @@ class KnowledgeSetMember(KnowledgeBase):
     updated_by: Mapped[str] = mapped_column(default="system")
 
 
+class KnowledgePipeline(KnowledgeBase):
+    """knowledge_pipeline（m4_0033；知识流水线配置）。"""
+
+    __tablename__ = "knowledge_pipeline"
+
+    pipeline_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    description: Mapped[str | None] = mapped_column(String(512))
+    model_route_key: Mapped[str | None] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    policy_json: Mapped[dict | None] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")
+
+
+class KnowledgePipelineRun(KnowledgeBase):
+    """knowledge_pipeline_run（m4_0033；流水线运行记录 + 决策快照）。"""
+
+    __tablename__ = "knowledge_pipeline_run"
+
+    run_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(26), unique=True)
+    pipeline_id: Mapped[int] = mapped_column(BigInteger)
+    pipeline_revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    document_id: Mapped[int] = mapped_column(BigInteger)
+    doc_version_id: Mapped[int] = mapped_column(BigInteger)
+    job_id: Mapped[int | None] = mapped_column(BigInteger)
+    parent_run_id: Mapped[int | None] = mapped_column(BigInteger)
+    generation: Mapped[int] = mapped_column(BigInteger, default=1)
+    trigger: Mapped[str] = mapped_column(String(16), default="UPLOAD")
+    status: Mapped[str] = mapped_column(String(16), default="RUNNING")
+    stage: Mapped[str] = mapped_column(String(16), default="UPLOAD")
+    model_route_key: Mapped[str | None] = mapped_column(String(64))
+    decision_json: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    chunk_config_json: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_summary: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column()
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(default="system")
+
+
 class KnowledgeCleanStrategy(KnowledgeBase):
     """knowledge_clean_strategy（M4-39；可维护的文档清洗 / 语义分段策略）。
 

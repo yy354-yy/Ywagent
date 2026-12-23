@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from backend.shared.common.errors import ApiError
@@ -189,6 +189,159 @@ def _parse_config(raw: str, field: str) -> dict | None:
     return value
 
 
+_PIPELINE_CREATE_FIELDS = {
+    "name", "description", "model_route_key", "enabled", "status",
+    "is_default", "policy", "policy_json",
+}
+_PIPELINE_UPDATE_FIELDS = _PIPELINE_CREATE_FIELDS | {"expected_revision"}
+_PIPELINE_BODY_ALIASES = {
+    "modelRouteKey": "model_route_key",
+    "isDefault": "is_default",
+    "expectedRevision": "expected_revision",
+    "policyJson": "policy_json",
+}
+
+
+def _normalize_pipeline_body(data: dict) -> dict:
+    """请求兼容 camelCase 顶层字段（前端已提交的接口形态）。"""
+    out: dict = {}
+    for key, value in data.items():
+        mapped = _PIPELINE_BODY_ALIASES.get(key, key)
+        if mapped in out:
+            raise ApiError("COMMON-0422", details={
+                "field": mapped, "reason": "duplicate_field"})
+        out[mapped] = value
+    return out
+
+
+def _parse_form_positive_int(raw: str, field: str) -> int | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise ApiError("COMMON-0422", details={
+            "field": field, "reason": "must_be_positive_integer"})
+    return int(text)
+
+
+def _parse_query_positive_int(raw: str | None, field: str) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise ApiError("COMMON-0422", details={
+            "field": field, "reason": "must_be_positive_integer"})
+    return int(text)
+
+
+def _parse_path_positive_int(raw: str, field: str) -> int:
+    text = str(raw).strip()
+    if not text.isdigit() or int(text) < 1:
+        raise ApiError("COMMON-0422", details={
+            "field": field, "reason": "must_be_positive_integer"})
+    return int(text)
+
+
+def _parse_query_bool(raw: str | None, field: str) -> bool | None:
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if text in ("true", "1"):
+        return True
+    if text in ("false", "0"):
+        return False
+    raise ApiError("COMMON-0422", details={
+        "field": field, "reason": "must_be_bool"})
+
+
+def _validate_expected_revision(value: object, field: str = "expected_revision") -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ApiError("COMMON-0422", details={
+            "field": field, "reason": "must_be_positive_integer"})
+    return int(value)
+
+
+async def _read_json_object(
+    request: Request, *, required: bool = True,
+) -> dict:
+    raw = await request.body()
+    if not raw or not raw.strip():
+        if required:
+            raise ApiError("COMMON-0422", details={
+                "field": "body", "reason": "required"})
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise ApiError("COMMON-0422", details={
+            "field": "body", "reason": "invalid_json"}) from None
+    if not isinstance(data, dict):
+        raise ApiError("COMMON-0422", details={
+            "field": "body", "reason": "must_be_object"})
+    return data
+
+
+def _validate_pipeline_payload(
+    data: dict, *, fields: set[str], require_name: bool = False,
+) -> dict:
+    unknown = sorted(set(data) - fields)
+    if unknown:
+        raise ApiError("COMMON-0422", details={
+            "field": unknown[0], "reason": "unknown_field"})
+    if require_name and "name" not in data:
+        raise ApiError("COMMON-0422", details={
+            "field": "name", "reason": "required"})
+    if "name" in data:
+        if not isinstance(data["name"], str):
+            raise ApiError("COMMON-0422", details={
+                "field": "name", "reason": "must_be_string"})
+        if not data["name"].strip():
+            raise ApiError("COMMON-0422", details={
+                "field": "name", "reason": "required"})
+        if len(data["name"].strip()) > 128:
+            raise ApiError("COMMON-0422", details={
+                "field": "name", "reason": "too_long", "max": 128})
+    if "description" in data:
+        if data["description"] is not None and not isinstance(data["description"], str):
+            raise ApiError("COMMON-0422", details={
+                "field": "description", "reason": "must_be_string_or_null"})
+        if isinstance(data["description"], str) and len(data["description"].strip()) > 512:
+            raise ApiError("COMMON-0422", details={
+                "field": "description", "reason": "too_long", "max": 512})
+    if "model_route_key" in data:
+        if data["model_route_key"] is not None and not isinstance(data["model_route_key"], str):
+            raise ApiError("COMMON-0422", details={
+                "field": "model_route_key", "reason": "must_be_string_or_null"})
+        if isinstance(data["model_route_key"], str) and len(data["model_route_key"].strip()) > 64:
+            raise ApiError("COMMON-0422", details={
+                "field": "model_route_key", "reason": "too_long", "max": 64})
+    if "enabled" in data and not isinstance(data["enabled"], bool):
+        raise ApiError("COMMON-0422", details={
+            "field": "enabled", "reason": "must_be_bool"})
+    if "is_default" in data and not isinstance(data["is_default"], bool):
+        raise ApiError("COMMON-0422", details={
+            "field": "is_default", "reason": "must_be_bool"})
+    if "status" in data and data["status"] is not None and not isinstance(data["status"], str):
+        raise ApiError("COMMON-0422", details={
+            "field": "status", "reason": "must_be_string"})
+    for key in ("policy", "policy_json"):
+        if key in data and data[key] is not None and not isinstance(data[key], dict):
+            raise ApiError("COMMON-0422", details={
+                "field": key, "reason": "must_be_object"})
+    if ("policy" in data and "policy_json" in data
+            and data["policy"] is not None and data["policy_json"] is not None
+            and data["policy"] != data["policy_json"]):
+        raise ApiError("COMMON-0422", details={
+            "field": "policy", "reason": "conflict_with_policy_json"})
+    return data
+
+
 @router.post("/documents/preview")
 def preview_upload(file: UploadFile = File(...), chunk_config: str = Form(default=""),
                    clean_config: str = Form(default=""),
@@ -213,6 +366,7 @@ def upload_document(
     knowledge_set_ids: str = Form(default=""),   # 逗号分隔
     chunk_config: str = Form(default=""),       # JSON 字符串；空 = 默认父子分段
     clean_config: str = Form(default=""),       # JSON；空 = 默认标准清洗
+    pipeline_id: str = Form(default=""),        # 可选知识流水线 id；空 = 人工上传
     user: AuthContext = Depends(require_permission("knowledge:manage")),
 ) -> dict:
     """multipart 上传：文件入 MinIO 原件桶 + 建 UPLOADED 版本 → q.document 管道。"""
@@ -224,6 +378,7 @@ def upload_document(
     ks_ids = _parse_ks_ids(knowledge_set_ids)
     parsed_config = _parse_config(chunk_config, "chunk_config")
     parsed_clean = _parse_config(clean_config, "clean_config")
+    parsed_pipeline_id = _parse_form_positive_int(pipeline_id, "pipeline_id")
 
     @transactional()
     def _run() -> dict:
@@ -233,8 +388,252 @@ def upload_document(
             current_session(), filename=file.filename or "upload.md", data=data,
             title=title, owner_org=owner_org, knowledge_set_ids=ks_ids,
             created_by=user.username or "api", chunk_config=parsed_config,
-            clean_config=parsed_clean,
+            clean_config=parsed_clean, pipeline_id=parsed_pipeline_id,
+            user_id=user.user_id,
         )
+
+    return {"data": _run()}
+
+
+# ---- 知识流水线（m4_0033） ---------------------------------------------------
+@router.get("/pipelines/options")
+def pipeline_options(
+    user: AuthContext = Depends(require_permission("knowledge:manage", "knowledge:read")),
+) -> dict:
+    """流水线编辑器选项：可用 CHAT 路由、默认/回退配置、策略边界与枚举。"""
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().pipeline_options(current_session())
+
+    return {"data": _run()}
+
+
+@router.get("/pipelines")
+def list_pipelines(
+    user: AuthContext = Depends(require_permission("knowledge:manage", "knowledge:read")),
+) -> dict:
+    @transactional()
+    def _run() -> list[dict]:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_pipelines(current_session())
+
+    return {"data": _run()}
+
+
+@router.post("/pipelines")
+async def create_pipeline(
+    request: Request,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """新建知识流水线（严格校验：未知字段/类型错误/非对象 → COMMON-0422）。"""
+    body = await _read_json_object(request, required=True)
+    payload = _validate_pipeline_payload(
+        _normalize_pipeline_body(body), fields=_PIPELINE_CREATE_FIELDS,
+        require_name=True)
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().create_pipeline(
+            current_session(), created_by=user.username or "api", **payload)
+
+    return {"data": _run()}
+
+
+@router.get("/pipelines/runs")
+def list_pipeline_runs(
+    pipeline_id: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
+    doc_version_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    stage: str | None = Query(default=None),
+    page: str | None = Query(default=None),
+    page_size: str | None = Query(default=None),
+    user: AuthContext = Depends(require_permission("knowledge:manage", "knowledge:read")),
+) -> dict:
+    """流水线运行记录（按文档/版本/流水线/状态/阶段过滤，分页）。"""
+    parsed_pipeline_id = _parse_query_positive_int(pipeline_id, "pipeline_id")
+    parsed_document_id = _parse_query_positive_int(document_id, "document_id")
+    parsed_doc_version_id = _parse_query_positive_int(doc_version_id, "doc_version_id")
+    parsed_page = _parse_query_positive_int(page, "page") or 1
+    parsed_page_size = _parse_query_positive_int(page_size, "page_size") or 20
+    if parsed_page_size > 200:
+        raise ApiError("COMMON-0422", details={
+            "field": "page_size", "reason": "above_max", "max": 200})
+    from backend.core.modules.knowledge.service import (
+        PIPELINE_RUN_STAGES,
+        PIPELINE_RUN_STATUSES,
+    )
+
+    parsed_status = None
+    if status is not None and str(status).strip():
+        parsed_status = str(status).strip().upper()
+        if parsed_status not in PIPELINE_RUN_STATUSES:
+            raise ApiError("COMMON-0422", details={
+                "field": "status", "allowed": list(PIPELINE_RUN_STATUSES)})
+    parsed_stage = None
+    if stage is not None and str(stage).strip():
+        parsed_stage = str(stage).strip().upper()
+        if parsed_stage not in PIPELINE_RUN_STAGES:
+            raise ApiError("COMMON-0422", details={
+                "field": "stage", "allowed": list(PIPELINE_RUN_STAGES)})
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().list_pipeline_runs(
+            current_session(), pipeline_id=parsed_pipeline_id,
+            document_id=parsed_document_id, doc_version_id=parsed_doc_version_id,
+            status=parsed_status, stage=parsed_stage,
+            page=parsed_page, page_size=parsed_page_size,
+            reader_id=user.user_id,
+            reader_username=user.username or "api",
+        )
+
+    data = _run()
+    return {"data": data["items"], "page": data["page"],
+            "page_size": data["page_size"], "total": data["total"]}
+
+
+@router.get("/pipelines/runs/{run_id}")
+def get_pipeline_run(
+    run_id: str,
+    user: AuthContext = Depends(require_permission("knowledge:manage", "knowledge:read")),
+) -> dict:
+    parsed_run_id = _parse_path_positive_int(run_id, "run_id")
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().get_pipeline_run(
+            current_session(), parsed_run_id,
+            reader_id=user.user_id,
+            reader_username=user.username or "api",
+        )
+
+    return {"data": _run()}
+
+
+@router.post("/pipelines/runs/{run_id}/retry")
+def retry_pipeline_run(
+    run_id: str,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    parsed_run_id = _parse_path_positive_int(run_id, "run_id")
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        session = current_session()
+        # 对象级可见性：不可见运行按不存在处理（404），不泄露存在性
+        _svc().get_pipeline_run(
+            session, parsed_run_id, reader_id=user.user_id,
+            reader_username=user.username or "api")
+        return _svc().retry_pipeline_run(
+            session, parsed_run_id, created_by=user.username or "api")
+
+    return {"data": _run()}
+
+
+@router.post("/pipelines/runs/{run_id}/replan")
+def replan_pipeline_run(
+    run_id: str,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    parsed_run_id = _parse_path_positive_int(run_id, "run_id")
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        session = current_session()
+        _svc().get_pipeline_run(
+            session, parsed_run_id, reader_id=user.user_id,
+            reader_username=user.username or "api")
+        return _svc().replan_pipeline_run(
+            session, parsed_run_id, created_by=user.username or "api")
+
+    return {"data": _run()}
+
+
+@router.get("/pipelines/{pipeline_id}")
+def get_pipeline(
+    pipeline_id: str,
+    user: AuthContext = Depends(require_permission("knowledge:manage", "knowledge:read")),
+) -> dict:
+    parsed_pipeline_id = _parse_path_positive_int(pipeline_id, "pipeline_id")
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().get_pipeline(current_session(), parsed_pipeline_id)
+
+    return {"data": _run()}
+
+
+@router.put("/pipelines/{pipeline_id}")
+async def update_pipeline(
+    pipeline_id: str,
+    request: Request,
+    expected_revision: str | None = Query(default=None),
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """更新知识流水线（部分字段生效；expected_revision CAS 冲突 → COMMON-1409）。"""
+    parsed_pipeline_id = _parse_path_positive_int(pipeline_id, "pipeline_id")
+    body = await _read_json_object(request, required=True)
+    payload = _validate_pipeline_payload(
+        _normalize_pipeline_body(body), fields=_PIPELINE_UPDATE_FIELDS)
+    body_revision = _validate_expected_revision(payload.pop("expected_revision", None))
+    query_revision = _validate_expected_revision(
+        _parse_query_positive_int(expected_revision, "expected_revision"))
+    if (body_revision is not None and query_revision is not None
+            and body_revision != query_revision):
+        raise ApiError("COMMON-0422", details={
+            "field": "expected_revision",
+            "reason": "conflict_between_query_and_body"})
+    revision = body_revision if body_revision is not None else query_revision
+    if revision is None:
+        raise ApiError("COMMON-0422", details={
+            "field": "expected_revision", "reason": "required"})
+    if not payload:
+        raise ApiError("COMMON-0422", details={
+            "field": "pipeline", "reason": "empty"})
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().update_pipeline(
+            current_session(), parsed_pipeline_id, patch=payload,
+            expected_revision=revision, updated_by=user.username or "api")
+
+    return {"data": _run()}
+
+
+@router.delete("/pipelines/{pipeline_id}")
+def delete_pipeline(
+    pipeline_id: str,
+    user: AuthContext = Depends(require_permission("knowledge:manage")),
+) -> dict:
+    """删除非默认且未被任何运行引用的知识流水线（无物理外键，服务层保护）。"""
+    parsed_pipeline_id = _parse_path_positive_int(pipeline_id, "pipeline_id")
+
+    @transactional()
+    def _run() -> dict:
+        from backend.shared.persistence.base import current_session
+
+        return _svc().delete_pipeline(
+            current_session(), parsed_pipeline_id,
+            deleted_by=user.username or "api")
 
     return {"data": _run()}
 
@@ -599,18 +998,41 @@ def list_documents(
 
 
 @router.post("/documents/{doc_id}/reprocess")
-def reprocess_document(
+async def reprocess_document(
     doc_id: int,
+    request: Request,
+    replan: str | None = Query(default=None),
     user: AuthContext = Depends(require_permission("knowledge:manage")),
 ) -> dict:
-    """失败/等待配置（KN-1001 停 INDEXING）重试：重新入队从 process_step 续跑。"""
+    """失败/等待配置（KN-1001 停 INDEXING）重试：重新入队从 process_step 续跑。
+
+    流水线文档默认复用 parse_meta_json 中的决策快照；可用查询参数
+    `replan=true` 或 JSON 体 {"replan": true} 强制清空分段并重新 LLM 规划。
+    """
+    body = await _read_json_object(request, required=False)
+    unknown = sorted(set(body) - {"replan"})
+    if unknown:
+        raise ApiError("COMMON-0422", details={
+            "field": unknown[0], "reason": "unknown_field"})
+    body_replan = body.get("replan")
+    if "replan" in body and not isinstance(body_replan, bool):
+        raise ApiError("COMMON-0422", details={
+            "field": "replan", "reason": "must_be_bool"})
+    query_replan = _parse_query_bool(replan, "replan")
+    if (body_replan is not None and query_replan is not None
+            and body_replan != query_replan):
+        raise ApiError("COMMON-0422", details={
+            "field": "replan", "reason": "conflict_between_query_and_body"})
+    do_replan = bool(body_replan if body_replan is not None
+                     else (query_replan if query_replan is not None else False))
 
     @transactional()
     def _run() -> dict:
         from backend.shared.persistence.base import current_session
 
         return _svc().reprocess(current_session(), doc_id,
-                                     created_by=user.username or "api")
+                                created_by=user.username or "api",
+                                replan=do_replan)
 
     return {"data": _run()}
 
