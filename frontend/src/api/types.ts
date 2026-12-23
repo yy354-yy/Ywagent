@@ -1421,6 +1421,144 @@ export interface FreeQueryPolicySaveBody {
   expected_revision: number
 }
 
+/* ---------- 知识流水线（knowledge pipeline）：模板 / 选项 / 运行与决策 ---------- */
+export interface PipelineModelRouteOptionDto {
+  routeKey: string | null
+  label: string
+  modelName?: string | null
+  provider?: string | null
+}
+
+export interface PipelineBoundsDto {
+  chunkSizeMin: number
+  chunkSizeMax: number
+  overlapMaxRatio: number
+  parentSizeMin: number
+  parentSizeMax: number
+  separatorMaxLength: number
+}
+
+export interface PipelinePolicyDto {
+  defaultMode: string
+  defaultSeparatorPreset: string
+  defaultSeparator: string
+  defaultChunkSize: number
+  defaultOverlap: number
+  defaultParentSize: number
+  llmFailurePolicy: string
+  bounds: PipelineBoundsDto
+  [key: string]: unknown
+}
+
+export interface PipelineDto {
+  pipelineId: number
+  publicId?: string
+  name: string
+  description?: string | null
+  modelRouteKey?: string | null
+  enabled: boolean
+  /** 默认模板：只上传文档（不传 pipeline_id）且无显式配置时自动使用 */
+  isDefault?: boolean
+  status?: string
+  policy?: PipelinePolicyDto | Record<string, unknown> | null
+  policyJson?: PipelinePolicyDto | Record<string, unknown> | null
+  revision: number
+  createdAt?: string | null
+  createdBy?: string | null
+  updatedAt?: string | null
+  updatedBy?: string | null
+}
+
+export interface PipelineSaveBody {
+  name: string
+  description: string | null
+  modelRouteKey: string | null
+  enabled: boolean
+  isDefault?: boolean
+  policy: PipelinePolicyDto
+  expectedRevision?: number
+}
+
+export interface PipelineFailurePolicyOptionDto {
+  value: string
+  label: string
+  desc?: string | null
+}
+
+export interface PipelineOptionsDto {
+  modelRoutes?: PipelineModelRouteOptionDto[]
+  defaults?: Partial<PipelinePolicyDto> | null
+  bounds?: Partial<PipelineBoundsDto> | null
+  limits?: Partial<PipelineBoundsDto> | null
+  failurePolicies?: PipelineFailurePolicyOptionDto[] | null
+  llmFailurePolicies?: PipelineFailurePolicyOptionDto[] | null
+  modes?: { value: string; label: string; description?: string | null }[] | null
+  separatorPresets?: { value: string; label: string; separator?: string | null }[] | null
+  [key: string]: unknown
+}
+
+export interface PipelineAppliedConfigDto {
+  mode: string
+  separatorPreset: string
+  separator: string
+  chunkSize: number
+  overlap: number
+  parentSize: number
+}
+
+export interface PipelineDecisionDto {
+  fallback?: boolean
+  fallbackReason?: string | null
+  modelRouteKey?: string | null
+  modelName?: string | null
+  model?: string | null
+  provider?: string | null
+  configId?: number | null
+  mode?: string
+  separatorPreset?: string
+  separator?: string
+  chunkSize?: number
+  overlap?: number
+  parentSize?: number
+  reason?: string | null
+  confidence?: number | null
+  adjustments?: string[] | null
+  tokens?: number | null
+  promptTokens?: number | null
+  completionTokens?: number | null
+  latencyMs?: number | null
+  appliedConfig?: Partial<PipelineAppliedConfigDto> | null
+  evidence?: unknown
+  promptVersion?: string | null
+  [key: string]: unknown
+}
+
+export interface PipelineRunDto {
+  runId: number
+  publicId?: string
+  pipelineId: number
+  pipelineName?: string | null
+  documentId: number
+  docVersionId: number
+  jobId?: number | null
+  status: string
+  stage: string
+  modelRouteKey?: string | null
+  decision?: PipelineDecisionDto | Record<string, unknown> | null
+  decisionJson?: PipelineDecisionDto | Record<string, unknown> | string | null
+  errorCode?: string | null
+  errorSummary?: string | null
+  startedAt?: string | null
+  finishedAt?: string | null
+  revision?: number
+  docTitle?: string | null
+  documentTitle?: string | null
+  filename?: string | null
+  createdAt?: string | null
+  updatedAt?: string | null
+  [key: string]: unknown
+}
+
 export interface ToolSetDto {
   tool_set_id: number
   public_id: string

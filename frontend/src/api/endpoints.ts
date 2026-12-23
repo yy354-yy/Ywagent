@@ -50,6 +50,10 @@ import type {
   KnowledgeCategoryDto,
   KnowledgeSetMemberDto,
   KnowledgeSetPolicyFieldDto,
+  PipelineDto,
+  PipelineOptionsDto,
+  PipelineRunDto,
+  PipelineSaveBody,
   ModelUsageDto,
   ServiceAuthCatalogDto,
   ServiceAuthDetailDto,
@@ -556,8 +560,10 @@ export function uploadKnowledgeDocument(
     knowledgeSetIds?: number[]
     chunkConfig?: ChunkConfigDto
     cleanConfig?: CleanConfigDto
+    /** 知识流水线模板 id；提供时走自动流水线（不暴露手动分段参数） */
+    pipelineId?: number
   },
-): Promise<{ docId: number; docPublicId: string; docVersionId: number; status: string }> {
+): Promise<{ docId: number; docPublicId: string; docVersionId: number; status: string; runId?: number; pipelineId?: number }> {
   const form = new FormData()
   form.append('file', file)
   if (body.title) form.append('title', body.title)
@@ -565,6 +571,7 @@ export function uploadKnowledgeDocument(
   if (body.knowledgeSetIds?.length) {
     form.append('knowledge_set_ids', body.knowledgeSetIds.join(','))
   }
+  if (body.pipelineId != null) form.append('pipeline_id', String(body.pipelineId))
   if (body.chunkConfig) form.append('chunk_config', JSON.stringify(serialize(body.chunkConfig)))
   if (body.cleanConfig) form.append('clean_config', JSON.stringify(serialize(body.cleanConfig)))
   return requestForm(`/api/v1/knowledge/documents`, form)
@@ -702,8 +709,68 @@ export function fetchKnowledgeDocuments(params: {
   )
 }
 
-export function reprocessKnowledgeDocument(id: number): Promise<Record<string, unknown>> {
-  return request(`/api/v1/knowledge/documents/${id}/reprocess`, { method: 'POST' })
+export function reprocessKnowledgeDocument(
+  id: number,
+  body?: { replan?: boolean },
+): Promise<Record<string, unknown>> {
+  return request(`/api/v1/knowledge/documents/${id}/reprocess`, {
+    method: 'POST',
+    ...(body && body.replan ? { body } : {}),
+  })
+}
+
+/* ---------- 知识流水线：模板 / 选项 / 运行与决策 ---------- */
+export function fetchKnowledgePipelines(): Promise<PipelineDto[]> {
+  return request<PipelineDto[]>('/api/v1/knowledge/pipelines')
+}
+
+export function fetchKnowledgePipeline(id: number): Promise<PipelineDto> {
+  return request<PipelineDto>(`/api/v1/knowledge/pipelines/${id}`)
+}
+
+export function createKnowledgePipeline(body: PipelineSaveBody): Promise<PipelineDto> {
+  return request<PipelineDto>('/api/v1/knowledge/pipelines', { method: 'POST', body })
+}
+
+export function updateKnowledgePipeline(id: number, body: PipelineSaveBody): Promise<PipelineDto> {
+  return request<PipelineDto>(`/api/v1/knowledge/pipelines/${id}`, { method: 'PUT', body })
+}
+
+export function fetchKnowledgePipelineOptions(): Promise<PipelineOptionsDto> {
+  return request<PipelineOptionsDto>('/api/v1/knowledge/pipelines/options')
+}
+
+export function fetchKnowledgePipelineRuns(params: {
+  documentId?: number
+  docVersionId?: number
+  pipelineId?: number
+  status?: string
+  page?: number
+  pageSize?: number
+} = {}): Promise<PipelineRunDto[] | PageResult<PipelineRunDto>> {
+  const q = new URLSearchParams()
+  if (params.documentId) q.set('document_id', String(params.documentId))
+  if (params.docVersionId) q.set('doc_version_id', String(params.docVersionId))
+  if (params.pipelineId) q.set('pipeline_id', String(params.pipelineId))
+  if (params.status) q.set('status', params.status)
+  if (params.page) q.set('page', String(params.page))
+  if (params.pageSize) q.set('page_size', String(params.pageSize))
+  const suffix = q.toString() ? `?${q.toString()}` : ''
+  return request<PipelineRunDto[] | PageResult<PipelineRunDto>>(
+    `/api/v1/knowledge/pipelines/runs${suffix}`,
+  )
+}
+
+export function fetchKnowledgePipelineRun(runId: number): Promise<PipelineRunDto> {
+  return request<PipelineRunDto>(`/api/v1/knowledge/pipelines/runs/${runId}`)
+}
+
+export function retryKnowledgePipelineRun(runId: number): Promise<Record<string, unknown>> {
+  return request(`/api/v1/knowledge/pipelines/runs/${runId}/retry`, { method: 'POST' })
+}
+
+export function replanKnowledgePipelineRun(runId: number): Promise<Record<string, unknown>> {
+  return request(`/api/v1/knowledge/pipelines/runs/${runId}/replan`, { method: 'POST' })
 }
 
 /** 向量索引诊断：集合是否存在、BM25 是否就绪、Milvus 行数与库内分段是否漂移。 */

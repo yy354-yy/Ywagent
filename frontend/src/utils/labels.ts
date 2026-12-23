@@ -239,6 +239,60 @@ export const KNOWLEDGE_STATUS_LABELS: Record<string, string> = {
   REMOVED: '已移除',
 }
 
+/** 知识流水线运行状态 */
+export const PIPELINE_RUN_STATUS_LABELS: Record<string, string> = {
+  RUNNING: '处理中',
+  SUCCEEDED: '已完成',
+  FALLBACK: '已回退完成',
+  FAILED: '失败',
+  CANCELED: '已取消',
+}
+
+/** 知识流水线阶段（上传→解析/清洗→LLM 规划→切分→索引→完成） */
+export const PIPELINE_STAGE_LABELS: Record<string, string> = {
+  UPLOAD: '上传',
+  PARSE: '解析',
+  CLEAN: '清洗',
+  PLAN: 'LLM 规划',
+  CHUNK: '切分',
+  INDEX: '索引',
+  DONE: '完成',
+}
+
+/** 流水线 LLM 失败回退策略 */
+export const PIPELINE_FAILURE_POLICY_LABELS: Record<string, string> = {
+  FALLBACK: '回退默认机械分段',
+  FAIL: '规划失败则终止文档',
+}
+
+/** 流水线分段方式（与现有 ChunkConfigDto.mode 对齐） */
+export const PIPELINE_MODE_LABELS: Record<string, string> = {
+  GENERAL: '通用分段',
+  PARENT_CHILD: '父子分段',
+}
+
+/** 流水线 LLM 决策字段文案 */
+export const PIPELINE_DECISION_LABELS: Record<string, string> = {
+  mode: '分段方式',
+  separatorPreset: '分段符预设',
+  separator: '分段符',
+  chunkSize: '每段最大字数',
+  overlap: '相邻段重叠字数',
+  parentSize: '父段最大字数',
+  modelRouteKey: '模型路由',
+  modelName: '实际模型',
+  provider: '模型供应商',
+  configId: '模型配置 ID',
+  reason: '决策理由',
+  confidence: '置信度',
+  fallback: '是否回退',
+  fallbackReason: '回退原因',
+  adjustments: '边界收敛调整',
+  tokens: 'Token 消耗',
+  latencyMs: '规划耗时',
+  promptVersion: '提示词版本',
+}
+
 /** 发布记录状态 */
 export const RELEASE_STATUS_LABELS: Record<string, string> = {
   READY: '就绪',
@@ -426,6 +480,12 @@ export const EVENT_CODE_LABELS: Record<string, string> = {
   knowledge_case_ingested: '案例入库',
   knowledge_deprecate: '知识弃用',
   knowledge_chunk_config_updated: '知识分段配置更新',
+  knowledge_pipeline_created: '新建知识流水线',
+  knowledge_pipeline_updated: '修改知识流水线',
+  knowledge_pipeline_retry: '知识流水线失败重试',
+  knowledge_pipeline_replan: '知识流水线重新规划',
+  knowledge_pipeline_run_retry: '知识流水线失败重试',
+  knowledge_pipeline_run_replan: '知识流水线重新规划',
   // 模型
   model_provider_created: '新建模型供应商',
   model_provider_updated: '修改模型供应商',
