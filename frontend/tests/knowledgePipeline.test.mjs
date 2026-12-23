@@ -5,6 +5,7 @@ import {
   buildDecisionView,
   buildPipelinePayload,
   decisionIsFallback,
+  DEFAULT_FAILURE_POLICIES,
   extractPipelinePolicy,
   formatDuration,
   hydratePipelineForm,
@@ -590,6 +591,18 @@ test('decision: 解析对象/字符串 decisionJson、appliedConfig 覆盖、tok
 test('list/upload: 列表与上传返回兼容数组、分页与嵌套对象', () => {
   assert.equal(normalizePipelineList([{ pipelineId: 1 }, { pipelineId: 2 }]).length, 2)
   assert.equal(normalizePipelineList({ items: [{ pipelineId: 1 }], total: 1 }).length, 1)
+  // 模板列表排序：启用优先、isDefault 优先、pipelineId 升序
+  const sorted = normalizePipelineList({
+    data: [
+      { pipeline_id: 3, enabled: true, is_default: false },
+      { pipeline_id: 4, enabled: false, is_default: true },
+      { pipeline_id: 2, enabled: true, is_default: true },
+      { pipeline_id: 1, enabled: true, is_default: false },
+    ],
+  })
+  assert.deepEqual(sorted.map((p) => p.pipelineId ?? p.pipeline_id), [2, 1, 3, 4])
+  // 本地默认失败策略仅 FALLBACK（FAIL 已隐藏/过滤）
+  assert.deepEqual(DEFAULT_FAILURE_POLICIES.map((p) => p.value), ['FALLBACK'])
   assert.equal(normalizeRunList([{ runId: 1 }]).total, 1)
   const paged = normalizeRunList({ items: [{ runId: 1 }, { runId: 2 }], total: 9 })
   assert.equal(paged.items.length, 2)
@@ -695,6 +708,17 @@ test('静态检查：入口路由/导航/权限、上传 pipeline_id、2 秒轮�
   assert.ok(runDrawer.includes('fetchDocumentChunkGroups'))
   assert.ok(runDrawer.includes('重新规划'))
   assert.ok(runDrawer.includes('重试'))
+  assert.ok(runDrawer.includes('canRetry'))
+  assert.ok(runDrawer.includes('canReplan'))
+  // parent_size 保留但明确标注已知限制（仅校验/记录，不参与截断）
+  assert.ok(drawer.includes('当前仅校验/记录，切分仍按章节，不按 parent_size 截断'))
+  assert.ok(decisionPanel.includes('当前仅校验/记录，切分仍按章节，不按 parent_size 截断'))
+  assert.ok(runDrawer.includes('当前仅校验/记录，切分仍按章节，不按 parent_size 截断'))
+  // 流水线上传页不传显式 chunk_config/clean_config，仅传 pipeline_id
+  assert.ok(!view.includes('chunkConfig:') && !view.includes('cleanConfig:'))
+  assert.ok(view.includes('canRetry') && view.includes('canReplan'))
+  assert.ok(labels.includes('knowledge_pipeline_deleted'))
+  assert.ok(labels.includes('knowledge_pipeline_run_started'))
 
   // 纯逻辑工具不依赖 @/ 别名，保证 node --test 可直接导入
   const util = read('../src/utils/knowledgePipeline.ts')

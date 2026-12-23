@@ -141,6 +141,9 @@ const evidenceRows = computed(() => {
             <span class="v">{{ applied.parentSize ?? '—' }}</span>
           </div>
         </div>
+        <p style="margin: 8px 0 0; font-size: 11.5px; color: var(--txt-3); line-height: 1.55">
+          已知限制：父段参数当前仅校验/记录，切分仍按章节，不按 parent_size 截断。
+        </p>
       </section>
 
       <section class="block">

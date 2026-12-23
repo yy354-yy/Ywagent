@@ -64,6 +64,7 @@ export const PIPELINE_RUN_STATUS_LABELS: Record<string, string> = {
   FALLBACK: '已回退完成',
   FAILED: '失败',
   CANCELED: '已取消',
+  DELETED: '已删除',
 }
 
 export const PIPELINE_FAILURE_POLICY_LABELS: Record<string, string> = {
@@ -182,9 +183,9 @@ export const DEFAULT_SEPARATOR_PRESETS: PipelineSeparatorOption[] = [
   { value: 'CUSTOM', label: '自定义', separator: '' },
 ]
 
+// MVP 仅 FALLBACK；FAIL 已按契约隐藏/过滤，本地默认不再包含 FAIL
 export const DEFAULT_FAILURE_POLICIES: PipelineFailurePolicyOption[] = [
   { value: 'FALLBACK', label: '回退默认机械分段', desc: '模型失败/超时/输出非法时回退默认参数，不阻断入库' },
-  { value: 'FAIL', label: '规划失败则终止文档', desc: '无法规划时标记流水线失败，需人工重试或重新规划' },
 ]
 
 export const PLATFORM_DEFAULT_ROUTE: PipelineModelRouteOption = {
@@ -798,7 +799,18 @@ function unwrapList(raw: unknown): unknown[] {
 }
 
 export function normalizePipelineList(raw: unknown): AnyObj[] {
-  return unwrapList(raw).map((item) => asObj(item))
+  // 列表排序：启用优先、默认模板优先、pipelineId 升序（与后端 enabled DESC, is_default DESC 对齐）
+  return unwrapList(raw)
+    .map((item) => asObj(item))
+    .sort((a, b) => {
+      const enabledA = a.enabled === false ? 0 : 1
+      const enabledB = b.enabled === false ? 0 : 1
+      if (enabledA !== enabledB) return enabledB - enabledA
+      const defA = a.isDefault === true || a.is_default === true ? 1 : 0
+      const defB = b.isDefault === true || b.is_default === true ? 1 : 0
+      if (defA !== defB) return defB - defA
+      return num(pick(a, ['pipelineId', 'pipeline_id', 'id']), 0) - num(pick(b, ['pipelineId', 'pipeline_id', 'id']), 0)
+    })
 }
 
 export function normalizeRunList(raw: unknown): { items: AnyObj[]; total: number } {

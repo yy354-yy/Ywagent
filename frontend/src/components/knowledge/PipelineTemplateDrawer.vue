@@ -192,6 +192,7 @@ async function save(): Promise<void> {
         <p class="hint">
           LLM 仅规划 mode / separator_preset / separator / chunk_size / overlap / reason / confidence；
           父段最大字数由模板兜底值带入最终配置。模型失败或输出非法时按回退策略处理并记录 fallback_reason。
+          已知限制：父段参数当前仅校验/记录，切分仍按章节，不按 parent_size 截断。
         </p>
         <div class="grid-2">
           <label class="field">
@@ -229,8 +230,8 @@ async function save(): Promise<void> {
           <BaseInput v-model="form.chunkSizeMin" label="每段最小字数" placeholder="32" :error="err('chunkSizeMin')" :disabled="saving" />
           <BaseInput v-model="form.chunkSizeMax" label="每段最大字数上限" placeholder="4096" :error="err('chunkSizeMax')" :disabled="saving" />
           <BaseInput v-model="form.overlapMaxPercent" label="重叠上限比例（%）" placeholder="50" :error="err('overlapMaxPercent')" :disabled="saving" />
-          <BaseInput v-model="form.parentSizeMin" label="父段最小字数" placeholder="64" :error="err('parentSizeMin')" :disabled="saving" />
-          <BaseInput v-model="form.parentSizeMax" label="父段最大字数上限" placeholder="4096" :error="err('parentSizeMax')" :disabled="saving" />
+          <BaseInput v-model="form.parentSizeMin" label="父段最小字数" placeholder="32" :error="err('parentSizeMin')" :disabled="saving" />
+          <BaseInput v-model="form.parentSizeMax" label="父段最大字数上限" placeholder="32768" :error="err('parentSizeMax')" :disabled="saving" />
           <BaseInput v-model="form.separatorMaxLength" label="分段符最大长度（字符）" placeholder="8" :error="err('separatorMaxLength')" :disabled="saving" />
         </div>
       </section>

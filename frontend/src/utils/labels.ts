@@ -246,6 +246,7 @@ export const PIPELINE_RUN_STATUS_LABELS: Record<string, string> = {
   FALLBACK: '已回退完成',
   FAILED: '失败',
   CANCELED: '已取消',
+  DELETED: '已删除',
 }
 
 /** 知识流水线阶段（上传→解析/清洗→LLM 规划→切分→索引→完成） */
@@ -482,8 +483,11 @@ export const EVENT_CODE_LABELS: Record<string, string> = {
   knowledge_chunk_config_updated: '知识分段配置更新',
   knowledge_pipeline_created: '新建知识流水线',
   knowledge_pipeline_updated: '修改知识流水线',
+  knowledge_pipeline_deleted: '删除知识流水线',
   knowledge_pipeline_retry: '知识流水线失败重试',
   knowledge_pipeline_replan: '知识流水线重新规划',
+  knowledge_pipeline_replan_queued: '知识流水线重新规划入队',
+  knowledge_pipeline_run_started: '知识流水线开始运行',
   knowledge_pipeline_run_retry: '知识流水线失败重试',
   knowledge_pipeline_run_replan: '知识流水线重新规划',
   // 模型

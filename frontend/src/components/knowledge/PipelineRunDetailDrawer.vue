@@ -72,8 +72,18 @@ const errorText = computed(() => {
   ].filter(Boolean)
   return parts.join(' · ')
 })
-const canRetry = computed(() => props.canManage && (status.value === 'FAILED' || status.value === 'CANCELED'))
-const canReplan = computed(() => props.canManage && documentId.value > 0 && !active.value)
+const canRetry = computed(() => {
+  if (!props.canManage) return false
+  if (typeof run.value.canRetry === 'boolean') return run.value.canRetry
+  if (typeof run.value.can_retry === 'boolean') return run.value.can_retry
+  return status.value === 'FAILED' || status.value === 'CANCELED'
+})
+const canReplan = computed(() => {
+  if (!props.canManage) return false
+  if (typeof run.value.canReplan === 'boolean') return run.value.canReplan
+  if (typeof run.value.can_replan === 'boolean') return run.value.can_replan
+  return documentId.value > 0 && !active.value
+})
 
 function message(e: unknown, fallback: string): string {
   return e instanceof Error ? e.message : fallback
@@ -235,9 +245,12 @@ watch(
       <section v-else class="pane chunks">
         <div class="chunk-toolbar">
           <dl v-if="chunkConfig" class="cfg">
-            <div><dt>当前配置</dt><dd>{{ modeLabel(chunkConfig.chunkConfig.mode) }} · 每段 ≤ {{ chunkConfig.chunkConfig.chunkSize }} 字 · 重叠 {{ chunkConfig.chunkConfig.overlap }}<template v-if="chunkConfig.chunkConfig.mode === 'PARENT_CHILD'"> · 父段 ≤ {{ chunkConfig.chunkConfig.parentSize }} 字</template></dd></div>
+            <div><dt>当前配置</dt><dd>{{ modeLabel(chunkConfig.chunkConfig.mode) }} · 每段 ≤ {{ chunkConfig.chunkConfig.chunkSize }} 字 · 重叠 {{ chunkConfig.chunkConfig.overlap }}<template v-if="chunkConfig.chunkConfig.mode === 'PARENT_CHILD'"> · 父段 ≤ {{ chunkConfig.chunkConfig.parentSize }} 字（仅记录）</template></dd></div>
             <div><dt>已落库</dt><dd>{{ chunkConfig.chunkTotal }} 段（父段 {{ chunkConfig.parentChunks }} / 子段 {{ chunkConfig.childChunks }}）</dd></div>
           </dl>
+          <p style="margin: 6px 0 0; font-size: 11.5px; color: var(--txt-3); line-height: 1.55">
+            已知限制：父段参数当前仅校验/记录，切分仍按章节，不按 parent_size 截断。
+          </p>
           <div class="chunk-search">
             <input
               v-model="chunkKeyword"

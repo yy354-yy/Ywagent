@@ -206,7 +206,7 @@ const selectedPolicySummary = computed(() => {
     modeLabel(d.mode),
     `每段 ≤ ${d.chunkSize} 字`,
     `重叠 ${d.overlap} 字`,
-    ...(d.mode === 'PARENT_CHILD' ? [`父段 ≤ ${d.parentSize} 字`] : []),
+    ...(d.mode === 'PARENT_CHILD' ? [`父段 ≤ ${d.parentSize} 字（仅记录，不参与截断）`] : []),
     `回退策略：${policyText}`,
   ].join(' · ')
 })
@@ -587,12 +587,20 @@ function runErrorSummary(runInput: unknown): string {
 }
 
 function canRetryRun(runInput: unknown): boolean {
+  if (!canManage.value) return false
+  const run = asRun(runInput)
+  if (typeof run.canRetry === 'boolean') return run.canRetry
+  if (typeof run.can_retry === 'boolean') return run.can_retry
   const status = runStatusUpper(runInput)
-  return canManage.value && (status === 'FAILED' || status === 'CANCELED')
+  return status === 'FAILED' || status === 'CANCELED'
 }
 
 function canReplanRun(runInput: unknown): boolean {
-  return canManage.value && documentIdOf(runInput) !== null && !isRunActive(runInput)
+  if (!canManage.value) return false
+  const run = asRun(runInput)
+  if (typeof run.canReplan === 'boolean') return run.canReplan
+  if (typeof run.can_replan === 'boolean') return run.can_replan
+  return documentIdOf(runInput) !== null && !isRunActive(runInput)
 }
 
 function activeStageText(runInput: unknown): string {
