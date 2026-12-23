@@ -901,6 +901,7 @@ class KnowledgeService:
             "chunk_id": int(chunk.chunk_id),
             "doc_version_id": int(chunk.document_version_id),
             "seq": int(chunk.seq),
+            "page_no": getattr(chunk, "page_no", None),
             "parent_chunk_id": int(chunk.parent_chunk_id) if chunk.parent_chunk_id else None,
             "kind": "CHILD" if chunk.parent_chunk_id else "PARENT",
             "section_path": chunk.section_path,

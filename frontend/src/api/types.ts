@@ -5,6 +5,7 @@ export type SseEventType =
   | 'run.started'
   | 'node.started'
   | 'node.completed'
+  | 'retrieval.progress'
   | 'tool.completed'
   | 'evidence.ready'
   | 'candidates.ready'
@@ -82,6 +83,8 @@ export interface Citation {
   document_version_id?: string
   chunk_id?: string
   page?: number
+  line?: number
+  end_line?: number
   section?: string
   /** 命中片段文本（检索时快照，用于来源详情展示） */
   snippet?: string
@@ -1045,6 +1048,7 @@ export interface KnowledgeChunkDto {
   chunkId: number
   docVersionId: number
   seq: number
+  pageNo: number | null
   parentChunkId: number | null
   kind: 'PARENT' | 'CHILD'
   sectionPath: string | null

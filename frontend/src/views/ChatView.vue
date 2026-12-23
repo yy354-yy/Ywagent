@@ -1,25 +1,22 @@
 <script setup lang="ts">
-/* 智能问答工作台：会话轨 + 对话流 + 按需运行工作区
- * 模式 A 沉浸式对话：没有结构化运行数据时，右侧工作区宽度归零
- * 模式 B 智能诊断：出现节点/事实卡/引用时，工作区 400ms 展开
- * M2-FE-01/03：流式输出 / 事实卡 / 引用 / 候选 / 取消 / 断线续传 */
-import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
-import { makeRequestId, request, requestForm } from '@/api/client'
+import { computed, inject, onUnmounted, provide, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
+import { useConversationFiles } from '@/composables/conversationFiles'
+import { makeRequestId, request } from '@/api/client'
 import { cancelRun as cancelRunApi, selectCandidateSet } from '@/api/endpoints'
-import type { Citation } from '@/api/types'
-import CitationDetail from '@/components/chat/CitationDetail.vue'
-import WorkspacePanel from '@/components/layout/WorkspacePanel.vue'
+import { MOCK_RUN_ID } from '@/api/mock'
+import type { PreparedAttachment } from '@/composables/attachmentQueue'
+import ContentDock from '@/components/chat/ContentDock.vue'
 import MessageStream from '@/components/chat/MessageStream.vue'
 import Composer from '@/components/chat/Composer.vue'
-import RunDrawer from '@/components/chat/RunDrawer.vue'
+import { PanelLeftOpen, PanelRight, RotateCcw, X } from 'lucide-vue-next'
+import UserBubble from '@/components/chat/UserBubble.vue'
 import { useSessionStore } from '@/stores/session'
-import { useIncidentStore } from '@/stores/incident'
 import { subscribeSse, type SseHandle } from '@/composables/useSse'
-import { setDockWidth } from '@/composables/motion'
 
 const session = useSessionStore()
-const incident = useIncidentStore()
-const runDrawerOpen = ref(false)
+const archive = useConversationFiles(session)
+const toggleRail = inject<() => void>('toggleChatRail')
+const railCollapsed = inject<Ref<boolean>>('chatRailCollapsed', ref(false))
 const useMock = (import.meta.env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true'
 const error = ref('')
 /* 智能体未发布/已下架（AGENT-1421）：禁用输入并引导去配置页启用 */
@@ -32,150 +29,143 @@ function isAssistantUnavailable(err: unknown): boolean {
 }
 
 
-const submitting = ref(false)
+const submitting = inject<Ref<boolean>>('chatSubmitting', ref(false))
+const pending = shallowRef<{text: string; files: File[]; parts: PreparedAttachment[]}>()
 const resuming = ref(false)
 const disconnected = ref(false)
-const workHidden = ref(true)   // 默认收起：发送/运行不自动弹出
-const workDock = ref<HTMLElement | null>(null)
+const dock = ref<InstanceType<typeof ContentDock>>()
 let handle: SseHandle | null = null
 let subscribeGen = 0
-
-const hasCitations = computed(() =>
-  session.messages.some((m) => m.parts.some((p) => p.kind === 'ai' && p.citations?.length)),
-)
-/** 模式 B 的触发条件：只有真实运行数据才展开，不凭问题类型猜测 */
-const hasWork = computed(() =>
-  session.runStatus === 'running' || Boolean(session.factCard) || session.runNodes.length > 0 || hasCitations.value,
-)
-const workOpen = computed(() => hasWork.value && !workHidden.value)
-const isEmptyChat = computed(() => !session.messages.length && session.runStatus !== 'running')
-
-const runText = computed(() => ({
-  idle: '待开始', running: '分析中', completed: '已完成', failed: '失败', canceled: '已取消',
-}[session.runStatus]))
-
-function newSession() {
-  if (session.runStatus === 'running') return
-  session.reset()
-  error.value = ''
+const sent = shallowReactive(new Map<string, PreparedAttachment[]>())
+const retryLast = ref<(() => void) | null>(null)
+function preview(file: File, text?: string) { dock.value?.preview(file, text) }
+function getParts(id: string) {
+  return id === 'pending' ? pending.value?.parts ?? [] : sent.get(id) ?? []
 }
-
-function shortId(id: string): string {
-  return id.length > 12 ? `${id.slice(-10)}` : id
+function chatFile(id: string, index: number) {
+  return [...new Set(getParts(id).map(a => a.file))][index]
 }
-
-/* 顶部会话名：优先显示首问摘要，其次退回会话号 */
-const conversationLabel = computed(() =>
-  session.sessionId
-    ? session.conversationTitle || `会话 ${shortId(session.sessionId)}`
-    : '新会话',
-)
-
-/* 工作区宽度跟视口走：宽屏 380，窄屏 320，收起为 0 */
-function dockTargetWidth(): number {
-  if (!workOpen.value) return 0
-  return window.innerWidth <= 1360 ? 320 : 380
-}
-function syncDock(animate = true) {
-  setDockWidth(workDock.value, dockTargetWidth(), animate)
-}
-function onResize() {
-  syncDock(false)
-}
-
-onMounted(() => {
-  window.addEventListener('resize', onResize)
-  void nextTick(() => syncDock(false))
-  if (!useMock) return
-  incident.loadMock('INC-20261130-000143')
-  handle = subscribeSse(
-    {
-      url: '/api/v1/messages/mock/events',
-      body: { message: '订单数据库连接压力这条事件，根因初步判断是什么？帮我确认影响范围。' },
-      onStatus: (s) => session.setConnection(s === 'open' ? 'open' : s === 'retrying' ? 'retrying' : s === 'closed' ? 'done' : 'connecting'),
-    },
-    (ev) => session.applySseEvent(ev),
-  )
+provide('chatFile', chatFile)
+provide('chatAttachment', (id: string, index: number) => {
+  const historical = archive.history.value.find(f => f.id === 'history-' + id + '-' + index)
+  if (historical) return () => dock.value?.openHistory(historical)
+  const file = chatFile(id, index)
+  if (file) return () => preview(file, getParts(id).find(a => a.file === file && a.text)?.text)
 })
-onUnmounted(() => {
+const documents = computed(() => {
+  const files = new Map<File, string>()
+  for (const parts of sent.values()) {
+    for (const part of parts) if (!files.has(part.file) || part.text) files.set(part.file, part.text)
+  }
+  return Array.from(files, ([file, text]) => ({file, text})).reverse()
+})
+const isEmptyChat = computed(() => !pending.value && !session.messages.length && session.runStatus !== 'running')
+const conversationLabel = computed(() => session.conversationTitle || pending.value?.text || pending.value?.files[0]?.name || '新对话')
+const fileInfo = computed(() => {
+  const last = [...session.messages].reverse().find(m => m.parts.some(p => p.kind === 'user'))
+  const files = pending.value?.files ?? [...new Set(getParts(last?.id ?? '').map(part => part.file))]
+  if (!files.length) return ''
+  const size = files.reduce((sum, f) => sum + f.size, 0)
+  const type = files.length > 1 ? files.length + ' 个文件' : files[0].name.split('.').pop()?.toUpperCase() || '文件'
+  return type + ' · ' + (size >= 1048576 ? (size/1048576).toFixed(1) + ' MB' : size >= 1024 ? (size/1024).toFixed(1) + ' KB' : size + ' B')
+})
+const task = computed(() => {
+  if (pending.value) return ''
+  const name = [...session.messages].reverse().find(m => m.timeline)?.timeline?.task
+  return name === '普通问答' ? '' : name
+})
+
+function locateLog(messageId: string, name: string, line: number) {
+  const index = session.messages.findIndex(m => m.id === messageId)
+  const user = session.messages.slice(0, index).reverse().find(m => m.parts.some(p => p.kind === 'user'))
+  const files = (sent.get(user?.id ?? '') ?? []).filter(a => a.file.name === name)
+  const historical = archive.history.value.filter(f => f.id.startsWith('history-' + user?.id + '-') && f.name === name)
+  if (historical.length === 1) { dock.value?.openHistory(historical[0], {line}); return }
+  if (files.length !== 1) {
+    error.value = '当前轮次没有唯一匹配的本地日志原件，请重新添加文件后查看。'
+    return
+  }
+  error.value = ''
+  dock.value?.preview(files[0].file, undefined, { line })
+}
+function detach() {
+  subscribeGen++
   handle?.close()
-  window.removeEventListener('resize', onResize)
-})
-
-watch([hasWork, workHidden], () => nextTick(() => syncDock(true)))
-
-const source = ref<Citation | null>(null)
-watch(() => session.sessionId, () => {
-  source.value = null
+  pending.value = undefined
+  sent.clear()
+  archive.reset()
+  retryLast.value = null
+  resuming.value = disconnected.value = false
   error.value = ''
-})
+  dock.value?.reset()
+}
+onUnmounted(detach)
+watch(() => session.sessionId, (_, previous) => {
+  // Preserve only a freshly accepted draft when it receives its first server ID.
+  if (previous || !pending.value) detach()
+}, { flush: 'sync' })
 
-async function onSend(text: string, files: File[], accepted: () => void) {
+async function onSend(text: string, attachments: PreparedAttachment[], accepted: () => void) {
+  const files = [...new Set(attachments.map(a => a.file))]
   if (submitting.value || session.runStatus === 'running') return
   error.value = ''
   if (!useMock) {
     submitting.value = true
     const conversationId = session.sessionId
     const fresh = !conversationId
+    const generation = subscribeGen
+    pending.value = { text, files, parts: attachments }
     try {
       let finalMessage = text
       const images: Array<{ name: string; dataUrl: string }> = []
       if (files.length) {
-        const form = new FormData()
-        files.forEach(file => form.append('files', file))
-        type ExtractedAttachment = {
-          name: string
-          docType: string
-          text: string
-          chars: number
-          dataUrl?: string
-        }
-        const { attachments } = await requestForm<{ attachments: ExtractedAttachment[] }>(
-          '/api/v1/conversations/attachments/extract', form)
-        if (session.sessionId !== conversationId) return
-        if (attachments.length !== files.length) throw new Error('附件未全部解析，请减少文件数量后重试')
-        const failed = attachments.find(a =>
-          a.docType === 'IMAGE' ? !a.dataUrl : (!a.chars || !a.text.trim()))
-        if (failed) throw new Error(`未能读取“${failed.name}”的内容，请检查文件或移除后重试`)
         for (const a of attachments) {
-          if (a.docType === 'IMAGE' && a.dataUrl) images.push({ name: a.name, dataUrl: a.dataUrl })
+          if (a.docType === 'IMAGE' && a.dataUrl && images.length < 12) images.push({ name: a.name, dataUrl: a.dataUrl })
         }
         const block = attachments
           .map(a => a.docType === 'IMAGE' ? `【附件：${a.name}】（图片）` : `【附件：${a.name}】\n${a.text}`)
           .join('\n\n')
         finalMessage = `${text}\n<user_attachments>\n${block}\n</user_attachments>`
       }
+      if (finalMessage.length > 300000) throw new Error('问题与附件合计超过 30 万字，请缩短内容。')
       const payload: Record<string, unknown> = {
         message: finalMessage,
         clientMessageId: makeRequestId(),
         conversationId: session.sessionId ?? undefined,
       }
       if (images.length) payload.images = images
-      const result = await request<{ runId: string; conversationId: string }>('/api/v1/assistants/default/messages', {
+      const result = await request<{ runId: string; conversationId: string; messageId: string }>('/api/v1/assistants/default/messages', {
         method: 'POST',
         body: payload,
       })
       if (!result.runId) throw new Error('无法读取运行标识')
+      if (generation !== subscribeGen || session.sessionId !== conversationId) return
       accepted()
-      if (session.sessionId !== conversationId) return
       session.sessionId = result.conversationId
-      if (fresh && !session.conversationTitle) session.conversationTitle = text.trim().slice(0, 40)
+      if (fresh && !session.conversationTitle) session.conversationTitle = (text.trim() || files[0]?.name || '').slice(0, 40)
       session.sendUser(text, files.map(file => file.name))
+      if (files.length) {
+        sent.set(session.messages.at(-1)!.id, attachments)
+        void archive.archive(result.conversationId, result.messageId, files)
+      }
+      retryLast.value = () => void onSend(text, attachments, () => {})
       subscribeRun(result.runId)
     } catch (err) {
-      if (session.sessionId !== conversationId) return
+      if (generation !== subscribeGen || session.sessionId !== conversationId) return
       assistantUnavailable.value = isAssistantUnavailable(err)
       error.value = (err as { code?: string })?.code === 'AUTH-1403'
         ? '当前角色没有对话权限或未获授权使用当前智能体，请联系管理员。'
         : err instanceof Error ? err.message : '无法发送消息'
     } finally {
+      pending.value = undefined
       submitting.value = false
     }
     return
   }
   handle?.close()
-  session.reset()
-  session.sendUser(text)
+  session.sendUser(text, files.map(f => f.name))
+  if (files.length) sent.set(session.messages.at(-1)!.id, attachments)
+  session.beginRun(MOCK_RUN_ID)
   accepted()
   handle = subscribeSse(
     {
@@ -196,6 +186,7 @@ function subscribeRun(runId: string, opts: { resume?: boolean; cursor?: number }
   const liveHandle = subscribeSse(
     {
       url: `/api/v1/runs/${encodeURIComponent(runId)}/events`,
+      runId,
       lastEventId: opts.cursor,
       onResumeNeeded: (hint) => {
         if (gen !== subscribeGen) return
@@ -207,6 +198,7 @@ function subscribeRun(runId: string, opts: { resume?: boolean; cursor?: number }
       onStatus: (state) => {
         if (gen !== subscribeGen) return
         if (state === 'open') {
+          error.value = ''
           session.setConnection('open')
           disconnected.value = false
           resuming.value = false
@@ -231,6 +223,7 @@ function subscribeRun(runId: string, opts: { resume?: boolean; cursor?: number }
   handle = liveHandle
   void liveHandle.done.then(() => {
     if (gen !== subscribeGen) return
+    resuming.value = false
     if (session.runStatus === 'running') {
       disconnected.value = true
       session.setConnection('offline')
@@ -251,6 +244,7 @@ async function selectCandidate(setId: string, index: number) {
   submitting.value = true
   error.value = ''
   try {
+    retryLast.value = null
     const result = await selectCandidateSet(setId, index)
     session.chooseCandidate(setId, index)
     if (result.runId) subscribeRun(result.runId)
@@ -264,6 +258,11 @@ async function selectCandidate(setId: string, index: number) {
 
 async function cancelRun() {
   if (!session.runId || session.cancelRequested) return
+  if (useMock) {
+    handle?.close()
+    session.applySseEvent({ id: session.lastSequence + 1, runId: session.runId, event: 'run.canceled', data: { reason: 'USER' } })
+    return
+  }
   session.cancelRequested = true
   try {
     await cancelRunApi(session.runId)
@@ -277,159 +276,87 @@ async function cancelRun() {
 <template>
   <div class="chat-shell">
     <section class="chat-main" :class="{ 'is-empty': isEmptyChat }">
-      <!-- 轻量状态栏：会话 / 运行状态 / 运行入口各出现一次 -->
-      <header v-if="!isEmptyChat" class="chat-top">
-        <div class="ct-title">
-          <span class="ct-name" :title="conversationLabel">{{ conversationLabel }}</span>
-          <span class="ct-sep" aria-hidden="true" />
-          <span class="ct-run" :class="`is-${session.runStatus}`"><i />{{ runText }}</span>
-          <span v-if="session.connectionState === 'retrying'" class="ct-conn">连接中断，正在续传…</span>
-          <span v-else-if="disconnected" class="ct-conn warn">连接已断开</span>
+      <header class="conversation-head" :class="{ minimal: isEmptyChat }">
+        <button v-if="railCollapsed && toggleRail" class="head-action" title="展开侧栏" aria-label="展开侧栏" @click="toggleRail()"><PanelLeftOpen :size="19" /></button>
+        <div v-if="!isEmptyChat" class="heading">
+          <h2 :title="conversationLabel">{{ conversationLabel }}</h2>
+          <div v-if="task || fileInfo" class="meta">
+            <span v-if="task" class="task">{{task}}</span>
+            <span v-if="fileInfo">{{fileInfo}}</span>
+          </div>
         </div>
-        <div class="ct-actions">
-          <button v-if="session.sessionId || session.messages.length" class="ghost-btn" type="button" :disabled="session.runStatus === 'running'" @click="newSession">新会话</button>
-          <button v-if="disconnected && session.runStatus === 'running'" class="ghost-btn" :disabled="resuming" @click="resumeRun">
-            {{ resuming ? '连接中…' : '继续接收' }}
-          </button>
-          <button v-if="session.runId" class="ghost-btn" @click="runDrawerOpen = true">运行详情</button>
-          <button v-if="session.runStatus === 'running'" class="ghost-btn danger" :disabled="session.cancelRequested" @click="cancelRun">
-            {{ session.cancelRequested ? '正在停止…' : '取消' }}
-          </button>
-        </div>
+        <button class="head-action dock-action" :aria-expanded="dock?.visible"
+          :aria-label="dock?.visible ? '关闭阅读区' : '打开阅读区'" :title="dock?.visible ? '关闭阅读区' : '打开阅读区'" @click="dock?.toggle()">
+          <PanelRight :size="19" />
+        </button>
       </header>
-
-      <MessageStream @select-candidate="selectCandidate" @cite="source = $event" />
-      <p v-if="error" role="alert" class="chat-error">{{ error }}</p>
-      <div v-if="assistantUnavailable" class="chat-unavailable" role="status">
-        <span>智能体已下架或尚未发布，对话暂不可用。</span>
-        <router-link to="/assistant-config" class="chat-unavailable-link">去智能体配置启用 →</router-link>
+      <MessageStream :sending="!!pending" @locate="locateLog" @select-candidate="selectCandidate" @cite="dock?.cite($event)">
+        <template #welcome>
+          <div class="welcome-title">
+            <img src="/ops-logo.png" width="54" height="54" alt="" />
+            <h1>今天需要解决什么问题？</h1>
+          </div>
+        </template>
+        <template #pending>
+          <UserBubble v-if="pending" message-id="pending" who="我" :text="pending.text" :attachments="pending.files.map(f => f.name)" />
+          <span v-if="pending" class="sending" role="status">发送中…</span>
+        </template>
+      </MessageStream>
+      <div v-if="session.connectionState==='retrying'" class="notice" role="status">连接中断，正在恢复…</div>
+      <div v-else-if="disconnected && session.runStatus === 'running'" class="notice" role="alert">
+        连接已断开<button :disabled="resuming" @click="resumeRun">{{resuming?'连接中…':'继续接收'}}</button>
       </div>
-      <CitationDetail v-if="source" :source="source" @close="source = null" />
-      <RunDrawer v-model:open="runDrawerOpen" :run-id="session.runId" />
-      <Composer
-        :centered="isEmptyChat"
+      <div v-if="!submitting && ['failed','canceled'].includes(session.runStatus) && retryLast" class="notice">
+        <button @click="retryLast()"><RotateCcw :size="14" />重新运行</button>
+      </div>
+      <div v-if="error && session.connectionState!=='retrying'" class="notice error" role="alert">
+        <span>{{ error }}</span>
+        <router-link v-if="assistantUnavailable" to="/assistant-config">智能体配置</router-link>
+        <button aria-label="关闭提示" @click="error=''" v-if="!assistantUnavailable"><X :size="16" /></button>
+      </div>
+      <div v-if="archive.failures.size" class="notice error" role="alert">
+        附件原件未保存到历史会话，请在离开前重试。<button @click="archive.retry">重新保存</button>
+      </div>
+      <div v-else-if="archive.saving.value" role="status" class="notice">正在保存附件原件…</div>
+      <Composer :draft-key="session.sessionId || 'new'" @preview="preview" :centered="isEmptyChat"
         :disabled="session.runStatus === 'running' || submitting || assistantUnavailable"
-        :busy="session.runStatus === 'running'"
-        @send="onSend"
-        @stop="cancelRun"
-      />
+        :busy="session.runStatus === 'running'" @send="onSend" @stop="cancelRun" />
     </section>
-
-    <!-- 运行工作区：始终挂载以保留 Tab 状态，宽度由 GSAP 控制 0 ↔ 380 -->
-    <div
-      ref="workDock"
-      class="work-dock"
-      :aria-hidden="!workOpen"
-      :inert="!workOpen ? true : undefined"
-    >
-      <WorkspacePanel @cite="source = $event" @collapse="workHidden = true" />
-    </div>
-    <button
-      v-if="workHidden && !isEmptyChat"
-      class="work-edge"
-      type="button"
-      :class="{ live: session.runStatus === 'running' }"
-      @click="workHidden = false"
-    >
-      运行工作区
-    </button>
+    <ContentDock ref="dock" :files="documents" :history="archive.history.value" />
   </div>
 </template>
 
 <style scoped>
 .chat-shell {
-  height: 100%;
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: stretch;
-  overflow: hidden;
+  display:flex; position:relative; flex:1; height:100%; min-height:0; min-width:0;
+  overflow:hidden; container:chat / inline-size; background:var(--app-bg);
 }
-
-.chat-main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.chat-main.is-empty { overflow-y: auto; padding-bottom: clamp(20px, 9vh, 110px); }
-.chat-top {
-  flex: none; height: 46px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 0 18px; border-bottom: 1px solid rgba(187, 188, 203, 0.08);
-  background: rgba(10, 14, 21, 0.32);
-  backdrop-filter: blur(18px) saturate(1.1);
-  -webkit-backdrop-filter: blur(18px) saturate(1.1);
+.chat-main {
+  display:flex; flex-direction:column; flex:1; min-width:0; min-height:0;
+  position:relative; container:conversation / inline-size;
 }
-.ct-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.ct-name { font-size: 12.5px; font-weight: 620; color: var(--txt); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ct-sep { width: 1px; height: 12px; background: rgba(187, 188, 203, 0.16); flex: none; }
-.ct-run { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--txt-3); }
-.ct-run i { width: 5px; height: 5px; border-radius: 50%; background: var(--txt-3); }
-.ct-run.is-running i { background: var(--warn); animation: run-pulse 1.5s ease-in-out infinite; }
-.ct-run.is-completed i { background: var(--ok); }
-.ct-run.is-failed i { background: var(--sev); }
-.ct-run.is-canceled i { background: var(--warn); }
-@keyframes run-pulse { 50% { opacity: 0.3; } }
-.ct-conn { font-size: 10.5px; color: var(--txt-3); }
-.ct-conn.warn { color: var(--warn); }
-.ct-actions { display: flex; align-items: center; gap: 4px; }
-.ghost-btn {
-  height: 26px; padding: 0 9px; border: 1px solid transparent; border-radius: 8px;
-  background: transparent; color: var(--txt-3); font-size: 11px;
+.chat-main.is-empty {overflow-y:auto; padding-bottom:clamp(32px,12vh,148px)}
+.conversation-head {
+  flex:none; display:flex; align-items:center; min-height:62px; gap:12px;
+  padding:12px var(--chat-gutter); background:var(--header-bg);border-bottom:1px solid var(--line);
 }
-.ghost-btn:hover { color: var(--txt-2); border-color: var(--line); background: rgba(255, 255, 255, 0.035); }
-.ghost-btn.danger:hover { color: var(--sev); border-color: rgba(229, 134, 127, 0.3); }
-.ghost-btn:disabled { opacity: 0.5; }
-.rail-open { display: inline-flex; align-items: center; gap: 3px; margin-right: 2px; }
-.chat-unavailable {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 0 auto 10px;
-  padding: 10px 14px;
-  border: 1px solid var(--line-hi);
-  border-left: 2px solid var(--warn);
-  border-radius: 8px;
-  background: var(--panel-2);
-  font-size: 13px;
-  color: var(--txt-2);
-  max-width: 720px;
-}
-.chat-unavailable-link {
-  color: var(--acc);
-  text-decoration: none;
-  font-weight: 500;
-  white-space: nowrap;
-}
-.chat-unavailable-link:hover { text-decoration: underline; }
-.chat-error {
-  flex: none;
-  align-self: center;
-  max-width: min(880px, 90%);
-  overflow-wrap: anywhere;
-  margin: 0;
-  padding: 7px 14px;
-  border-radius: 12px;
-  background: var(--sev-bg);
-  color: var(--sev);
-  font-size: 13px;
-  text-align: center;
-}
-.work-dock {
-  flex: none;
-  width: 0;
-  min-width: 0;
-  overflow: hidden;
-  visibility: hidden;
-  border-left: 1px solid rgba(187, 188, 203, 0.09);
-}
-
-.work-edge {
-  flex: none; width: 26px; align-self: stretch; margin: 8px 6px 8px 0;
-  border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
-  color: var(--txt-3); font-size: 12px; writing-mode: vertical-rl; letter-spacing: 2px;
-  cursor: pointer;
-}
-.work-edge:hover { color: var(--txt); border-color: var(--acc); }
-.work-edge.live { color: var(--acc); border-color: var(--acc); }
-
-@media (max-width: 900px) {
-  .chat-top { padding: 0 12px; }
-
-}
+.conversation-head.minimal {background:transparent;border:none;padding-block:8px;min-height:52px}
+.dock-action {margin-inline-start:auto}
+.heading {flex:1;min-width:0}
+h2 {margin:0;font-size:18px;line-height:26px;letter-spacing:-.015em;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meta {display:flex;align-items:center;gap:8px;margin-top:5px;font-size:12px;color:var(--text-secondary)}
+.meta span {border-radius:6px;line-height:22px;padding-inline:8px;background:color-mix(in srgb,var(--line) 46%,transparent)}
+.meta .task {color:var(--brand-text);background:var(--brand-soft);font-weight:550}
+button {display:inline-flex;align-items:center;justify-content:center;gap:5px;cursor:pointer;color:var(--brand);background:transparent;border:none;border-radius:8px;font:inherit}
+.head-action {width:36px;height:36px;flex:none;color:var(--text-secondary)}
+button:hover,.head-action[aria-expanded=true] {background:var(--hover);color:var(--brand)}
+.welcome-title {display:grid;justify-items:center;text-align:center;gap:16px}
+.welcome-title img {object-fit:contain}
+h1 {font-size:clamp(23px,3.6cqw,31px);font-weight:650;margin:0;line-height:1.4;letter-spacing:-.02em}
+.sending {font-size:12px;color:var(--text-muted);align-self:flex-end}
+.notice {display:flex;gap:10px;align-items:center;margin:4px auto;max-width:min(90%,880px);font-size:13px;color:var(--text-secondary);overflow-wrap:anywhere}
+.notice button {flex:none;height:32px;padding-inline:8px}
+.error {color:var(--danger)}
+@media(max-height:560px){.chat-main.is-empty{padding-bottom:12px}.welcome-title img{display:none}}
+@container conversation (max-width:520px){h2{font-size:16px}.conversation-head{gap:6px;padding:9px 12px}.meta{gap:4px}.meta span{padding-inline:5px}.welcome-title img{width:44px;height:44px}}
 </style>

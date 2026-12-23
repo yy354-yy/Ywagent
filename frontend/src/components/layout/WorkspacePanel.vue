@@ -3,7 +3,6 @@
  * 没有数据时显示诚实空态，不构造规则版本、分析进度或置信度。 */
 import { computed, ref, watch } from 'vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import AgentOrb from '@/components/chat/AgentOrb.vue'
 import { useSessionStore } from '@/stores/session'
 import type { Citation } from '@/api/types'
 import {
@@ -20,7 +19,7 @@ const DISPOSITION_TYPE_TEXT: Record<string, string> = {
   create_ticket: '建单（历史）',
 }
 
-const emit = defineEmits<{ collapse: []; cite: [source: Citation] }>()
+const emit = defineEmits<{ cite: [source: Citation] }>()
 const session = useSessionStore()
 const tab = ref<'analysis' | 'run' | 'sources'>('analysis')
 
@@ -59,10 +58,9 @@ const citations = computed<Citation[]>(() => {
 })
 
 const nodes = computed(() => session.runNodes)
-const doneNodes = computed(() => nodes.value.filter((n) => ['SUCCESS', 'SUCCEEDED', 'FAILED', 'SKIPPED'].includes(n.status)).length)
 
 /* 打开工作区时落到有内容的那一页，避免先看到空态 */
-watch([fact, citations, nodes], () => {
+watch([fact, citations, () => nodes.value.length], () => {
   if (tab.value !== 'analysis' || fact.value) return
   if (citations.value.length) tab.value = 'sources'
   else if (nodes.value.length) tab.value = 'run'
@@ -92,33 +90,14 @@ function sectionLeaf(path?: string | null): string {
   const leaf = raw.split(' / ').pop() || raw
   return leaf.length > 24 ? `${leaf.slice(0, 24)}…` : leaf
 }
-const chip = computed(() => ({
-  idle: '待开始',
-  running: '分析中',
-  completed: '已完成',
-  failed: '失败',
-  canceled: '已取消',
-}[session.runStatus]))
 </script>
 
 <template>
-  <aside class="work m-rail" aria-label="运行工作区">
-    <header class="work-head">
-      <AgentOrb :size="20" :state="session.runStatus === 'running' ? 'thinking' : 'idle'" />
-      <div class="wh-title">
-        <span class="wh-kicker">WORKSPACE</span>
-        <span class="wh-name">运行工作区</span>
-      </div>
-      <span class="wh-run" :class="`is-${session.runStatus}`"><i />{{ chip }}</span>
-      <button class="wh-fold focusable" type="button" title="收起工作区" @click="emit('collapse')">
-        <AppIcon name="chevronRight" :size="13" />
-      </button>
-    </header>
-
+  <aside class="work" aria-label="会话详情">
     <nav class="work-tabs" aria-label="工作区视图">
       <button type="button" class="wt" :class="{ on: tab === 'analysis' }" @click="tab = 'analysis'">分析</button>
       <button type="button" class="wt" :class="{ on: tab === 'run' }" @click="tab = 'run'">
-        运行<em v-if="nodes.length">{{ doneNodes }}/{{ nodes.length }}</em>
+        执行过程
       </button>
       <button type="button" class="wt" :class="{ on: tab === 'sources' }" @click="tab = 'sources'">
         来源<em v-if="citations.length">{{ citations.length }}</em>
@@ -190,8 +169,7 @@ const chip = computed(() => ({
         </template>
         <div v-else class="none-state">
           <AppIcon name="activity" :size="18" />
-          <p>本轮还没有返回事实卡。</p>
-          <span>事件类问题会在这里给出结论、候选根因与影响范围。</span>
+          <p>暂无分析结果</p>
         </div>
       </template>
 
@@ -218,8 +196,7 @@ const chip = computed(() => ({
         </div>
         <div v-else class="none-state">
           <AppIcon name="git" :size="18" />
-          <p>还没有收到运行节点。</p>
-          <span>发送问题后，节点会按实际执行顺序出现在这里。</span>
+          <p>暂无执行记录</p>
         </div>
       </template>
 
@@ -240,8 +217,7 @@ const chip = computed(() => ({
         </div>
         <div v-else class="none-state">
           <AppIcon name="doc" :size="18" />
-          <p>本轮回答没有引用来源。</p>
-          <span>知识库命中后会在这里列出文档、版本与命中段。</span>
+          <p>暂无引用</p>
         </div>
       </template>
     </div>
@@ -262,80 +238,6 @@ const chip = computed(() => ({
   backdrop-filter: blur(28px) saturate(1.1);
   -webkit-backdrop-filter: blur(28px) saturate(1.1);
 }
-.work-head {
-  flex: none;
-  height: 46px;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 0 10px 0 16px;
-  border-bottom: 1px solid var(--line);
-}
-.wh-title {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-.wh-kicker {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  letter-spacing: 0.16em;
-  color: var(--txt-3);
-}
-.wh-name {
-  font-size: 12px;
-  font-weight: 650;
-  color: var(--txt);
-}
-.wh-run {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 10px;
-  color: var(--txt-3);
-}
-.wh-run i {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--txt-3);
-}
-.wh-run.is-running i {
-  background: var(--warn);
-  animation: wr 1.5s ease-in-out infinite;
-}
-.wh-run.is-completed i {
-  background: var(--ok);
-}
-.wh-run.is-failed i {
-  background: var(--sev);
-}
-.wh-run.is-canceled i {
-  background: var(--warn);
-}
-@keyframes wr {
-  50% {
-    opacity: 0.3;
-  }
-}
-.wh-fold {
-  flex: none;
-  width: 24px;
-  height: 24px;
-  display: grid;
-  place-items: center;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--txt-3);
-}
-.wh-fold:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--txt-2);
-}
-
 .work-tabs {
   flex: none;
   display: flex;

@@ -9,6 +9,7 @@ import './styles/pearl.css'
 import './styles/workspace.css'
 import './styles/pearl-next.css'
 import './styles/controls.css'
+import './styles/chat-tokens.css'
 
 /* 主题切换（深/浅）：持久化于 localStorage('ywagent.theme')，默认浅色。
  * 浅色以 body.ui-light 作用域覆盖同一套 token，无需重载页面。

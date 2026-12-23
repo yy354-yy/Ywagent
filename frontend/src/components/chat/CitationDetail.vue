@@ -1,19 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { Citation } from '@/api/types'
 import { ApiClientError } from '@/api/client'
 import { fetchKnowledgeChunks } from '@/api/endpoints'
-import BaseModal from '@/components/ui/BaseModal.vue'
-import BaseButton from '@/components/ui/BaseButton.vue'
-
 const props = defineProps<{ source: Citation }>()
-const emit = defineEmits<{ close: [] }>()
-const open = ref(false)
-onMounted(() => { open.value = true })
+const emit = defineEmits<{ located: [text: string, page: number | null] }>()
 const text = ref('')
 const error = ref('')
 const loading = ref(false)
 const retry = ref(0)
+const locked = ref(false)
 const heading = computed(() => {
   const c = props.source
   return [c.doc_name || c.doc_id, c.version && 'v' + c.version,
@@ -24,6 +20,7 @@ const heading = computed(() => {
 watch([() => props.source, retry], async ([c], _, onCleanup) => {
   let stale = false
   onCleanup(() => { stale = true })
+  locked.value = false
   error.value = text.value = ''
   loading.value = true
   try {
@@ -46,6 +43,7 @@ watch([() => props.source, retry], async ([c], _, onCleanup) => {
         : row.seq === seq)
       if (hit && String(hit.docVersionId) === String(c.document_version_id)) {
         text.value = hit.content
+        emit('located', hit.content, hit.pageNo)
         if (!text.value) error.value = '该分段正文为空。'
         return
       }
@@ -63,6 +61,7 @@ watch([() => props.source, retry], async ([c], _, onCleanup) => {
   } catch (e) {
     if (stale) return
     const status = e instanceof ApiClientError ? e.status : 0
+    locked.value = [401,403,404,410].includes(status)
     error.value = status === 403 ? '当前账号无权查看该知识库原文。'
       : status === 404 ? '该文档版本已不可用。' : '分段读取失败，请稍后重试。'
   } finally {
@@ -72,19 +71,19 @@ watch([() => props.source, retry], async ([c], _, onCleanup) => {
 </script>
 
 <template>
-  <BaseModal :open="open" title="命中分段" :description="heading" :width="760"
-    close-on-esc close-on-backdrop @update:open="emit('close')">
+  <details :open="!!error">
+    <summary>{{ heading }} · 查看命中分段</summary>
     <div v-if="loading" role="status">正在读取分段正文…</div>
     <div v-else-if="error" role="alert">{{ error }}</div>
     <div v-else class="passage">{{ text }}</div>
-    <template #footer>
-      <BaseButton v-if="error" @click="retry++">重新读取</BaseButton>
-      <BaseButton @click="emit('close')">关闭</BaseButton>
-    </template>
-  </BaseModal>
+    <button v-if="error && !locked" @click="retry++">重新读取</button>
+  </details>
 </template>
 
 <style scoped>
+details {padding:8px 14px;border-bottom:1px solid var(--line);background:var(--surface);color:var(--text-secondary);max-height:38%;overflow:auto;overflow-wrap:anywhere}
+summary {cursor:pointer;line-height:1.7;color:var(--brand)}
+button {background:transparent;color:var(--brand);border:none;cursor:pointer;padding:6px}
 .passage {
   max-height: 55vh;
   overflow-y: auto;
@@ -92,6 +91,6 @@ watch([() => props.source, retry], async ([c], _, onCleanup) => {
   overflow-wrap: anywhere;
   line-height: 1.85;
   font-size: 14px;
-  color: var(--txt);
+  color: var(--text);
 }
 </style>

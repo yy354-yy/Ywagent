@@ -20,6 +20,7 @@ const TERMINAL_EVENTS: ReadonlySet<string> = new Set([
 
 export interface SseOptions {
   url: string
+  runId?: string
   body?: unknown
   signal?: AbortSignal
   /** 重连场景判定回调：服务端断开且非正常结束时给出 hint，由调用方决定是否 resume */
@@ -49,7 +50,7 @@ export interface SseHandle {
 /** 按行增量解析 SSE 文本 → 事件（id 行即 sequence，单调递增） */
 export function parseSseChunk(buffer: string): { events: SseEvent[]; rest: string } {
   const events: SseEvent[] = []
-  const blocks = buffer.split('\n\n')
+  const blocks = buffer.replace(/\r\n/g, '\n').split('\n\n')
   const rest = blocks.pop() ?? ''
   for (const block of blocks) {
     let id: number | null = null
@@ -126,10 +127,12 @@ export function subscribeSse(
   }
 
   const dispatch = (ev: SseEvent) => {
-    const seen = lastByRun.get(ev.runId)
-    if (seen !== undefined && ev.id <= seen) return // 乱序/重复丢弃（< 上次及重复）
+    if (closed || controller.signal.aborted || (options.runId && ev.runId !== options.runId)) return false
+    const seen = lastByRun.get(ev.runId) ?? lastEventId
+    if (seen !== undefined && ev.id <= seen) return false
     lastByRun.set(ev.runId, ev.id)
     onEvent(ev)
+    return true
   }
 
   const done = (async () => {
@@ -203,8 +206,13 @@ export function subscribeSse(
           const parsed = parseSseChunk(buffer)
           buffer = parsed.rest
           for (const ev of parsed.events) {
-            dispatch(ev)
-            if (TERMINAL_EVENTS.has(ev.event)) terminated = true
+            if (!dispatch(ev)) continue
+            if (TERMINAL_EVENTS.has(ev.event)) {
+              if (inferResumeHint([ev]) === 'BUFFER_EXPIRED') onResumeNeeded?.('BUFFER_EXPIRED')
+              terminated = true
+              void reader.cancel().catch(() => {})
+              break
+            }
           }
           if (terminated) break
         }

@@ -60,11 +60,22 @@ class MemoryManager:
 
     # ---- 会话 ---------------------------------------------------------------
 
+    @staticmethod
+    def lock_active_session(session: Any, session_id: int | None) -> None:
+        # Serialize run creation and candidate writes with conversation soft deletion.
+        active = session.scalar(select(SessionState.session_id).where(
+            SessionState.session_id == session_id,
+            SessionState.dynamic_state_json["deleted_at"].as_string().is_(None),
+        ).with_for_update())
+        if active is None:
+            raise ApiError("COMMON-0404", details={"resource": "session"})
+
     def require_session(self, session_public_id: str) -> SessionState:
         """按 public_id 取会话；不存在 → COMMON-0404。"""
         with self._session() as session:
             row = session.execute(
-                select(SessionState).where(SessionState.public_id == session_public_id)
+                select(SessionState).where(SessionState.public_id == session_public_id,
+                                           SessionState.dynamic_state_json["deleted_at"].as_string().is_(None))
             ).scalar_one_or_none()
             if row is None:
                 raise ApiError("COMMON-0404", details={"resource": "session", "id": session_public_id})
@@ -110,7 +121,8 @@ class MemoryManager:
         """JSON patch 合并 + state_revision CAS；影响 0 行 → COMMON-1409。"""
         with self._session() as session, session.begin():
             row = session.execute(
-                select(SessionState).where(SessionState.public_id == session_public_id)
+                select(SessionState).where(SessionState.public_id == session_public_id,
+                                           SessionState.dynamic_state_json["deleted_at"].as_string().is_(None))
             ).scalar_one_or_none()
             if row is None:
                 raise ApiError("COMMON-0404", details={"resource": "session", "id": session_public_id})
@@ -185,7 +197,8 @@ class MemoryManager:
             result = session.execute(
                 select(CandidateSet, SessionState.user_id)
                 .join(SessionState, SessionState.session_id == CandidateSet.session_id)
-                .where(CandidateSet.public_id == cs_public_id)
+                .where(CandidateSet.public_id == cs_public_id,
+                       SessionState.dynamic_state_json["deleted_at"].as_string().is_(None))
             ).one_or_none()
         if result is None:
             raise ApiError("COMMON-0404", details={"resource": "candidate_set", "id": cs_public_id})
@@ -205,6 +218,7 @@ class MemoryManager:
             raise ApiError("AUTH-1403", details={"candidate_set_id": cs_public_id, "required": missing})
 
         with self._session() as session, session.begin():
+            self.lock_active_session(session, row.session_id)
             result = session.execute(
                 update(CandidateSet)
                 .where(

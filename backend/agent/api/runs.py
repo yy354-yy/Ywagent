@@ -33,7 +33,8 @@ agent_router = APIRouter(prefix="/api/v1", tags=["agent"])
 
 TERMINAL_EVENTS = {"run.completed", "run.failed", "run.canceled", "run.interrupted"}
 RESTRICTED_EVENTS = {"tool.completed", "evidence.ready", "candidates.ready",
-                     "text.delta", "citations.ready"}
+                     "text.delta", "citations.ready", "retrieval.progress",
+                     "reasoning.delta", "reasoning.done"}
 HEARTBEAT_INTERVAL_S = 15.0
 TAIL_POLL_INTERVAL_S = 0.4
 
@@ -57,7 +58,7 @@ class SendMessageRequest(BaseModel):
     client_message_id: str = Field(min_length=1, max_length=64)
     capability: str = Field(default="AUTO", pattern="^(AUTO|QA|RETRIEVAL|GENERATION|RCA)$")
     context: dict[str, Any] = Field(default_factory=dict)
-    images: list[InlineImage] = Field(default_factory=list, max_length=6)
+    images: list[InlineImage] = Field(default_factory=list, max_length=12)
 
 
 class SelectCandidateRequest(BaseModel):

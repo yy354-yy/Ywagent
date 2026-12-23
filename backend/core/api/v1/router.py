@@ -19,6 +19,7 @@ from backend.core.api.v1 import (
     jobs,
     knowledge,
     menus,
+    message_attachments,
     metrics,
     model,
     notify_channels,
@@ -63,6 +64,7 @@ api_v1_router.include_router(graph_connections.router)
 api_v1_router.include_router(knowledge.router)
 api_v1_router.include_router(assistant.router)
 api_v1_router.include_router(conversation.router)
+api_v1_router.include_router(message_attachments.router)
 api_v1_router.include_router(conversation.audit_router)
 api_v1_router.include_router(preferences.router)
 api_v1_router.include_router(report.router)

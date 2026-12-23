@@ -26,6 +26,21 @@ _MESSAGE = Table(
 )
 
 
+def conversation_title(question: str | None, title: str | None = None, summary: str | None = None) -> str:
+    """Only display user-facing text, never the serialized attachment block."""
+    for value in (title, summary, question):
+        if not value or not isinstance(value, str):
+            continue
+        body, marker, attachments = value.partition('<user_attachments>')
+        label = ' '.join(body.split())
+        if marker and label in ('', '请分析我上传的附件'):
+            match = re.search(r'^【附件：([^】\r\n]+)】', attachments, re.M)
+            label = match.group(1) if match else ''
+        if label:
+            return label if value is title or len(label) <= 40 else label[:40] + '…'
+    return ''
+
+
 class ConversationService:
     @transactional()
     def open_for_message(self, user_id: int, assistant_id: str, client_message_id: str) -> str:
@@ -39,6 +54,7 @@ class ConversationService:
         params = {"owner": user_id, "assistant": assistant_id, "client": client_message_id}
         existing = session.execute(text(
             "SELECT public_id FROM session_state WHERE user_id = :owner "
+            "AND dynamic_state_json->>'deleted_at' IS NULL "
             "AND dynamic_state_json->'initial_message'->>'assistant' = :assistant "
             "AND dynamic_state_json->'initial_message'->>'client_message_id' = :client"
         ), params).scalar_one_or_none()
@@ -58,25 +74,62 @@ class ConversationService:
         params = {"user_id": user_id, "limit": page_size, "offset": (page - 1) * page_size}
         rows = session.execute(text(
             "SELECT s.public_id AS conversation_id, s.created_at, s.last_active_at, "
+            "       COALESCE(s.dynamic_state_json->>'manual_title', s.dynamic_state_json->>'title') AS saved_title, "
+            "       s.dynamic_state_json->>'summary' AS saved_summary, "
             "       (SELECT m.content FROM message m "
             "         WHERE m.session_id = s.session_id AND m.role = 'user' "
             "         ORDER BY m.message_id ASC LIMIT 1) AS first_question, "
             "       (SELECT count(*) FROM message m2 WHERE m2.session_id = s.session_id) AS message_count "
             "FROM session_state s "
-            "WHERE s.user_id = :user_id "
+            "WHERE s.user_id = :user_id AND s.dynamic_state_json->>'deleted_at' IS NULL "
             "ORDER BY COALESCE(s.last_active_at, s.created_at) DESC, s.session_id DESC "
             "LIMIT :limit OFFSET :offset"
         ), params).mappings().all()
         total = session.execute(text(
-            "SELECT count(*) FROM session_state WHERE user_id = :user_id"
+            "SELECT count(*) FROM session_state WHERE user_id = :user_id "
+            "AND dynamic_state_json->>'deleted_at' IS NULL"
         ), {"user_id": user_id}).scalar_one()
         data = []
         for row in rows:
             item = dict(row)
-            title = " ".join(str(item.pop("first_question") or "").split())
-            item["title"] = (title[:40] + "…") if len(title) > 40 else title
+            item["title"] = conversation_title(
+                item.pop("first_question"), item.pop("saved_title", None), item.pop("saved_summary", None),
+            )
             data.append(item)
         return {"data": data, "page": page, "page_size": page_size, "total": total}
+
+    @transactional()
+    def delete_conversation(self, conversation_id: str, user_id: int) -> dict[str, Any]:
+        """Only remove from the owner's history. Run creation locks this same row."""
+        session = current_session()
+        row = session.execute(text(
+            "SELECT session_id, dynamic_state_json FROM session_state "
+            "WHERE public_id = :pid AND user_id = :uid FOR UPDATE"
+        ), {"pid": conversation_id, "uid": user_id}).one_or_none()
+        if row is None:
+            raise ApiError("COMMON-0404", details={"resource": "conversation"})
+        state = dict(row.dynamic_state_json or {})
+        if state.get("deleted_at") is not None:
+            return {"conversation_id": conversation_id, "deleted": True}
+        active = session.execute(text(
+            "SELECT 1 FROM agent_run WHERE session_id = :sid "
+            "AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELED', 'INTERRUPTED') LIMIT 1"
+        ), {"sid": row.session_id}).scalar_one_or_none()
+        if active is not None:
+            raise ApiError("COMMON-1409", "对话正在运行，请先停止或等待完成后再删除。",
+                           details={"reason": "conversation_running"})
+        now = utcnow()
+        state["deleted_at"] = now.isoformat()
+        session.execute(text(
+            "UPDATE session_state SET dynamic_state_json = CAST(:state AS JSON), "
+            "state_revision = state_revision + 1, updated_at = :now, updated_by = :actor "
+            "WHERE session_id = :sid"
+        ), {"state": json.dumps(state, ensure_ascii=False), "now": now,
+            "actor": str(user_id), "sid": row.session_id})
+        record(session, event_code="conversation_deleted", subject_type="USER",
+               subject_id=str(user_id), object_type="CONVERSATION", object_id=conversation_id,
+               detail={"deleted_at": state["deleted_at"]}, created_by=str(user_id))
+        return {"conversation_id": conversation_id, "deleted": True}
 
     @transactional()
     def list_all_conversations(
@@ -187,14 +240,15 @@ class ConversationService:
         }
 
     @transactional()
-    def effective_policy(self, conversation_id: str, user_id: int | None = None) -> dict[str, Any]:
+    def effective_policy(self, conversation_id: str, user_id: int | None = None, *,
+                         audit: bool = False) -> dict[str, Any]:
         """当前生效策略：内置默认 ← 助手活动发布 ← 会话覆盖。"""
         session = current_session()
         row = session.execute(text(
             "SELECT session_id, user_id, dynamic_state_json, state_revision "
             "FROM session_state WHERE public_id = :pid"
         ), {"pid": conversation_id}).one_or_none()
-        if row is None:
+        if row is None or (not audit and (row.dynamic_state_json or {}).get("deleted_at") is not None):
             raise ApiError("COMMON-0404", details={
                 "resource": "conversation", "id": conversation_id})
         if user_id is not None and int(row.user_id) != int(user_id):
@@ -216,7 +270,7 @@ class ConversationService:
             "SELECT session_id, user_id, dynamic_state_json, state_revision "
             "FROM session_state WHERE public_id = :pid"
         ), {"pid": conversation_id}).one_or_none()
-        if row is None:
+        if row is None or (row.dynamic_state_json or {}).get("deleted_at") is not None:
             raise ApiError("COMMON-0404", details={
                 "resource": "conversation", "id": conversation_id})
         if int(row.user_id) != int(user_id):
@@ -244,7 +298,8 @@ class ConversationService:
         result = session.execute(text(
             "UPDATE session_state SET dynamic_state_json = CAST(:state AS JSON), "
             "state_revision = :next, updated_at = :now "
-            "WHERE session_id = :sid AND state_revision = :expected"
+            "WHERE session_id = :sid AND state_revision = :expected "
+            "AND dynamic_state_json->>'deleted_at' IS NULL"
         ), {
             "state": json.dumps(state, ensure_ascii=False),
             "next": next_revision, "now": utcnow(),
@@ -385,10 +440,11 @@ class ConversationService:
         return {"key": pref_key, "deleted": True}
 
     @staticmethod
-    def _session_row(session: Any, conversation_id: str) -> Any:
+    def _session_row(session: Any, conversation_id: str, *, audit: bool = False, lock: bool = False) -> Any:
+        active = "" if audit else " AND dynamic_state_json->>'deleted_at' IS NULL"
         row = session.execute(text(
             "SELECT session_id, user_id, created_at, last_active_at "
-            "FROM session_state WHERE public_id = :pid"
+            "FROM session_state WHERE public_id = :pid" + active + (" FOR UPDATE" if lock else "")
         ), {"pid": conversation_id}).one_or_none()
         if row is None:
             raise ApiError("COMMON-0404", details={"resource": "conversation", "id": conversation_id})
@@ -399,7 +455,7 @@ class ConversationService:
         self, conversation_id: str, client_message_id: str, content: str, run_id: str,
     ) -> dict[str, Any]:
         session = current_session()
-        conversation = self._session_row(session, conversation_id)
+        conversation = self._session_row(session, conversation_id, lock=True)
         public_id = new_public_id()
         now = utcnow()
         upsert(session, _MESSAGE, ("session_id", "client_message_id"), {
@@ -426,7 +482,7 @@ class ConversationService:
         self, conversation_id: str, role: str, content: dict[str, Any], run_id: str,
     ) -> str:
         session = current_session()
-        conversation = self._session_row(session, conversation_id)
+        conversation = self._session_row(session, conversation_id, lock=True)
         public_id = new_public_id()
         now = utcnow()
         session.execute(insert(_MESSAGE).values(
@@ -441,13 +497,15 @@ class ConversationService:
         session = current_session()
         session.execute(update(_MESSAGE).where(
             _MESSAGE.c.public_id == message_id, _MESSAGE.c.role == "assistant",
+            text("EXISTS (SELECT 1 FROM session_state s WHERE s.session_id = message.session_id "
+                 "AND s.dynamic_state_json->>'deleted_at' IS NULL FOR UPDATE)"),
         ).values(content=json.dumps({**content, "status": status}, ensure_ascii=False),
                  updated_at=utcnow(), updated_by="agent"))
 
     @transactional()
-    def list_messages(self, conversation_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def list_messages(self, conversation_id: str, limit: int = 50, *, audit: bool = False) -> list[dict[str, Any]]:
         session = current_session()
-        conversation = self._session_row(session, conversation_id)
+        conversation = self._session_row(session, conversation_id, audit=audit)
         perm_version = AuthorizationService().resolve_permissions(conversation.user_id)["perm_version"]
         rows = session.execute(text(
             "SELECT public_id, role, content, created_at FROM message WHERE session_id = :id "

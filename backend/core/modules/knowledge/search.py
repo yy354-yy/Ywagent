@@ -26,6 +26,7 @@ from backend.core.engines.retrieval.engine import (
 )
 from backend.core.infrastructure.search import extract_exact_terms, tokenize
 from backend.settings import get_settings
+from backend.shared.common.retrieval_progress import observe_channel
 
 logger = logging.getLogger(__name__)
 
@@ -353,9 +354,18 @@ class KnowledgeSearchService:
                     "degraded": [], "total": 0}
 
         degraded: list[str] = []
-        exact = self.exact_channel(session, query, version_ids) if keyword_weight != 0 else []
-        keyword = self.keyword_channel(session, query, version_ids) if keyword_weight != 0 else []
-        vector = self.vector_channel(session, query, version_ids, degraded) if keyword_weight != 1 else []
+        exact, keyword, vector = [], [], []
+        if keyword_weight != 0:
+            with observe_channel('exact') as progress:
+                exact = self.exact_channel(session, query, version_ids)
+                progress['count'] = len(exact)
+            with observe_channel('keyword') as progress:
+                keyword = self.keyword_channel(session, query, version_ids)
+                progress.update(count=len(keyword), degraded=bool(self.keyword_degraded))
+        if keyword_weight != 1:
+            with observe_channel('vector') as progress:
+                vector = self.vector_channel(session, query, version_ids, degraded)
+                progress.update(count=len(vector), degraded=bool(degraded))
         if self.keyword_degraded:
             degraded.append(self.keyword_degraded)
         channels: dict[str, list[ChannelHit]] = {

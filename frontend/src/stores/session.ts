@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import { newTimeline, updateTimeline, type Timeline } from './runTimeline'
 import type {
   CandidateSet,
   ChatMessage,
@@ -10,7 +11,7 @@ import type {
   SseEvent,
 } from '@/api/types'
 
-/** 常见运行失败码 → 值班可读文案（未知码保留原码） */
+/** 常见运行失败码 → 值班可读文案（未知码不暴露内部细节） */
 const RUN_ERROR_TEXT: Record<string, string> = {
   'AGENT-1420': '事件缓冲已过期，请重新发送问题',
   'AGENT-1002': '当前会话已有运行中的任务，请稍后再试',
@@ -25,7 +26,10 @@ export const useSessionStore = defineStore('session', () => {
   const runStatus = ref<'idle' | 'running' | 'completed' | 'failed' | 'canceled'>('idle')
   const connectionState = ref<'idle' | 'connecting' | 'open' | 'retrying' | 'offline' | 'done'>('idle')
   const lastSequence = ref(0)
-  const messages = ref<ChatMessage[]>([])
+  const messages = ref<(ChatMessage & {
+    timeline?: Timeline; createdAt?: string; serverId?: string
+    historyFiles?: Array<{ name: string; text: string }>
+  })[]>([])
   const candidateSet = ref<CandidateSet | null>(null)
   const runNotice = ref('')
   const runNoticeTone = ref<'info' | 'warn' | 'error'>('info')
@@ -49,8 +53,8 @@ export const useSessionStore = defineStore('session', () => {
     return { msg: stored, part: stored.parts[0] as Extract<MessagePart, { kind: 'ai' }> }
   }
 
-  function pushPart(part: MessagePart) {
-    messages.value.push({ id: `msg-${messages.value.length + 1}`, parts: [part] })
+  function pushPart(part: MessagePart, createdAt?: string) {
+    messages.value.push({ id: `msg-${messages.value.length + 1}`, parts: [part], createdAt })
   }
 
   function sendUser(text: string, attachments: string[] = []) {
@@ -63,11 +67,13 @@ export const useSessionStore = defineStore('session', () => {
     runId.value = id
     runStatus.value = 'running'
     runMessageStart = messages.value.length
+    const timeline = newTimeline(id)
+    messages.value.push({ id: `run-${id}-${runMessageStart}`, parts: [], timeline })
     connectionState.value = 'connecting'
     lastSequence.value = 0
     runNotice.value = ''
     runNoticeTone.value = 'info'
-    runNodes.value = []
+    runNodes.value = timeline.stages
     factCard.value = null
     candidateSet.value = null
     cancelRequested.value = false
@@ -77,77 +83,33 @@ export const useSessionStore = defineStore('session', () => {
     connectionState.value = state
   }
 
-  function upsertNode(d: Record<string, unknown>) {
-    const nodeId = String(d.node_id ?? '')
-    if (!nodeId) return
-    const attempt = Number(d.attempt ?? 1) || 1
-    const status = String(d.status ?? '')
-    const durationMs = d.duration_ms == null ? null : Number(d.duration_ms)
-    const row: RunNode = { node_id: nodeId, attempt, status, duration_ms: durationMs }
-    // node.completed 不带 attempt：优先更新同节点的最后一条运行中记录
-    let index = runNodes.value.findIndex((n) => n.node_id === nodeId && n.attempt === attempt)
-    if (index < 0) {
-      for (let i = runNodes.value.length - 1; i >= 0; i -= 1) {
-        if (runNodes.value[i].node_id === nodeId && runNodes.value[i].status === 'RUNNING') {
-          index = i
-          break
-        }
-      }
-    }
-    if (index >= 0) runNodes.value[index] = { ...runNodes.value[index], ...row }
-    else runNodes.value.push(row)
-  }
-
   /** 处理单条 SSE 事件 → 更新会话状态 */
   function applySseEvent(ev: SseEvent) {
-    if (runId.value !== ev.runId) beginRun(ev.runId)
-    lastSequence.value = Math.max(lastSequence.value, ev.id)
+    const timeline = messages.value[runMessageStart]?.timeline
     const d = ev.data
+    if (!timeline || timeline.status !== 'running' || runId.value !== ev.runId || timeline.runId !== ev.runId ||
+        !Number.isSafeInteger(ev.id) || ev.id <= lastSequence.value ||
+        (d.run_id !== undefined && d.run_id !== ev.runId) || (d.sequence !== undefined && d.sequence !== ev.id)) return
+    lastSequence.value = ev.id
+    updateTimeline(timeline, ev)
     switch (ev.event) {
-      case 'run.started':
-        runStatus.value = 'running'
-        break
-      case 'node.started':
-        upsertNode(d)
-        break
-      case 'node.completed':
-        upsertNode(d)
-        break
-      case 'tool.completed':
-        pushPart({
-          kind: 'tool',
-          tool: {
-            tool_name: d.tool_name as string,
-            status: d.status as string,
-            duration_ms: d.duration_ms as number,
-            summary: d.summary as string,
-          },
-        })
-        break
+      // Tool metadata lives under the matching stage, never in the answer body.
       case 'evidence.ready':
         factCard.value = d.fact_card as FactCard
         pushPart({ kind: 'facts', card: factCard.value })
         break
       case 'text.delta': {
         const { part } = ensureAiPart()
-        if (part.kind === 'ai' && part.reasoningLive) part.reasoningLive = false
-        part.text += d.text as string
+        if (typeof d.text === 'string') part.text += d.text
         break
       }
-      case 'reasoning.delta': {
-        const { part } = ensureAiPart()
-        part.reasoning = (part.reasoning ?? '') + (d.text as string)
-        part.reasoningLive = true
+      // Advance sequence for reasoning events without retaining any private content.
+      case 'reasoning.delta':
+      case 'reasoning.done':
         break
-      }
-      case 'reasoning.done': {
-        const { part } = ensureAiPart()
-        part.reasoningLive = false
-        break
-      }
       case 'citations.ready': {
         const { part } = ensureAiPart()
-        part.citations = d.citations as Citation[]
+        part.citations = Array.isArray(d.citations) ? d.citations as Citation[] : []
         // 检索引用通常先于正文到达，流结束时再关闭消息。
         break
       }
@@ -176,9 +138,7 @@ export const useSessionStore = defineStore('session', () => {
         cancelRequested.value = false
         finishStreaming()
         const code = String(d.code ?? d.error_code ?? '')
-        runNotice.value = code
-          ? `运行失败（${code}）：${RUN_ERROR_TEXT[code] ?? String(d.message ?? '请稍后重试')}`
-          : '本次运行失败，请稍后重试'
+        runNotice.value = Object.hasOwn(RUN_ERROR_TEXT, code) ? RUN_ERROR_TEXT[code] : '本次运行失败，请稍后重试'
         runNoticeTone.value = 'error'
         break
       }
@@ -219,7 +179,7 @@ export const useSessionStore = defineStore('session', () => {
 
   function finishStreaming() {
     for (const message of messages.value.slice(runMessageStart)) {
-      for (const part of message.parts) if (part.kind === 'ai') { part.streaming = false; part.reasoningLive = false }
+      for (const part of message.parts) if (part.kind === 'ai') { part.streaming = false }
     }
   }
 
@@ -234,7 +194,7 @@ export const useSessionStore = defineStore('session', () => {
   /** 载入历史会话（只读渲染）：user 进气泡，assistant 进正文 + 引用 */
   function loadHistory(
     id: string,
-    rows: Array<{ role: string; content: string; citations?: Citation[] }>,
+    rows: Array<{ role: string; content: string; citations?: Citation[]; createdAt?: string; messageId?: string }>,
     title = '',
   ) {
     reset()
@@ -244,13 +204,24 @@ export const useSessionStore = defineStore('session', () => {
       if (row.role === 'user') {
         // 历史记录沿用发送时的附件封装，只显示文件名，避免正文混入解析文本。
         const content = row.content || ''
-        const start = content.indexOf('\n<user_attachments>\n【附件：')
+        const start = content.search(/(?:^|\r?\n)<user_attachments>\r?\n【附件：/)
         const text = start < 0 ? content : content.slice(0, start)
-        const attachments = start < 0 ? [] : Array.from(
-          content.slice(start).matchAll(/^【附件：(.+)】\r?$/gm), match => match[1],
-        ).slice(0, 6)
-        pushPart({ kind: 'user', who: '我', text, attachments })
-      } else if (row.content) pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] })
+        const block = start < 0 ? '' : content.slice(start).replace(/\r?\n<\/user_attachments>\s*$/, '')
+        const headers = Array.from(block.matchAll(/^【附件：([^\r\n]+)】(（图片）)?\r?$/gm))
+        const historyFiles: Array<{ name: string; text: string }> = []
+        for (const [i, match] of headers.entries()) {
+          const name = match[1].replace(/(\.pdf) 第\d+页$/i, '$1')
+          if (match[1] !== name && historyFiles.at(-1)?.name === name) continue
+          if (/\.pdf（说明）$/i.test(name) && historyFiles.at(-1)?.name === name.slice(0,-4)) continue
+          const body = block.slice(match.index! + match[0].length, headers[i+1]?.index)
+          historyFiles.push({ name, text: match[2] ? '' : body.replace(/^\n/, '').replace(/(?:\r?\n){2}$/, '') })
+          if (historyFiles.length === 12) break
+        }
+        pushPart({ kind: 'user', who: '我', text, attachments: historyFiles.map(f => f.name) }, row.createdAt)
+        if (historyFiles.length) Object.assign(messages.value.at(-1)!, { serverId: row.messageId, historyFiles })
+      } else if (row.role === 'assistant' && row.content) {
+        pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] }, row.createdAt)
+      }
     }
   }
 

@@ -20,6 +20,7 @@ import anyio
 from backend.shared import contracts
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
+from backend.shared.common.retrieval_progress import observe_channel
 from backend.shared.common.timeutil import utcnow
 
 from ..models import ToolInvocation
@@ -110,11 +111,18 @@ class ToolExecutor:
             self._audit(run_id, spec, args_digest, "VALIDATION", None, None, "COMMON-0422")
             raise ApiError("COMMON-0422", details={"tool": name, "missing": missing_keys})
 
+        def invoke():
+            if name != 'graph.query':
+                return handler(args, run_token)
+            with observe_channel('graph') as progress:
+                response = handler(args, run_token)
+                if isinstance(response, dict) and isinstance(response.get('paths'), list):
+                    progress['count'] = len(response['paths'])
+                return response
+
         try:
             with anyio.fail_after(spec.timeout_s):
-                result = await anyio.to_thread.run_sync(
-                    lambda: handler(args, run_token)
-                )
+                result = await anyio.to_thread.run_sync(invoke)
         except TimeoutError as exc:
             self._audit(run_id, spec, args_digest, "TIMEOUT", int((time.monotonic() - started) * 1000), None, "TOOL-1504")
             raise ApiError("TOOL-1504", details={"tool": name, "timeout_s": spec.timeout_s}) from exc

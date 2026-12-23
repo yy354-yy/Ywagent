@@ -1,0 +1,108 @@
+/* Limit the workbench palette to chat, including the teleported reader. */
+body :is(.app-frame.is-chat, .chat-shell, .preview, .dock.full, .ops-review) {
+  color-scheme: dark;
+  --app-bg: #10151e;
+  --sidebar-bg: #151c28;
+  --header-bg: #151c27;
+  --surface: #1a2230;
+  --surface-muted: #202b3a;
+  --workspace-canvas: #0c1119;
+  --paper: #fff;
+  --line: #2c394b;
+  --line-strong: #415169;
+  --text: #e6ecf5;
+  --text-secondary: #a8b7cc;
+  --text-muted: #91a1b7;
+  --brand: #82acff;
+  --brand-hover: #9abeff;
+  --brand-solid: #3268d6;
+  --brand-soft: #253d63;
+  --brand-text: #b6cfff;
+  --focus: #82acff;
+  --success: #5cc892;
+  --warning: #f1be6d;
+  --danger: #f28c91;
+  --overlay: rgb(0 0 0 / 58%);
+  --shadow-card: 0 2px 10px rgb(0 0 0 / 18%);
+  --shadow-float: 0 14px 36px rgb(0 0 0 / 30%);
+  --shadow-paper: 0 4px 20px rgb(0 0 0 / 32%);
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-full: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --duration-fast: 120ms;
+  --duration-normal: 180ms;
+  --duration-split: 220ms;
+  --ease-standard: cubic-bezier(.2,.75,.2,1);
+  --font-ui: Inter, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
+  --sidebar-w: clamp(248px, 18.1vw, 312px);
+  --sidebar-collapsed-w: 60px;
+  --chat-content-max: 880px;
+  --chat-gutter: 24px;
+  --txt: var(--text);
+  --txt-2: var(--text-secondary);
+  --txt-3: var(--text-muted);
+  --ink-surface: var(--surface);
+  --panel: var(--surface);
+  --panel-2: var(--surface-muted);
+  --raised: var(--surface-muted);
+  --hover: color-mix(in srgb, var(--brand) 7%, transparent);
+  --acc: var(--brand);
+  --ok: var(--success);
+  --warn: var(--warning);
+  --sev: var(--danger);
+  --line-hi: var(--line-strong);
+  color: var(--text);
+  font-family: var(--font-ui);
+}
+body.ui-light :is(.app-frame.is-chat, .chat-shell, .preview, .dock.full, .ops-review) {
+  color-scheme: light;
+  --app-bg: #fcfdfe;
+  --sidebar-bg: #f4f7fc;
+  --header-bg: #f8fafe;
+  --surface: #fff;
+  --surface-muted: #f7f9fd;
+  --workspace-canvas: #ecf0f5;
+  --line: #dfe6f0;
+  --line-strong: #cbd7e8;
+  --text: #111c31;
+  --text-secondary: #47566f;
+  --text-muted: #607088;
+  --brand: #1552c9;
+  --brand-hover: #1046b4;
+  --brand-solid: #1552c9;
+  --brand-soft: #dae8fd;
+  --brand-text: #12459f;
+  --success: #24845c;
+  --warning: #996310;
+  --danger: #b83e46;
+  --focus: #4482ee;
+  --overlay: rgb(15 23 42 / 36%);
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 3%), 0 4px 12px rgb(15 23 42 / 5%);
+  --shadow-float: 0 12px 36px rgb(15 23 42 / 11%), 0 2px 8px rgb(15 23 42 / 5%);
+  --shadow-paper: 0 1px 3px rgb(15 23 42 / 7%), 0 8px 22px rgb(15 23 42 / 8%);
+}
+body .app-frame.is-chat, body .workspace .chat-shell {background: var(--app-bg) !important}
+body .app-frame.is-chat .workspace::before,body .app-frame.is-chat .frame-sheen {display:none}
+body .app-frame.is-chat .chat-main .composer {background:transparent}
+:is(.app-frame.is-chat, .dock.full, .preview) :is(a,button,[tabindex]):focus-visible {
+  outline: 2px solid var(--focus);outline-offset: 2px;
+}
+@container conversation (max-width: 680px) {
+  .chat-main > * { --chat-gutter: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.app-frame.is-chat, .dock.full, .preview) * {animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+}

@@ -27,6 +27,7 @@ from sqlalchemy import select, update
 from backend.shared import contracts
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
+from backend.shared.common.retrieval_progress import observer
 from backend.shared.common.timeutil import utcnow
 from backend.shared.persistence.biz_no import next_biz_no
 
@@ -235,6 +236,7 @@ class AgentRuntime:
                              session_public_id, exc_info=True)
             sess_pk = conversation_state.session_id
             with self._session() as session, session.begin():
+                self.memory.lock_active_session(session, sess_pk)
                 biz_no = next_biz_no(session, "RN")
                 run = AgentRun(
                     public_id=new_public_id(), biz_no=biz_no,
@@ -365,6 +367,7 @@ class AgentRuntime:
 
             self.emit(run, run_token, "run.started",
                       {"capability": ctx.capability,
+                       "resolved_capability": ctx.resolved_capability,
                        "release_record_id": ctx.state["assistant"].get("release_record_id")},
                       restricted=False)
             def emit_lifecycle(event: str, payload: dict[str, Any], restricted: bool = False) -> None:
@@ -373,8 +376,12 @@ class AgentRuntime:
                     self._record_node_event(run_public_id, payload)
                 self.emit(self._get_run(run_public_id), run_token, event, payload, restricted)
 
-            await run_graph(resolve_nodes(ctx.resolved_capability), ctx, self.executor,
-                            emit_lifecycle=emit_lifecycle, memory=self.memory)
+            token = observer.set(lambda data: ctx.emit('retrieval.progress', data))
+            try:
+                await run_graph(resolve_nodes(ctx.resolved_capability), ctx, self.executor,
+                                emit_lifecycle=emit_lifecycle, memory=self.memory)
+            finally:
+                observer.reset(token)
             await self._finish_success(run_public_id, session_public_id, ctx)
         except Revoked:
             return  # _revoke 已完成落库与终态事件
@@ -694,8 +701,11 @@ class AgentRuntime:
         run = self._get_run(run_public_id)
         with self._session() as session:
             owner_id = session.scalar(
-                select(SessionState.user_id).where(SessionState.session_id == run.session_id)
+                select(SessionState.user_id).where(SessionState.session_id == run.session_id,
+                    SessionState.dynamic_state_json["deleted_at"].as_string().is_(None))
             )
+        if owner_id is None:
+            raise ApiError("COMMON-0404", details={"resource": "run"})
         if owner_id != user_id:
             raise ApiError("AUTH-1403")
         return run
@@ -758,6 +768,7 @@ class AgentRuntime:
         lock_token = self.memory.acquire_session_lock(session_public_id)
         try:
             with self._session() as session, session.begin():
+                self.memory.lock_active_session(session, sess_pk)
                 biz_no = next_biz_no(session, "RN")
                 run = AgentRun(
                     public_id=new_public_id(), biz_no=biz_no,

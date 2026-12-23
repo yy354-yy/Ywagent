@@ -170,10 +170,11 @@ export async function requestForm<T>(path: string, form: FormData): Promise<T> {
 }
 
 /** 下载二进制资源（附件/原件）：带 Bearer，失败按错误信封抛出 */
-export async function downloadFile(path: string, fallbackName = 'attachment'): Promise<void> {
+export async function fetchOriginal(path: string, signal?: AbortSignal): Promise<Response> {
   const requestId = makeRequestId()
   const token = getToken()
   const res = await fetch(path, {
+    signal,
     headers: {
       'X-Request-ID': requestId,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -204,6 +205,11 @@ export async function downloadFile(path: string, fallbackName = 'attachment'): P
     }
     throw new ApiClientError(res.status, envelope)
   }
+  return res
+}
+
+export async function downloadFile(path: string, fallbackName = 'attachment'): Promise<void> {
+  const res = await fetchOriginal(path)
   const blob = await res.blob()
   let filename = fallbackName
   const disposition = res.headers.get('Content-Disposition') ?? ''

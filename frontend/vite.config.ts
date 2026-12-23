@@ -85,6 +85,8 @@ export default defineConfig({
   },
   server: {
     port: Number(process.env.WEB_PORT ?? 5173),
+    // Windows editors may atomically replace Vue files from locked temporary directories.
+    watch: { ignored: ['**/*.tmpdir/**', '**/*.tmp'] },
     proxy: {
       // VITE_USE_MOCK=false 时联调真实后端（见 env.example）
       '/api': {

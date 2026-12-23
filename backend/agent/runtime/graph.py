@@ -423,6 +423,21 @@ class ComposeNode:
             system_parts.append(
                 "用户已从候选中选定对象：" + safe_json(ctx.resolved_candidate)
             )
+        question = ctx.message_text.partition('<user_attachments>')[0].lower()
+        if any(word in question for word in (
+            '报告', '图表', '可视化', '画图', '绘图', '折线图', '柱状图', '条形图', '饼图', '散点图',
+            '趋势图', '流程图', '拓扑图', '时序图', '关系图', '架构图', 'chart', 'diagram', 'report', 'mermaid',
+        )):
+            system_parts.append(
+                '用户要求图表或分析报告时，优先输出可直接展示的图形，不给生成图片的程序，除非用户明确要求源码。'
+                '有可靠数值时在正文相关段落使用独立的 ```echarts 围栏，内含严格 JSON：'
+                '{"title":"指标名称与单位","type":"line","labels":["分类"],'
+                '"series":[{"name":"指标","data":[1]}]}。type 可选 line、bar、pie、scatter。'
+                '示意结构中的值不可照抄，分类与数据一一对应，只用已有证据，不虚构指标或时间。'
+                '流程、架构、依赖和时序图用独立的 ```mermaid 围栏，使用 flowchart TD 或 sequenceDiagram，'
+                '节点标签用双引号，不加链接、HTML、脚本或样式指令。围栏前后换行，说明和来源放在图外。'
+                '若缺少数据且没有可据实展示的关系，说明需补充什么。'
+            )
         history = await self._history_messages(ctx)
         # 多模态：有图片时按 OpenAI 兼容 content parts 发送（image_url = data URL），
         # 纯文本消息保持原字符串格式（兼容不支持多模态的模型/网关）。
@@ -736,6 +751,8 @@ class ToolQueryNode:
                 tool, dict(params), ctx.run_token, run_id=ctx.run_pk,
                 enabled=enabled.get(tool) is not False,
             )
+        except (Cancelled, Revoked):
+            raise
         except ApiError as exc:
             # 工具异常降级：不编造数据；由 compose 统一发一次确定性提示（不暴露工具名/错误码）
             ctx.state["text"] = _tool_failure(exc)
@@ -1016,7 +1033,10 @@ async def run_graph(
         node = make_node(node_name, executor, memory)
         started = anyio.current_time()
         if emit_lifecycle:
-            emit_lifecycle("node.started", {"node_id": node.name, "status": "RUNNING"}, restricted=False)
+            skipped = (node.name == 'retrieve' and ctx.resolved_capability in ('QA', 'RETRIEVAL')
+                       and not needs_retrieval(ctx.message_text))
+            emit_lifecycle("node.started", {"node_id": node.name, "status": "RUNNING",
+                                            **({'skipped': True} if skipped else {})}, restricted=False)
         try:
             await node.execute(ctx)
         except (Cancelled, Revoked):
