@@ -272,10 +272,10 @@ def test_semantic_layout_build_and_replay_without_llm():
     s2 = Section(section_path="第2章", text="第二章节的正文内容足够长，用于校验偏移。",
                  page_no=2)
     raw = [
-        {"content": "第一段语义内容。", "section_path": "第1章 · 片段1", "page_no": 1},
-        {"content": "第二段语义内容延续。", "section_path": "第1章 · 片段2", "page_no": 1},
+        {"content": "第一段语义内容。", "section_path": "第1章 · 语义1", "page_no": 1},
+        {"content": "第二段语义内容延续。", "section_path": "第1章 · 语义2", "page_no": 1},
         {"content": "第二章节的正文内容足够长，用于校验偏移。",
-         "section_path": "第2章", "page_no": 2},
+         "section_path": "第2章 · 语义1", "page_no": 2},
     ]
     layout = pipeline_mod._build_semantic_layout_from_raw([s1, s2], raw)
     assert layout is not None
@@ -288,6 +288,8 @@ def test_semantic_layout_build_and_replay_without_llm():
         [0, first_end], [second_start, second_start + len("第二段语义内容延续。")]]
     assert "text" not in layout and "content" not in layout
     assert "第一段语义内容" not in repr(layout)
+    # 规范 `· 语义N` 路径不写入 layout；初始与复用均稳定生成该后缀
+    assert all("section_path" not in seg for seg in layout["segments"])
 
     # 重试/resume/reindex：按 layout 复现，不调用 LLM，切分结果完全一致
     replayed = semantic_layout_chunk_fn([s1, s2], layout)
