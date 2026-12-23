@@ -48,7 +48,7 @@
   - 状态：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stack_ctl.ps1 -Action status`
   - 停止：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stack_ctl.ps1 -Action stop`
   - 服务：api（`http://127.0.0.1:8000`，健康检查 `/healthz`）、web（`http://127.0.0.1:5173`）、worker、beat；日志默认在仓库根 `_api.log` / `_web.log` / `_worker.log` / `_beat.log`（`YW_LOG_DIR` 可覆盖日志目录）。
-- **数据库初始化/迁移**：`python scripts/init_db.py --help`；迁移链查看 `python -m alembic -c alembic.ini heads`（当前应为 `m4_0032_free_query_global_policy (head)`；当前业务库尚未升级到该版本）。
+- **数据库初始化/迁移**：`python scripts/init_db.py --help`；迁移链查看 `python -m alembic -c alembic.ini heads`（当前应为 `m4_0032_free_query_global_policy (head)`；当前业务库已于 2026-12-23 按批准流程备份后升级至 `m4_0032_free_query_global_policy`，后续升级仍需备份+审批）。
 - **Linux 安装**：`deploy/install.sh`（详见脚本 `--help`）；探针构建：`bash probe/packaging/build.sh` 或 `python probe/packaging/build_runtime.py`。
 - **前端开发/构建**：`cd frontend && pnpm run dev`、`pnpm run typecheck`、`pnpm run build`。
 
