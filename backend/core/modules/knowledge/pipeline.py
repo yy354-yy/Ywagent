@@ -17,7 +17,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import queue
 import re
+import threading
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -506,6 +508,21 @@ _LLM_PIECE_MIN_CHARS = 20
 _LLM_SPLIT_MAX_CHARS = 12000      # 单章节超长时不再交给 LLM（成本/上下文护栏）
 _LLM_SPLIT_KEEP_RATIO = 0.4       # LLM 输出比原文短于该比例视为改写，回退机械切分
 
+# SEMANTIC 分段受控调用预算（按现有 LLM_SPLIT 标记协议；超预算/超时/非法输出
+# 由 chunk_sections_with_meta 确定性回退 GENERAL，不置 FAILED）。
+SEMANTIC_MAX_TOTAL_CHARS = 24000  # 单次运行交给语义分段 LLM 的总字符预算
+SEMANTIC_MAX_CALLS = 8            # 单次运行语义分段 LLM 最大调用次数
+SEMANTIC_CALL_TIMEOUT_S = 30.0    # 单次调用超时（秒）
+SEMANTIC_TOTAL_TIMEOUT_S = 60.0   # 整次运行语义分段总时长预算（秒）
+
+
+class SemanticChunkFallback(Exception):
+    """SEMANTIC 语义分段的确定性回退信号；reason 进入运行期回退审计。"""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = str(reason or "semantic_call_failed")[:128]
+        super().__init__(self.reason)
+
 
 def clean_step_options() -> list[dict[str, Any]]:
     """策略编辑器用的步骤类型清单（前端按 type 渲染不同表单）。"""
@@ -810,6 +827,144 @@ def _llm_split_section(sec: Section, step: dict[str, Any]) -> list[Section]:
     return [Section(section_path=f"{sec.section_path} · 片段{i + 1}", text=piece,
                     page_no=sec.page_no)
             for i, piece in enumerate(parts) if piece.strip()]
+
+
+def _semantic_call_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
+    """给单次语义分段 LLM 调用加超时（与 planner 同口径的守护线程实现）。"""
+    result_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            result_q.put(("ok", fn()))
+        except BaseException as exc:  # noqa: BLE001 — 交给调用方统一回退
+            result_q.put(("err", exc))
+
+    thread = threading.Thread(target=_worker, daemon=True,
+                              name="knowledge-semantic-call")
+    thread.start()
+    try:
+        kind, value = result_q.get(timeout=max(0.001, float(timeout_s)))
+    except queue.Empty:
+        raise TimeoutError(f"semantic_timeout_{timeout_s:g}s") from None
+    if kind == "err":
+        raise value
+    return value
+
+
+def _semantic_llm_complete(
+    route_key: str | None, messages: list[dict[str, str]], *,
+    usage_ctx: dict[str, Any], max_tokens: int = 4096,
+) -> str:
+    """按现有 LLM_SPLIT 对话模型协议调用（ModelGateway.chat），返回原始文本。"""
+    _llm_calls.set(_llm_calls.get() + 1)
+    from backend.core.engines.model_gateway.engine import ModelGateway
+
+    result = ModelGateway().chat(
+        messages, route_key=route_key, usage_ctx=usage_ctx,
+        max_tokens=max_tokens, temperature=0.1)
+    if not isinstance(result, dict):
+        raise SemanticChunkFallback("semantic_invalid_output")
+    if str(result.get("finish_reason") or "").lower() == "length":
+        raise SemanticChunkFallback("semantic_invalid_output")
+    content = result.get("content")
+    if isinstance(content, bytes):
+        try:
+            content = content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SemanticChunkFallback("semantic_invalid_output") from None
+    if not isinstance(content, str):
+        raise SemanticChunkFallback("semantic_invalid_output")
+    return content
+
+
+def semantic_llm_chunk_fn(
+    sections: list[Section], cfg: dict[str, Any], *,
+    route_key: str | None = None,
+    doc_id: int | None = None,
+    doc_version_id: int | None = None,
+    run_id: int | None = None,
+    timeout_s: float = SEMANTIC_CALL_TIMEOUT_S,
+    max_calls: int = SEMANTIC_MAX_CALLS,
+    max_total_chars: int = SEMANTIC_MAX_TOTAL_CHARS,
+    total_timeout_s: float = SEMANTIC_TOTAL_TIMEOUT_S,
+) -> list[dict[str, Any]]:
+    """SEMANTIC 分段默认调用器：复用 LLM_SPLIT 标记协议并加预算/超时护栏。
+
+    仅对长度 > chunk_size 的章节调用对话模型，要求模型只插入
+    `LLM_SPLIT_MARKER` 且不修改原文；任一超预算/超时/改写/无标记均抛出
+    SemanticChunkFallback/TimeoutError/异常，由上层统一切回 GENERAL。
+    """
+    started = time.monotonic()
+    target = max(32, int(cfg.get("chunk_size") or CHILD_MAX_TOKENS))
+    total_chars = sum(len(sec.text or "") for sec in sections)
+    if total_chars > int(max_total_chars):
+        raise SemanticChunkFallback("semantic_budget_exceeded")
+    if any(len(sec.text or "") > _LLM_SPLIT_MAX_CHARS for sec in sections):
+        raise SemanticChunkFallback("semantic_budget_exceeded")
+    calls = 0
+    out: list[dict[str, Any]] = []
+    usage_ctx = {
+        "app_ref": "knowledge_chunk_semantic",
+        "doc_id": doc_id,
+        "doc_version_id": doc_version_id,
+        "run_id": run_id,
+    }
+    for sec in sections:
+        text = sec.text or ""
+        if not text.strip():
+            continue
+        if len(text) <= target:
+            out.append({
+                "content": text, "section_path": sec.section_path[:255],
+                "page_no": sec.page_no,
+            })
+            continue
+        if calls >= int(max_calls):
+            raise SemanticChunkFallback("semantic_budget_exceeded")
+        if time.monotonic() - started > float(total_timeout_s):
+            raise TimeoutError("semantic_total_timeout")
+        calls += 1
+        instruction = (
+            "保持原文内容、顺序与标点完全不变，仅在主题切换处插入独占一行的标记；"
+            "目标每段约 " + str(target) + " 字。")
+        values = {
+            "marker": LLM_SPLIT_MARKER, "target_chars": target,
+            "max_chars": target, "instruction": instruction,
+        }
+        system = _render_prompt(DEFAULT_LLM_SPLIT_SYSTEM, values)
+        user_prompt = _render_prompt(DEFAULT_LLM_SPLIT_PROMPT,
+                                     {**values, "text": text})
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_prompt},
+        ]
+        content = _strip_code_fence(_semantic_call_with_timeout(
+            lambda: _semantic_llm_complete(
+                route_key, messages, usage_ctx=usage_ctx),
+            timeout_s,
+        ))
+        parts = [p.strip() for p in content.split(LLM_SPLIT_MARKER) if p.strip()]
+        if len(parts) <= 1:
+            raise SemanticChunkFallback("semantic_invalid_output")
+        src_norm = "".join(text.split())
+        out_norm = "".join("".join(parts).split())
+        if not out_norm or out_norm != src_norm:
+            raise SemanticChunkFallback("semantic_invalid_output")
+        pieces: list[str] = []
+        for part in parts:
+            if len(part) > target:
+                pieces.extend(_split_text(part, target, "", 0))
+            else:
+                pieces.append(part)
+        base_path = sec.section_path or "SEMANTIC"
+        multi = len(pieces) > 1
+        for idx, piece in enumerate(pieces):
+            path = f"{base_path} · 片段{idx + 1}" if multi else base_path
+            out.append({
+                "content": piece, "section_path": path[:255],
+                "page_no": sec.page_no,
+            })
+    return out
 
 
 def _apply_html_md(text: str) -> str:
@@ -1513,6 +1668,8 @@ def chunk_sections_with_meta(
             return _fallback("semantic_unavailable")
         try:
             raw_chunks = semantic_fn(sections, dict(cfg))
+        except SemanticChunkFallback as exc:
+            return _fallback(exc.reason)
         except TimeoutError:
             return _fallback("semantic_timeout")
         except Exception:  # noqa: BLE001 — 语义调用失败一律确定性回退
@@ -1715,8 +1872,19 @@ def _process_document(
         requested_chunk_config = (
             chunk_config if chunk_config is not None
             else _load_chunk_config(doc_version_id))
+        semantic_fn = None
+        if isinstance(requested_chunk_config, dict) and (
+                str(requested_chunk_config.get("mode") or "").upper()
+                == CHUNK_MODE_SEMANTIC):
+            def semantic_fn(secs: list[Section], cfg: dict[str, Any],
+                            *, _decision: dict[str, Any] | None = decision,
+                            _doc_id: int = meta[0]) -> list[dict[str, Any]]:
+                return semantic_llm_chunk_fn(
+                    secs, cfg, route_key=(_decision or {}).get("route_key"),
+                    doc_id=_doc_id, doc_version_id=doc_version_id,
+                    run_id=run_id)
         drafts, runtime_fallback = chunk_sections_with_meta(
-            sections, requested_chunk_config)
+            sections, requested_chunk_config, semantic_fn=semantic_fn)
         if runtime_fallback:
             logger.warning(
                 "knowledge.chunk runtime fallback doc_version=%s from=%s reason=%s",

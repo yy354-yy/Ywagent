@@ -15,8 +15,11 @@ from backend.core.modules.knowledge.pipeline import (
     CHUNK_MODE_HEADING,
     CHUNK_MODE_QA,
     CHUNK_MODE_SEMANTIC,
+    LLM_SPLIT_MARKER,
     Section,
+    SemanticChunkFallback,
     chunk_sections_with_meta,
+    semantic_llm_chunk_fn,
 )
 from backend.core.modules.knowledge.planner import (
     DECISION_FIELDS,
@@ -224,6 +227,90 @@ def test_semantic_mode_pluggable_and_fallback():
     _, failed = chunk_sections_with_meta(
         sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=boom)
     assert failed["runtime_fallback_reason"] == "semantic_call_failed"
+
+    def budget(secs, cfg):
+        raise SemanticChunkFallback("semantic_budget_exceeded")
+
+    _, exceeded = chunk_sections_with_meta(
+        sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=budget)
+    assert exceeded["runtime_fallback_reason"] == "semantic_budget_exceeded"
+
+    def timeout(secs, cfg):
+        raise TimeoutError("semantic_timeout")
+
+    _, timed_out = chunk_sections_with_meta(
+        sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=timeout)
+    assert timed_out["runtime_fallback_reason"] == "semantic_timeout"
+
+
+def test_semantic_llm_chunk_fn_uses_split_marker_and_guards(monkeypatch):
+    from backend.core.engines.model_gateway.engine import ModelGateway
+
+    text_body = "语义分段调用协议验证正文：保持原文内容不变，仅在主题切换处插入标记。"
+    section = Section(section_path="章节A", text=text_body)
+    cfg = {**_cfg(CHUNK_MODE_SEMANTIC), "chunk_size": 32, "separator": "\n\n"}
+    seen: list[list[dict[str, str]]] = []
+
+    def fake_chat(self, messages, **kwargs):
+        seen.append(messages)
+        assert kwargs.get("route_key") == "semantic-route"
+        assert kwargs.get("usage_ctx", {}).get("app_ref") == (
+            "knowledge_chunk_semantic")
+        mid = len(text_body) // 2
+        return {
+            "content": text_body[:mid] + "\n" + LLM_SPLIT_MARKER + "\n"
+            + text_body[mid:],
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(ModelGateway, "chat", fake_chat)
+    chunks = semantic_llm_chunk_fn(
+        [section], cfg, route_key="semantic-route", doc_id=1,
+        doc_version_id=2, run_id=3)
+    assert len(chunks) == 2
+    assert "".join(c["content"] for c in chunks).replace("\n", "") == text_body
+    assert all(len(c["content"]) <= 32 for c in chunks)
+    assert "章节A" in chunks[0]["section_path"]
+    assert seen and LLM_SPLIT_MARKER in seen[0][0]["content"]
+    assert text_body in seen[0][1]["content"]
+
+    # 无标记/改写原文 → 确定性回退信号（上层转 GENERAL）
+    monkeypatch.setattr(ModelGateway, "chat", lambda self, messages, **kw: {
+        "content": "完全改写后的内容，长度足够但原文不一致。", "finish_reason": "stop"})
+    with pytest.raises(SemanticChunkFallback) as exc:
+        semantic_llm_chunk_fn([section], cfg, route_key="semantic-route")
+    assert exc.value.reason == "semantic_invalid_output"
+
+    # 输入超预算：不调用模型，确定性回退
+    called = {"n": 0}
+
+    def should_not_call(self, messages, **kwargs):
+        called["n"] += 1
+        return {"content": text_body, "finish_reason": "stop"}
+
+    monkeypatch.setattr(ModelGateway, "chat", should_not_call)
+    with pytest.raises(SemanticChunkFallback) as exc_budget:
+        semantic_llm_chunk_fn([section], cfg, max_total_chars=5)
+    assert exc_budget.value.reason == "semantic_budget_exceeded"
+    assert called["n"] == 0
+
+    # 超时 → TimeoutError，经 chunk_sections_with_meta 记 semantic_timeout
+    import time as _time
+
+    def slow_chat(self, messages, **kwargs):
+        _time.sleep(0.05)
+        return {"content": text_body, "finish_reason": "stop"}
+
+    monkeypatch.setattr(ModelGateway, "chat", slow_chat)
+    with pytest.raises(TimeoutError):
+        semantic_llm_chunk_fn([section], cfg, timeout_s=0.005)
+    _, timed_out = chunk_sections_with_meta(
+        [section], cfg,
+        semantic_fn=lambda secs, c: semantic_llm_chunk_fn(
+            secs, c, timeout_s=0.005))
+    assert timed_out["runtime_fallback_reason"] == "semantic_timeout"
+    assert timed_out["runtime_fallback_from_mode"] == "SEMANTIC"
+    assert timed_out["applied_mode"] == "GENERAL"
 
 
 def test_project_decision_exposes_runtime_fallback_whitelist():
