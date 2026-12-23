@@ -56,7 +56,7 @@ def test_m4_0033_schema_columns_indexes_and_default_seed(sessionmaker_):
         } <= indexes
         row = db.execute(text(
             "SELECT public_id, name, description, model_route_key, enabled, "
-            "policy_json, status, revision, created_by, updated_by "
+            "is_default, policy_json, status, revision, created_by, updated_by "
             "FROM public.knowledge_pipeline "
             "WHERE public_id = 'kp_default_000000000000001'"
         )).mappings().one()
@@ -65,11 +65,23 @@ def test_m4_0033_schema_columns_indexes_and_default_seed(sessionmaker_):
     policy = row["policy_json"]
     if isinstance(policy, str):
         policy = json.loads(policy)
-    assert policy == {}
     assert row["public_id"] == "kp_default_000000000000001"
     assert row["name"] == "默认知识流水线"
     assert row["model_route_key"] is None
-    assert row["enabled"] is True and row["status"] == "ACTIVE"
+    assert row["enabled"] is True and row["is_default"] is True
+    assert row["status"] == "ACTIVE"
+    # 开箱可用：种子必须带完整 nested canonical 策略（默认 128/0/512、回退 FALLBACK）
+    assert isinstance(policy, dict) and policy != {}
+    assert policy["allowed_modes"] and policy["defaults"]["chunk_size"] == 128
+    assert policy["defaults"]["overlap"] == 0
+    assert policy["defaults"]["parent_size"] == 512
+    assert policy["bounds"]["chunk_size_min"] == 32
+    assert policy["bounds"]["chunk_size_max"] == 4096
+    assert policy["bounds"]["parent_size_min"] == 32
+    assert policy["bounds"]["parent_size_max"] == 32768
+    assert policy["bounds"]["overlap_max_ratio"] == 0.5
+    assert policy["bounds"]["separator_max_length"] == 8
+    assert policy["llm_failure_policy"] == "FALLBACK"
     assert int(row["revision"]) == 1
     assert row["created_by"] == "system" and row["updated_by"] == "system"
     assert "m4_0033_knowledge_pipeline" in versions
@@ -150,3 +162,57 @@ def test_m4_0033_service_crud_cas_permission_and_audit(kingbase_engine, sessionm
                 conn.execute(text(
                     "DELETE FROM public.knowledge_pipeline "
                     "WHERE pipeline_id = :pid"), {"pid": pipeline_id})
+
+
+def test_m4_0033_failed_run_resume_supports_worker_auto_retry(kingbase_engine, sessionmaker_):
+    """P0-3 真实库状态机：RUNNING→FAILED（mark terminal）→自动重试 resume→RUNNING。"""
+    from backend.core.modules.knowledge.pipeline import (
+        mark_pipeline_run_failed,
+        resume_pipeline_run,
+    )
+
+    sfx = _uid()
+    op = f"{OP_PREFIX}-run-{sfx}"
+    run_id = None
+    vid = 990000000 + int(sfx, 16) % 1000000
+    try:
+        with sessionmaker_() as db, db.begin():
+            run = KnowledgePipelineRun(
+                public_id=f"TESTRUN{sfx}"[:26], pipeline_id=1,
+                pipeline_revision=1, document_id=vid, doc_version_id=vid,
+                job_id=None, generation=1, trigger="UPLOAD", status="RUNNING",
+                stage="PARSE", decision_json={}, chunk_config_json={},
+                revision=1, created_by=op, updated_by=op)
+            db.add(run)
+            db.flush()
+            run_id = int(run.run_id)
+
+        mark_pipeline_run_failed(run_id, vid, "KB-1001", "transient boom")
+        with sessionmaker_() as db:
+            failed = db.get(KnowledgePipelineRun, run_id)
+            assert failed.status == "FAILED"
+            assert failed.error_code == "KB-1001"
+            assert failed.error_summary and "transient boom" in failed.error_summary
+            assert failed.finished_at is not None
+            assert int(failed.revision) == 2
+
+        # 版本不匹配不恢复
+        assert resume_pipeline_run(run_id, vid + 1) is False
+        # 自动重试入口：恢复 RUNNING 并清错误/结束时间，后续阶段回写才会继续生效
+        assert resume_pipeline_run(run_id, vid) is True
+        with sessionmaker_() as db:
+            resumed = db.get(KnowledgePipelineRun, run_id)
+            assert resumed.status == "RUNNING"
+            assert resumed.error_code is None and resumed.error_summary is None
+            assert resumed.finished_at is None
+            assert resumed.stage == "PARSE"
+            assert int(resumed.revision) == 3
+            assert resumed.updated_by == "worker"
+        # 已 RUNNING 时幂等 no-op
+        assert resume_pipeline_run(run_id, vid) is False
+    finally:
+        if run_id is not None:
+            with kingbase_engine.begin() as conn:
+                conn.execute(text(
+                    "DELETE FROM public.knowledge_pipeline_run WHERE run_id = :r"),
+                    {"r": run_id})
