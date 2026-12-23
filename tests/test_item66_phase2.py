@@ -703,3 +703,27 @@ def test_semantic_initial_and_layout_replay_chunks_are_identical(monkeypatch):
 
     assert sig(replayed) == sig(initial)
     assert any(" · 片段" in d.section_path for d in initial)
+
+
+def test_semantic_fallback_reasons_constant_has_eleven_contract_reasons():
+    from backend.core.modules.knowledge.pipeline import (
+        SEMANTIC_FALLBACK_REASONS,
+    )
+
+    expected = {
+        "semantic_model_unavailable",
+        "semantic_input_too_short",
+        "semantic_input_too_long",
+        "semantic_budget_exceeded",
+        "semantic_timeout",
+        "semantic_no_boundary",
+        "semantic_output_too_short",
+        "semantic_output_expanded",
+        "semantic_invalid_output",
+        "semantic_model_error",
+        "semantic_layout_missing",
+    }
+    assert len(SEMANTIC_FALLBACK_REASONS) == 11
+    assert set(SEMANTIC_FALLBACK_REASONS) == expected
+    assert "semantic_layout_missing" in SEMANTIC_FALLBACK_REASONS
+    assert "semantic_layout_invalid" not in SEMANTIC_FALLBACK_REASONS

@@ -534,6 +534,7 @@ SEMANTIC_FALLBACK_REASONS = (
     "semantic_output_expanded",
     "semantic_invalid_output",
     "semantic_model_error",
+    "semantic_layout_missing",
 )
 
 
