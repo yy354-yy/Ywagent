@@ -440,10 +440,13 @@ class KnowledgeService:
         }
 
     @staticmethod
-    def _get_pipeline_row(session: Any, pipeline_id: int) -> Any:
+    def _get_pipeline_row(
+        session: Any, pipeline_id: int, *, for_update: bool = False,
+    ) -> Any:
         from backend.core.modules.knowledge.models import KnowledgePipeline
 
-        row = session.get(KnowledgePipeline, int(pipeline_id))
+        row = (session.get(KnowledgePipeline, int(pipeline_id), with_for_update=True)
+               if for_update else session.get(KnowledgePipeline, int(pipeline_id)))
         if row is None:
             raise ApiError("COMMON-0404", details={
                 "resource": "knowledge_pipeline", "pipeline_id": pipeline_id})
@@ -512,6 +515,7 @@ class KnowledgeService:
         rows = session.execute(
             select(KnowledgePipeline).order_by(
                 KnowledgePipeline.enabled.desc(),
+                KnowledgePipeline.is_default.desc(),
                 KnowledgePipeline.pipeline_id.asc())
         ).scalars().all()
         return [self._pipeline_view(r) for r in rows]
@@ -542,6 +546,11 @@ class KnowledgeService:
         normalized_policy = normalize_pipeline_policy(
             raw_policy if raw_policy is not None else {})
         if default_flag:
+            # 设默认互斥：先对现有默认行加行锁串行化并发设默认，再原子清理。
+            session.execute(
+                select(KnowledgePipeline.pipeline_id)
+                .where(KnowledgePipeline.is_default.is_(True))
+                .with_for_update())
             session.execute(text(
                 "UPDATE knowledge_pipeline SET is_default = FALSE, "
                 "revision = revision + 1, updated_at = now(), updated_by = :op "
@@ -570,7 +579,8 @@ class KnowledgeService:
         self, session: Any, pipeline_id: int, *, patch: dict[str, Any],
         expected_revision: Any = None, updated_by: str = "api",
     ) -> dict[str, Any]:
-        row = self._get_pipeline_row(session, pipeline_id)
+        # 行锁 + 读取最新 revision 后再做 CAS：并发同 expected_revision 只有一个能提交。
+        row = self._get_pipeline_row(session, pipeline_id, for_update=True)
         if not isinstance(patch, dict) or not patch:
             raise ApiError("COMMON-0422", details={
                 "field": "pipeline", "reason": "empty"})
@@ -846,7 +856,9 @@ class KnowledgeService:
 
     @classmethod
     def _run_view_from_mapping(cls, row: Mapping[str, Any]) -> dict[str, Any]:
-        decision = cls._json_value(row.get("decision_json"))
+        from backend.core.modules.knowledge.planner import project_decision
+
+        decision = project_decision(cls._json_value(row.get("decision_json")))
         chunk_config = cls._json_value(row.get("chunk_config_json"))
         status = str(row.get("status") or "")
         version_status = str(row.get("version_status") or "")
@@ -1035,7 +1047,10 @@ class KnowledgeService:
     def retry_pipeline_run(
         self, session: Any, run_id: int, *, created_by: str = "api",
     ) -> dict[str, Any]:
-        from backend.core.modules.knowledge.models import KnowledgePipelineRun
+        from backend.core.modules.knowledge.models import (
+            DocumentVersion,
+            KnowledgePipelineRun,
+        )
 
         row = session.get(KnowledgePipelineRun, int(run_id))
         if row is None:
@@ -1046,11 +1061,22 @@ class KnowledgeService:
                 "resource": "pipeline_run", "reason": "run_not_retryable",
                 "run_id": int(run_id), "status": row.status,
                 "allowed": ["FAILED", "CANCELED"]})
+        version = session.get(DocumentVersion, int(row.doc_version_id))
+        if version is None:
+            raise ApiError(ERR_DOC_NOT_FOUND, details={
+                "doc_version_id": int(row.doc_version_id)})
+        if str(version.status) == "PUBLISHED":
+            raise ApiError(ERR_DOC_STATE, details={
+                "doc_id": int(row.document_id),
+                "doc_version_id": int(row.doc_version_id),
+                "status": version.status, "action": "retry",
+                "hint": "已发布版本不可重试历史失败运行；请上传新版本或重新规划"})
         self._assert_no_active_run_job(
             session, int(row.doc_version_id), action="retry")
         result = self.reprocess(
             session, int(row.document_id), created_by=created_by, replan=False,
-            trigger="RETRY", parent_run_id=int(run_id))
+            trigger="RETRY", parent_run_id=int(run_id),
+            doc_version_id=int(row.doc_version_id))
         record(
             session, event_code="knowledge_pipeline_run_retry",
             subject_type="KNOWLEDGE", subject_id=str(row.doc_version_id),
@@ -1097,7 +1123,8 @@ class KnowledgeService:
                 "status": version.status, "action": "replan"})
         result = self.reprocess(
             session, int(row.document_id), created_by=created_by, replan=True,
-            trigger="REPLAN", parent_run_id=int(run_id))
+            trigger="REPLAN", parent_run_id=int(run_id),
+            doc_version_id=int(row.doc_version_id))
         record(
             session, event_code="knowledge_pipeline_run_replan",
             subject_type="KNOWLEDGE", subject_id=str(row.doc_version_id),
@@ -1113,7 +1140,7 @@ class KnowledgeService:
     def reprocess(
         self, session: Any, doc_id: int, *, created_by: str = "api",
         replan: bool = False, trigger: str | None = None,
-        parent_run_id: int | None = None,
+        parent_run_id: int | None = None, doc_version_id: int | None = None,
     ) -> dict:
         """失败重试；已发布/索引过期版本则触发整版重建（含 BM25 稀疏索引）。
 
@@ -1125,12 +1152,26 @@ class KnowledgeService:
         from backend.core.engines.task.engine import TaskEngine
         from backend.core.modules.knowledge.models import DocumentVersion
 
-        version = session.execute(
-            select(DocumentVersion).where(DocumentVersion.document_id == doc_id)
-            .order_by(DocumentVersion.version.desc()).limit(1)
-        ).scalar_one_or_none()
-        if version is None:
-            raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_id": doc_id})
+        if doc_version_id is not None:
+            # run 级 retry/replan 必须作用于该 run 对应的版本，不能误取最新版本（P0-2）。
+            version = session.get(DocumentVersion, int(doc_version_id))
+            if version is None or int(version.document_id) != int(doc_id):
+                raise ApiError(ERR_DOC_NOT_FOUND, details={
+                    "doc_id": int(doc_id), "doc_version_id": int(doc_version_id)})
+        else:
+            version = session.execute(
+                select(DocumentVersion).where(DocumentVersion.document_id == doc_id)
+                .order_by(DocumentVersion.version.desc()).limit(1)
+            ).scalar_one_or_none()
+            if version is None:
+                raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_id": doc_id})
+        if replan and str(version.status) == "PUBLISHED":
+            # 通用 /documents/{id}/reprocess {"replan": true} 也不得绕过已发布保护（P0-1）。
+            raise ApiError(ERR_DOC_STATE, details={
+                "doc_id": int(doc_id),
+                "doc_version_id": int(version.doc_version_id),
+                "status": version.status, "action": "replan",
+                "hint": "已发布文档不可直接重新规划；请上传新版本或先确认"})
         retryable = ("FAILED", "MANUAL_REVIEW", "INDEXING")
         rebuildable = ("PUBLISHED", "INDEX_STALE")
         if version.status not in retryable + rebuildable:
@@ -1147,7 +1188,7 @@ class KnowledgeService:
         vector_only = False
         if replan:
             # 强制重新规划会改变分段布局：先清空旧分段/词项，避免
-            # chunk_layout_changed，并允许已发布文档整版重切。
+            # chunk_layout_changed（PUBLISHED 已在上方拒绝 KN-1003）。
             session.execute(text(
                 "DELETE FROM chunk_term WHERE chunk_id IN "
                 "(SELECT chunk_id FROM chunk WHERE document_version_id = :i)"),

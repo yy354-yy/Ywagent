@@ -233,6 +233,44 @@ def test_reprocess_replan_validation(client):
 
 
 # ── 权限：无知识权限不得读取流水线选项 ─────────────────────────────────────────
+def test_reprocess_replan_published_returns_kn1003(monkeypatch):
+    import backend.shared.persistence.base as base
+    from types import SimpleNamespace
+
+    class _Svc:
+        def reprocess(self, session, doc_id, *, created_by, replan):  # noqa: ANN001, ANN201
+            assert replan is True and doc_id == 1
+            raise ApiError("KN-1003", details={
+                "doc_id": doc_id, "status": "PUBLISHED", "action": "replan",
+                "hint": "已发布文档不可直接重新规划"})
+
+    monkeypatch.setattr(
+        deps, "_resolve_request_identity",
+        lambda request: SimpleNamespace(
+            username="pytest-kp", user_id=88,
+            permission_codes=frozenset({"knowledge:manage", "knowledge:read"})))
+    monkeypatch.setattr(knowledge_api_mod, "_svc", lambda: _Svc())
+    monkeypatch.setattr(
+        knowledge_api_mod, "transactional",
+        lambda *a, **k: (lambda fn: fn))
+    monkeypatch.setattr(base, "current_session", lambda: None)
+    app = FastAPI()
+
+    @app.exception_handler(ApiError)
+    async def _handle(request, exc):  # noqa: ANN001, ANN202
+        return JSONResponse(status_code=exc.status_code, content=exc.envelope())
+
+    app.include_router(knowledge_api_mod.router, prefix="/api/v1")
+    http = TestClient(app, raise_server_exceptions=True)
+    resp = http.post("/api/v1/knowledge/documents/1/reprocess",
+                     json={"replan": True})
+    assert resp.status_code == 409, resp.text
+    payload = resp.json()
+    assert payload["code"] == "KN-1003"
+    assert payload["details"]["action"] == "replan"
+    assert payload["details"]["status"] == "PUBLISHED"
+
+
 def test_pipeline_routes_require_permission(monkeypatch):
     called: list[str] = []
     app = _make_app(monkeypatch, called, permission_codes=frozenset())

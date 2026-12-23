@@ -946,6 +946,110 @@ def plan_chunk_config(
     return decision
 
 
+DECISION_FIELDS: tuple[str, ...] = (
+    "prompt_version", "source", "fallback", "fallback_reason", "parse_error",
+    "error_code", "error_reason", "route_key", "model_name", "provider",
+    "config_id", "finish_reason", "tokens", "prompt_tokens", "completion_tokens",
+    "latency_ms", "reason", "confidence", "adjustments", "applied_config",
+    "requested_config", "input_digest", "input_stats",
+)
+_SECRET_PATTERNS = (
+    (re.compile(r"(?i)(sk-[A-Za-z0-9_\-]{6,}|bearer\s+[A-Za-z0-9._\-]+)"), "***"),
+    (re.compile(r"(?i)(password|passwd|secret|token)\s*[=:]\s*[^\s,;]+"), "***"),
+)
+
+
+def _clean_optional_text(value: Any, limit: int) -> str | None:
+    if value is None:
+        return None
+    text = _sanitize_text(str(value))
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text[:limit]
+
+
+def project_decision(decision: Any) -> dict[str, Any]:
+    """决策快照白名单投影：落库/对外只保留约定顶层字段，绝不泄露 raw/正文/prompt。
+
+    - 非 dict 或非法快照 → 返回空 dict（调用方按未知/回退处理）；
+    - source 仅 LLM|FALLBACK|MANUAL；fallback 与 source 保持一致；
+    - 严格回退（fallback=True）时 adjustments=[]、requested_config=None；
+    - 错误/原因脱敏并截断（error<=300, reason<=1000）；
+    - applied_config 仅保留 6 个标准 chunk 键。
+    """
+    if not isinstance(decision, dict) or not decision:
+        return {}
+    source = str(decision.get("source") or "").upper()
+    if source not in ("LLM", "FALLBACK", "MANUAL"):
+        source = "FALLBACK"
+    fallback = bool(decision.get("fallback")) or source == "FALLBACK"
+    if fallback:
+        source = "FALLBACK"
+    applied_raw = decision.get("applied_config")
+    applied: dict[str, Any] = {}
+    if isinstance(applied_raw, dict):
+        try:
+            applied = normalize_chunk_config(applied_raw)
+        except ApiError:
+            applied = {}
+    requested = decision.get("requested_config") if (
+        source == "LLM" and not fallback) else None
+    requested_clean: dict[str, Any] | None = None
+    if isinstance(requested, dict):
+        requested_clean = {
+            key: requested.get(key)
+            for key in ("mode", "separator_preset", "separator", "chunk_size",
+                        "overlap", "parent_size")
+            if key in requested
+        }
+    adjustments = decision.get("adjustments")
+    if fallback or not isinstance(adjustments, list):
+        adjustments_clean: list[Any] = []
+    else:
+        adjustments_clean = [a for a in adjustments if isinstance(a, dict)][:20]
+    stats = decision.get("input_stats")
+    stats_clean = None
+    if isinstance(stats, dict):
+        stats_clean = {
+            key: stats.get(key)
+            for key in ("doc_type", "total_chars", "section_count",
+                        "sampled_sections", "truncated")
+            if key in stats
+        }
+    out: dict[str, Any] = {
+        "prompt_version": decision.get("prompt_version") or PLANNER_PROMPT_VERSION,
+        "source": source,
+        "fallback": fallback,
+        "fallback_reason": _clean_optional_text(decision.get("fallback_reason"), 300),
+        "parse_error": _clean_optional_text(decision.get("parse_error"), 300),
+        "error_code": _clean_optional_text(decision.get("error_code"), 64),
+        "error_reason": _clean_optional_text(decision.get("error_reason"), 300),
+        "route_key": _clean_optional_text(decision.get("route_key"), 64),
+        "model_name": _clean_optional_text(decision.get("model_name"), 128),
+        "provider": _clean_optional_text(decision.get("provider"), 64),
+        "config_id": (decision.get("config_id")
+                      if isinstance(decision.get("config_id"), (int, str)) else None),
+        "finish_reason": _clean_optional_text(decision.get("finish_reason"), 32),
+        "tokens": (decision.get("tokens")
+                   if _is_int(decision.get("tokens")) else None),
+        "prompt_tokens": (decision.get("prompt_tokens")
+                          if _is_int(decision.get("prompt_tokens")) else None),
+        "completion_tokens": (decision.get("completion_tokens")
+                              if _is_int(decision.get("completion_tokens")) else None),
+        "latency_ms": (int(decision.get("latency_ms"))
+                       if _is_int(decision.get("latency_ms")) else 0),
+        "reason": _clean_optional_text(decision.get("reason"), 1000) or "",
+        "confidence": (float(decision.get("confidence"))
+                       if _is_number(decision.get("confidence")) else None),
+        "adjustments": adjustments_clean,
+        "applied_config": applied,
+        "requested_config": requested_clean,
+        "input_digest": _clean_optional_text(decision.get("input_digest"), 64),
+        "input_stats": stats_clean,
+    }
+    return out
+
+
 def manual_chunk_decision(
     applied_config: dict[str, Any], *, prompt_version: str = PLANNER_PROMPT_VERSION,
 ) -> dict[str, Any]:

@@ -1803,9 +1803,13 @@ def _save_plan(
                     or latest_run_id is None or int(latest_run_id) != int(run_id)
                     or run.status != "RUNNING"):
                 return
+        from backend.core.modules.knowledge.planner import project_decision
+
+        projected = project_decision(decision)
+        safe_decision = projected or {}
         meta = dict(version.parse_meta_json or {})
         meta["chunk_config"] = chunk_config
-        meta["pipeline_decision"] = decision
+        meta["pipeline_decision"] = safe_decision
         meta.pop("pipeline_manual_override", None)
         if run is not None:
             pipeline_meta = dict(meta.get("pipeline") or {})
@@ -1816,7 +1820,7 @@ def _save_plan(
         version.parse_meta_json = meta
         if run is not None:
             run.stage = "PLAN"
-            run.decision_json = decision
+            run.decision_json = safe_decision
             run.chunk_config_json = chunk_config
             if model_route_key is not None:
                 run.model_route_key = model_route_key
@@ -1853,6 +1857,40 @@ def _finish_run_noop(run_id: int, doc_version_id: int) -> None:
         run.revision = int(run.revision or 1) + 1
 
     _run()
+
+
+def resume_pipeline_run(run_id: int | None, doc_version_id: int) -> bool:
+    """自动重试同一 job/run 时把 RUN 从 FAILED 恢复为 RUNNING（P0-3）。
+
+    仅当 run 属于该 doc_version 且当前为 FAILED 时恢复；清空错误/结束时间，
+    保留 stage 与决策快照，后续阶段/规划/发布/失败回写才会继续生效。
+    返回是否恢复（run 不存在/版本不匹配/非 FAILED 时 False）。
+    """
+    if run_id is None:
+        return False
+    from backend.core.modules.knowledge.models import KnowledgePipelineRun
+    from backend.shared.persistence.base import transactional
+
+    @transactional()
+    def _run() -> bool:
+        from backend.shared.persistence.base import current_session
+
+        s = current_session()
+        run = s.get(KnowledgePipelineRun, int(run_id), with_for_update=True)
+        if run is None or int(run.doc_version_id) != int(doc_version_id):
+            return False
+        if run.status != "FAILED":
+            return False
+        run.status = "RUNNING"
+        run.error_code = None
+        run.error_summary = None
+        run.finished_at = None
+        run.updated_at = utcnow()
+        run.updated_by = "worker"
+        run.revision = int(run.revision or 1) + 1
+        return True
+
+    return _run()
 
 
 def mark_pipeline_run_failed(
@@ -2332,7 +2370,11 @@ def _publish(
                     run.status = "FALLBACK" if fallback else "SUCCEEDED"
                     run.stage = "DONE"
                     if decision is not None:
-                        run.decision_json = decision
+                        from backend.core.modules.knowledge.planner import (
+                            project_decision,
+                        )
+
+                        run.decision_json = project_decision(decision) or {}
                     run.error_code = None
                     run.error_summary = None
                     run.finished_at = now

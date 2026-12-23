@@ -74,6 +74,7 @@ class _FakeSession:
         self.scalars_rows = [list(x) for x in (scalars_rows or [])]
         self.added: list[object] = []
         self.executed: list[tuple[str, dict | None]] = []
+        self.get_for_update: list[tuple[object, int]] = []
         self._pending: list[object] = []
         self._seq = 100
 
@@ -95,6 +96,8 @@ class _FakeSession:
             self.objects[(type(obj), int(pk))] = obj
 
     def get(self, model, key, with_for_update=False):  # noqa: ANN001, ANN201
+        if with_for_update:
+            self.get_for_update.append((model, int(key)))
         return self.objects.get((model, int(key)))
 
     def add(self, obj) -> None:  # noqa: ANN001
@@ -770,3 +773,167 @@ def test_upload_invalid_or_disabled_pipeline_rejected(service, upload_env):
     assert err.details["reason"] == "disabled"
     assert not [o for o in session.added if isinstance(o, KnowledgeDocument)]
     assert _FakeTaskEngine.submissions == []
+
+
+def _version(vid: int, did: int, status: str, step: str = "DONE") -> DocumentVersion:
+    return DocumentVersion(
+        doc_version_id=vid, document_id=did, version=1, status=status,
+        process_step=step, embedding_collection=None, minio_key=None,
+        revision=1, created_by="seed", updated_by="seed")
+
+
+def _plain_run(run_id: int = 5, *, doc_id: int = 10, vid: int = 30,
+               status: str = "FAILED") -> KnowledgePipelineRun:
+    return KnowledgePipelineRun(
+        run_id=run_id, public_id=f"kr_{run_id}", pipeline_id=1,
+        pipeline_revision=1, document_id=doc_id, doc_version_id=vid,
+        job_id=4, generation=1, trigger="UPLOAD", status=status, stage="PARSE",
+        decision_json={}, chunk_config_json={}, revision=1,
+        created_by="seed", updated_by="seed")
+
+
+def test_reprocess_replan_rejects_published_and_checks_explicit_version(service):
+    published = _version(30, 10, "PUBLISHED")
+    session = _FakeSession(objects=[published])
+    err = _api_error(lambda: service.reprocess(
+        session, 10, replan=True, doc_version_id=30), "KN-1003")
+    assert err.details["action"] == "replan" and err.details["status"] == "PUBLISHED"
+    assert session.executed == []
+
+    # 显式 doc_version_id 不属于该 doc_id → KN-1002，且无任何写入
+    wrong = _FakeSession(objects=[published])
+    err = _api_error(lambda: service.reprocess(
+        wrong, 11, replan=True, doc_version_id=30), "KN-1002")
+    assert err.details["doc_version_id"] == 30
+    assert wrong.executed == []
+
+
+def test_retry_replan_target_run_doc_version_not_latest(service, monkeypatch):
+    run = _plain_run()
+    old_version = _version(30, 10, "FAILED", "PARSE")
+    latest_version = _version(31, 10, "PUBLISHED")
+    captured: list[tuple[int, dict]] = []
+
+    def fake_reprocess(session, doc_id, **kwargs):  # noqa: ANN001, ANN201
+        captured.append((doc_id, kwargs))
+        return {"run_id": 6, "doc_id": doc_id,
+                "doc_version_id": kwargs.get("doc_version_id")}
+
+    monkeypatch.setattr(service, "reprocess", fake_reprocess)
+
+    # 旧 run 属于旧版本 30（FAILED），最新版本 31 已 PUBLISHED：retry 必须作用于 30
+    s1 = _FakeSession(
+        objects=[run, old_version, latest_version],
+        execute_results=[_FakeResult(first=None), _FakeResult(first=None)])
+    res1 = service.retry_pipeline_run(s1, 5, created_by="tester")
+    assert captured[-1][0] == 10
+    assert captured[-1][1]["doc_version_id"] == 30
+    assert captured[-1][1]["trigger"] == "RETRY"
+    assert res1["from_run_id"] == 5
+    assert any(a.event_code == "knowledge_pipeline_run_retry" for a in _audits(s1))
+
+    # replan 同样按 run.doc_version_id=30，不能取最新版本 31
+    s2 = _FakeSession(
+        objects=[run, old_version, latest_version],
+        execute_results=[_FakeResult(first=None), _FakeResult(first=None)])
+    res2 = service.replan_pipeline_run(s2, 5, created_by="tester")
+    assert captured[-1][1]["replan"] is True
+    assert captured[-1][1]["doc_version_id"] == 30
+    assert captured[-1][1]["trigger"] == "REPLAN"
+    assert res2["from_run_id"] == 5
+    assert any(a.event_code == "knowledge_pipeline_run_replan" for a in _audits(s2))
+
+    # run 对应版本已 PUBLISHED：retry 拒绝 KN-1003，不调用 reprocess
+    captured.clear()
+    s3 = _FakeSession(objects=[run, _version(30, 10, "PUBLISHED")])
+    err = _api_error(lambda: service.retry_pipeline_run(
+        s3, 5, created_by="tester"), "KN-1003")
+    assert err.details["action"] == "retry"
+    assert captured == []
+
+
+def test_resume_pipeline_run_restores_failed_run_for_retry(monkeypatch):
+    import backend.shared.persistence.base as base
+    from backend.core.modules.knowledge import pipeline as pipeline_mod
+
+    class _S:
+        def __init__(self, run):
+            self.run = run
+
+        def get(self, model, key, with_for_update=False):  # noqa: ANN001, ANN201
+            return self.run
+
+    def fake_transactional(*args, **kwargs):  # noqa: ANN002, ANN003
+        def deco(fn):
+            return fn
+
+        return deco
+
+    monkeypatch.setattr(base, "transactional", fake_transactional)
+
+    def make_run(status="FAILED", vid=30):
+        run = KnowledgePipelineRun(
+            run_id=5, public_id="kr_5", doc_version_id=vid, status=status,
+            stage="PLAN", error_code="KB-1001", error_summary="boom",
+            revision=2, finished_at="2026-01-01")
+        return run
+
+    run = make_run()
+    monkeypatch.setattr(base, "current_session", lambda: _S(run))
+    assert pipeline_mod.resume_pipeline_run(5, 30) is True
+    assert run.status == "RUNNING"
+    assert run.error_code is None and run.error_summary is None
+    assert run.finished_at is None and run.revision == 3
+    assert run.updated_by == "worker"
+    # 已 RUNNING：幂等 no-op
+    assert pipeline_mod.resume_pipeline_run(5, 30) is False and run.revision == 3
+
+    canceled = make_run(status="CANCELED")
+    monkeypatch.setattr(base, "current_session", lambda: _S(canceled))
+    assert pipeline_mod.resume_pipeline_run(5, 30) is False
+    assert canceled.status == "CANCELED"
+
+    other = make_run()
+    monkeypatch.setattr(base, "current_session", lambda: _S(other))
+    assert pipeline_mod.resume_pipeline_run(5, 999) is False
+    assert other.status == "FAILED"
+
+
+def test_worker_retry_resumes_run_and_only_marks_failed_on_terminal():
+    import pathlib
+
+    src = pathlib.Path(
+        "backend/core/workers/tasks/document.py").read_text(encoding="utf-8")
+    # 自动重试（job RETRYING）恢复 run RUNNING；仅 job 终态 FAILED 才落 run FAILED
+    assert 'if job_status == "RETRYING":' in src
+    assert src.count('if job_status == "RETRYING":') >= 2
+    assert "resume_pipeline_run(run_id, doc_version_id)" in src
+    assert "mark_pipeline_run_failed(" in src
+
+
+def test_run_view_empty_decision_is_not_fake_fallback():
+    view = KnowledgeService._run_view_from_mapping(
+        _run_mapping(status="RUNNING", stage="UPLOAD", decision_json={}))
+    assert view["decision"] == {}
+    assert view["fallback"] is False
+
+
+def test_pipeline_update_row_lock_and_create_default_lock(service, monkeypatch):
+    row = _pipeline(1)
+    row.revision = 1
+    s = _FakeSession(objects=[row])
+    result = service.update_pipeline(
+        s, 1, patch={"name": "改名"}, expected_revision=1, updated_by="tester")
+    assert result["revision"] == 2
+    assert s.get_for_update == [(KnowledgePipeline, 1)]
+
+    # 创建默认流水线：先对现有默认行 FOR UPDATE 串行化，再清理旧默认
+    monkeypatch.setattr(service, "_assert_pipeline_route", lambda *a, **k: None)
+    s2 = _FakeSession()
+    created = service.create_pipeline(
+        s2, name="新默认", is_default=True, created_by="tester")
+    assert created["is_default"] is True
+    stmts = [stmt for stmt, _ in s2.executed]
+    assert any("FOR UPDATE" in stmt for stmt in stmts)
+    assert any("UPDATE knowledge_pipeline SET is_default = FALSE" in stmt
+               for stmt in stmts)

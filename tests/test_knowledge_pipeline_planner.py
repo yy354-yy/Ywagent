@@ -513,3 +513,49 @@ def test_structure_summary_sanitized_truncated_and_digest_stable():
     assert d1["input_digest"] == d2["input_digest"]
     assert d1["input_stats"] == d2["input_stats"]
     assert d1["input_stats"]["section_count"] == 2
+
+
+def test_project_decision_whitelist_empty_and_no_raw_leak():
+    from backend.core.modules.knowledge.planner import (
+        DECISION_FIELDS,
+        manual_chunk_decision,
+        project_decision,
+    )
+
+    # 空/非 dict 快照不伪造 FALLBACK 骨架（RUNNING 初始空决策显示为空）
+    assert project_decision({}) == {}
+    assert project_decision(None) == {}
+    assert project_decision("x") == {}
+
+    cfg = {
+        "mode": "PARENT_CHILD", "separator_preset": "PARAGRAPH",
+        "separator": "\n\n", "chunk_size": 128, "overlap": 0, "parent_size": 512,
+    }
+    base = manual_chunk_decision(cfg)
+    dirty = dict(base)
+    dirty.update({
+        "raw_output": "SECRET-RAW", "evidence": {"summary": "正文", "sample": "样本"},
+        "prompt": "完整 prompt", "unknown_field": "x",
+        "applied_config": {**cfg, "evil": "x"},
+        "requested_config": cfg,
+        "adjustments": [{"x": 1}],
+        "error_reason": "password=abc token=xyz " + "x" * 500,
+        "fallback": False, "source": "LLM",
+    })
+    projected = project_decision(dirty)
+    assert set(projected) == set(DECISION_FIELDS)
+    assert "raw_output" not in projected and "evidence" not in projected
+    assert "prompt" not in projected and "unknown_field" not in projected
+    assert set(projected["applied_config"]) == {
+        "mode", "separator_preset", "separator", "chunk_size", "overlap", "parent_size"}
+    assert projected["source"] == "LLM" and projected["fallback"] is False
+    assert projected["requested_config"] is not None
+    assert "abc" not in (projected["error_reason"] or "")
+    assert len(projected["error_reason"] or "") <= 300
+
+    fallback_dirty = dict(dirty)
+    fallback_dirty.update({"source": "FALLBACK", "fallback": True})
+    projected_fb = project_decision(fallback_dirty)
+    assert projected_fb["source"] == "FALLBACK" and projected_fb["fallback"] is True
+    assert projected_fb["adjustments"] == []
+    assert projected_fb["requested_config"] is None

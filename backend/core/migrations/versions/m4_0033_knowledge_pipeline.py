@@ -131,8 +131,11 @@ def upgrade() -> None:
     op.create_index("ix_knowledge_pipeline_run_parent_run_id",
                     "knowledge_pipeline_run", ["parent_run_id"], schema="public")
 
-    # 幂等种子：默认流水线（已有同名则不重复插入）
-    db.execute(sa.text("""
+    # 幂等种子：默认流水线（已有同名则不重复插入）。
+    # JSON 以转义后的 SQL 字面量内联，避免 alembic --sql 离线模式不替换
+    # bind 参数而渲染为 CAST(NULL AS json)。
+    policy_text = json.dumps(_DEFAULT_POLICY, ensure_ascii=False).replace("'", "''")
+    db.execute(sa.text(f"""
         INSERT INTO public.knowledge_pipeline
             (public_id, name, description, model_route_key, enabled, is_default,
              policy_json, status, revision, created_by, updated_by)
@@ -143,14 +146,14 @@ def upgrade() -> None:
             NULL,
             TRUE,
             TRUE,
-            CAST(:policy AS json),
+            CAST('{policy_text}' AS json),
             'ACTIVE',
             1,
             'system',
             'system'
         )
         ON CONFLICT DO NOTHING
-    """), {"policy": json.dumps(_DEFAULT_POLICY, ensure_ascii=False)})
+    """))
 
 
 def downgrade() -> None:

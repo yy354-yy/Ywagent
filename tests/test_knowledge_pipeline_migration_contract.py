@@ -123,20 +123,63 @@ def test_upgrade_only_creates_new_tables_and_seed_is_idempotent():
     assert "INSERT INTO public.knowledge_pipeline" in source
     assert "TRUE" in source and "'ACTIVE'" in source
 
-    # 幂等种子只插入新表，不更新/删除既有表
-    executed_texts = [
-        call.args[0].value for call in calls
-        if _call_name(call) == "sa.text" and call.args
-        and isinstance(call.args[0], ast.Constant)
-        and isinstance(call.args[0].value, str)
-    ]
+    # 幂等种子只插入新表，不更新/删除既有表；种子 SQL 内联字面量（无 :policy 绑定）
+    executed_texts: list[str] = []
+    for call in calls:
+        if _call_name(call) != "sa.text" or not call.args:
+            continue
+        arg = call.args[0]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            executed_texts.append(arg.value)
+        elif isinstance(arg, ast.JoinedStr):
+            executed_texts.append("".join(
+                value.value for value in arg.values
+                if isinstance(value, ast.Constant) and isinstance(value.value, str)))
     assert any("SET LOCAL lock_timeout" in text_value for text_value in executed_texts)
     assert any("INSERT INTO public.knowledge_pipeline" in text_value
                for text_value in executed_texts)
+    assert ":policy" not in source
+    assert all("CAST(NULL" not in text_value for text_value in executed_texts)
     for text_value in executed_texts:
         upper = text_value.upper()
         assert "ALTER TABLE" not in upper
         assert "UPDATE " not in upper and "DELETE FROM" not in upper
+
+
+def test_offline_alembic_sql_contains_full_seed_policy():
+    """审计要求：alembic --sql 离线输出必须内联完整默认策略，不得渲染 CAST(NULL)。"""
+    import contextlib
+    import io
+    import os
+
+    from alembic import command
+    from alembic.config import Config
+
+    previous = os.environ.get("OPS_DB_DSN")
+    os.environ["OPS_DB_DSN"] = ""
+    try:
+        cfg = Config(str(ROOT / "alembic.ini"))
+        cfg.set_main_option("script_location", str(ROOT / "backend/core/migrations"))
+        cfg.set_main_option("sqlalchemy.url", "postgresql://offline@localhost/offline")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            command.upgrade(
+                cfg, "m4_0032_free_query_global_policy:m4_0033_knowledge_pipeline",
+                sql=True)
+    finally:
+        if previous is None:
+            os.environ.pop("OPS_DB_DSN", None)
+        else:
+            os.environ["OPS_DB_DSN"] = previous
+    sql = buf.getvalue()
+    assert "INSERT INTO public.knowledge_pipeline" in sql
+    assert "CAST(NULL" not in sql
+    assert "CREATE TABLE public.knowledge_pipeline" in sql
+    assert "CREATE TABLE public.knowledge_pipeline_run" in sql
+    # 完整默认策略（nested canonical）随种子内联
+    for key in ("allowed_modes", "defaults", "bounds", "parent_size",
+                "llm_failure_policy", "FALLBACK", "kp_default_000000000000001"):
+        assert key in sql, f"离线 SQL 缺少种子字段 {key}"
 
 
 def test_downgrade_drops_only_new_tables_in_reverse_order():
