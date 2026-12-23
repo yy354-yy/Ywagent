@@ -2118,9 +2118,7 @@ def _process_document(
             clean_fallback_meta: Any = {
                 "reason": clean_binding_meta.get("reason")}
         else:
-            clean_fallback_meta = (
-                parse_meta.get("clean_config_fallback")
-                if isinstance(parse_meta, dict) else None)
+            clean_fallback_meta = None
         ocr_cfg = None
         if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
             ocr_cfg = ocr_request_from_steps(clean_cfg.get("steps"))
