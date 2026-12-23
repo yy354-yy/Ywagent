@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { EASE, gsap, motionSkipped } from '@/composables/motion'
-import { getToken, request } from '@/api/client'
+import { consumeSessionExpired, getToken, request } from '@/api/client'
 import { isLight, toggleTheme } from '@/composables/usePearlTheme'
 
 const auth = useAuthStore()
@@ -70,6 +70,7 @@ async function submit(): Promise<void> {
 
 onMounted(() => {
   if (getToken()) { void router.replace('/'); return }
+  if (consumeSessionExpired()) error.value = '登录已过期，请重新登录'
   void probeHealth()
   timer = window.setInterval(() => { now.value = new Date() }, 1000)
 })

@@ -959,7 +959,7 @@ def _probe_retry_delay(details: dict[str, Any], default: float) -> float:
     return max(default, min(hinted, 8.0))
 
 
-def _probe_error_detail(exc: ApiError) -> str:
+def _probe_error_detail(exc: ApiError, *, timeout_s: float | None = None) -> str:
     details = dict(exc.details or {})
     status = details.get("status")
     body = str(details.get("body") or details.get("reason") or "").strip()
@@ -971,6 +971,12 @@ def _probe_error_detail(exc: ApiError) -> str:
         prefix = f"HTTP {status}" + (f" {hint}" if hint else "")
         summary = _probe_body_summary(body)
         return f"{prefix} · {summary}" if summary else prefix
+    # 传输层读超时：httpx/socket 原文是 "The read operation timed out"，
+    # 直接拼在「模型网关不可用」后面会让用户误以为平台网关故障，这里给可读原因。
+    lowered = body.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        limit = f"（{timeout_s:g} 秒）" if timeout_s else ""
+        return f"请求超时{limit} · 上游模型未在限定时间内响应，可稍后重试或更换模型/供应商"
     message = str(exc.message or exc.code or "")
     summary = _probe_body_summary(body)
     return f"{message} · {summary}" if summary else message
@@ -1102,7 +1108,7 @@ def probe_route(
                     details, _PROBE_RETRY_DELAYS_S[attempt - 1])
                 time.sleep(delay)
                 continue
-            detail = _probe_error_detail(exc)
+            detail = _probe_error_detail(exc, timeout_s=effective_timeout)
             if attempt > 1:
                 detail = f"{detail}（已重试 {attempt - 1} 次）"
             return False, detail, _probe_ms(started)
