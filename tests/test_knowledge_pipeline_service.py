@@ -64,6 +64,9 @@ class _FakeResult:
     def mappings(self):  # noqa: ANN201
         return _FakeMappings(self._mappings)
 
+    def all(self):  # noqa: ANN201
+        return list(self._rows)
+
 
 class _FakeSession:
     def __init__(self, *, objects=None, execute_results=None, scalars_rows=None):
@@ -434,7 +437,13 @@ def test_pipeline_options_contains_routes_defaults_fallback_and_limits(
     assert opts["fallback"]["parent_size"] == 512
     assert opts["limits"]["parent_size_max"] == 32768
     assert "policy" in opts["limits"]
-    assert opts["policy_defaults"]["allowed_modes"] == ["GENERAL", "PARENT_CHILD"]
+    assert opts["policy_defaults"]["allowed_modes"] == [
+        "GENERAL", "PARENT_CHILD", "HEADING", "SEMANTIC", "QA"]
+    assert opts["policy_defaults"]["clean_config"] == {"strategy": "STANDARD"}
+    assert opts["clean_config"] == {"strategy": "STANDARD"}
+    assert opts["clean_strategies"]["default"] == {"strategy": "STANDARD"}
+    assert [b["value"] for b in opts["clean_strategies"]["builtin"]] == [
+        "NONE", "BASIC", "STANDARD", "CUSTOM"]
     assert opts["policy_bounds"]["chunk_size_min"] == [32, 4096]
     assert opts["statuses"] == ["ACTIVE", "DISABLED"]
     assert "FALLBACK" in opts["run_statuses"]

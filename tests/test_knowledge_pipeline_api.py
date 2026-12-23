@@ -109,6 +109,14 @@ def test_create_pipeline_body_validation(client):
             field="policy", reason="must_be_object")
     _expect(http.post(path, json={"name": "A", "policy_json": "x"}),
             field="policy_json", reason="must_be_object")
+    _expect(http.post(path, json={"name": "A", "clean_config": []}),
+            field="clean_config", reason="must_be_object")
+    _expect(http.post(path, json={"name": "A", "cleanConfig": "STANDARD"}),
+            field="clean_config", reason="must_be_object")
+    _expect(http.post(path, json={
+        "name": "A", "clean_config": {"strategy": "NONE"},
+        "cleanConfig": {"strategy": "STANDARD"},
+    }), field="clean_config", reason="duplicate_field")
     _expect(http.post(path, json={
         "name": "A", "policy": {"chunk_size_min": 64},
         "policy_json": {"chunk_size_min": 128},
@@ -149,6 +157,13 @@ def test_update_pipeline_path_body_and_cas_validation(client):
     _expect(http.put(path, json={"isDefault": True, "is_default": True,
                                  "expected_revision": 1}),
             field="is_default", reason="duplicate_field")
+    _expect(http.put(path, json={"clean_config": "STANDARD",
+                                 "expected_revision": 1}),
+            field="clean_config", reason="must_be_object")
+    _expect(http.put(path, json={"cleanConfig": {"strategy": "NONE"},
+                                 "expected_revision": 1,
+                                 "clean_config": {"strategy": "NONE"}}),
+            field="clean_config", reason="duplicate_field")
     _expect(http.put(path, json={"expectedRevision": 0, "description": "x"}),
             field="expected_revision", reason="must_be_positive_integer")
 

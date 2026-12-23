@@ -1,0 +1,388 @@
+"""Item 66 phase 2：清洗策略绑定流水线 + 分段模式扩展（无库门禁可执行）。"""
+
+from __future__ import annotations
+
+import pytest
+
+import backend.core.engines.task.engine as task_engine_mod
+from backend.core.modules.knowledge import service as service_mod
+from backend.core.modules.knowledge.models import (
+    DocumentVersion,
+    KnowledgeCleanStrategy,
+)
+from backend.core.modules.knowledge.pipeline import (
+    CHUNK_MODE_GENERAL,
+    CHUNK_MODE_HEADING,
+    CHUNK_MODE_QA,
+    CHUNK_MODE_SEMANTIC,
+    Section,
+    chunk_sections_with_meta,
+)
+from backend.core.modules.knowledge.planner import (
+    DECISION_FIELDS,
+    PlannerDecisionError,
+    normalize_pipeline_clean_config,
+    normalize_pipeline_policy,
+    project_decision,
+    validate_planner_decision,
+)
+from backend.core.modules.knowledge.service import KnowledgeService
+from backend.shared.common.errors import ApiError
+from tests.test_knowledge_pipeline_service import (
+    _FakeResult,
+    _FakeSession,
+    _pipeline,
+)
+
+
+class _StrategySession(_FakeSession):
+    @staticmethod
+    def _pk_attr(obj):
+        if isinstance(obj, KnowledgeCleanStrategy):
+            return "clean_strategy_id", obj.clean_strategy_id
+        return _FakeSession._pk_attr(obj)
+
+
+def _strategy(sid: int = 12, *, status: str = "ACTIVE", name: str = "测试策略"):
+    row = KnowledgeCleanStrategy(
+        public_id=f"kcs_{sid:022d}"[:26], name=name, description="desc",
+        steps_json=[{"type": "NORMALIZE"}, {"type": "HTML_MD"}],
+        llm_failure_policy="FALLBACK", status=status, revision=2,
+        created_by="seed", updated_by="seed",
+    )
+    row.clean_strategy_id = sid
+    return row
+
+
+def _clean_meta(session: _StrategySession, version_id: int) -> dict:
+    version = session.objects[(DocumentVersion, version_id)]
+    return dict(version.parse_meta_json or {})
+
+
+# ── A. clean_config 绑定规范 ────────────────────────────────────────────────
+def test_pipeline_clean_config_normalize_accepts_canonical():
+    assert normalize_pipeline_clean_config(None) == {"strategy": "STANDARD"}
+    assert normalize_pipeline_clean_config({"strategy": "none"}) == {
+        "strategy": "NONE"}
+    assert normalize_pipeline_clean_config({
+        "strategy": "STRATEGY", "strategy_id": 12,
+    }) == {"strategy": "STRATEGY", "strategy_id": 12}
+    custom = normalize_pipeline_clean_config({
+        "strategy": "CUSTOM",
+        "custom_rules": [{"pattern": "x", "replacement": "y",
+                          "is_regex": False}],
+        "exclude_patterns": ["内部"],
+    })
+    assert custom["custom_rules"] == [
+        {"pattern": "x", "replacement": "y", "is_regex": False}]
+    assert custom["exclude_patterns"] == ["内部"]
+
+    policy = normalize_pipeline_policy({"clean_config": {
+        "strategy": "STRATEGY", "strategy_id": 12}})
+    assert policy["clean_config"] == {"strategy": "STRATEGY",
+                                      "strategy_id": 12}
+
+    # 前端模板表单提交的完整 cleanConfig：校验后剥离快照字段，canonical 只留绑定
+    frontend_payload = {
+        "strategy": "STRATEGY", "strategyId": 12,
+        "strategyName": "测试策略", "steps": [],
+        "llmFailurePolicy": "FALLBACK", "customRules": [],
+        "excludePatterns": [],
+    }
+    assert normalize_pipeline_clean_config(frontend_payload) == {
+        "strategy": "STRATEGY", "strategy_id": 12}
+    assert normalize_pipeline_clean_config({
+        "strategy": "STANDARD", "customRules": [], "excludePatterns": [],
+        "strategyId": None,
+    }) == {"strategy": "STANDARD"}
+
+
+@pytest.mark.parametrize("bad,field,reason", [
+    ("STANDARD", "clean_config", "must_be_object"),
+    ({"strategy": "BOGUS"}, "clean_config.strategy", "invalid_value"),
+    ({"strategy": "STRATEGY"}, "clean_config.strategy_id", "required"),
+    ({"strategy": "STRATEGY", "strategy_id": 0},
+     "clean_config.strategy_id", "must_be_positive_integer"),
+    ({"strategy": "STRATEGY", "strategy_id": 1,
+      "custom_rules": [{"pattern": "x"}]},
+     "clean_config.custom_rules", "not_allowed_for_strategy"),
+    ({"strategy": "STANDARD", "strategy_id": 1},
+     "clean_config.strategy_id", "not_allowed_for_strategy"),
+    ({"strategy": "STANDARD", "exclude_patterns": ["x"]},
+     "clean_config.exclude_patterns", "not_allowed_for_strategy"),
+    ({"strategy": "CUSTOM", "custom_rules": [{"pattern": ""}]},
+     "clean_config.custom_rules.0.pattern", "required"),
+    ({"strategy": "CUSTOM", "custom_rules": [{"pattern": "x", "bad": 1}]},
+     "clean_config.custom_rules.0.bad", "unknown_field"),
+    ({"strategy": "CUSTOM", "exclude_patterns": [""]},
+     "clean_config.exclude_patterns.0", "must_be_non_empty_string"),
+    ({"bogus": 1}, "clean_config.bogus", "unknown_field"),
+])
+def test_pipeline_clean_config_normalize_rejects(bad, field, reason):
+    with pytest.raises(ApiError) as err:
+        normalize_pipeline_clean_config(bad)
+    assert err.value.code == "COMMON-0422"
+    assert err.value.details["field"] == field
+    assert err.value.details["reason"] == reason
+
+
+def test_validate_planner_decision_accepts_new_modes_and_rejects_unknown():
+    base = {
+        "mode": CHUNK_MODE_HEADING, "separator_preset": "PARAGRAPH",
+        "separator": "\n\n", "chunk_size": 256, "overlap": 32,
+        "reason": "按标题分段", "confidence": 0.9,
+    }
+    for mode in (CHUNK_MODE_GENERAL, CHUNK_MODE_HEADING, CHUNK_MODE_SEMANTIC,
+                 CHUNK_MODE_QA, "PARENT_CHILD"):
+        out = validate_planner_decision({**base, "mode": mode})
+        assert out["applied_config"]["mode"] == mode
+    with pytest.raises(PlannerDecisionError) as err:
+        validate_planner_decision({**base, "mode": "BOGUS"})
+    assert err.value.reason == "invalid_value:mode"
+
+
+# ── B. 分段模式与运行期回退 ────────────────────────────────────────────────
+def _cfg(mode: str):
+    return {
+        "mode": mode, "separator_preset": "PARAGRAPH", "separator": "\n\n",
+        "chunk_size": 64, "overlap": 0, "parent_size": 256,
+    }
+
+
+def test_heading_mode_chunks_by_headings_without_parent():
+    sections = [
+        Section(section_path="ROOT", text="# 第一章 安装\n安装步骤正文内容。"),
+        Section(section_path="第二章 使用", text="使用说明正文内容。"),
+    ]
+    drafts, fallback = chunk_sections_with_meta(sections, _cfg(CHUNK_MODE_HEADING))
+    assert fallback is None
+    assert len(drafts) == 2
+    assert all(d.parent is None for d in drafts)
+    assert "第一章" in drafts[0].section_path
+    assert "第二章" in drafts[1].section_path
+
+
+def test_heading_mode_falls_back_when_no_or_too_few_headings():
+    no_heading = [Section(section_path="page 1", text="普通正文，没有标题。")]
+    drafts, fallback = chunk_sections_with_meta(
+        no_heading, _cfg(CHUNK_MODE_HEADING))
+    assert fallback["runtime_fallback"] is True
+    assert fallback["runtime_fallback_from_mode"] == "HEADING"
+    assert fallback["runtime_fallback_reason"] == "no_headings_detected"
+    assert fallback["applied_mode"] == "GENERAL"
+    assert drafts and drafts[0].parent is None
+
+    one_heading = [Section(section_path="ROOT", text="# 唯一标题\n正文内容。")]
+    _, fallback2 = chunk_sections_with_meta(
+        one_heading, _cfg(CHUNK_MODE_HEADING))
+    assert fallback2["runtime_fallback_reason"] == "too_few_headings"
+
+
+def test_qa_mode_chunks_pairs_and_falls_back_without_qa():
+    text = ("Q: 如何重置密码？\nA: 进入个人中心点击重置。\n"
+            "Q2: 如何导出数据？\nA: 在数据页面点击导出按钮。")
+    drafts, fallback = chunk_sections_with_meta(
+        [Section(section_path="FAQ", text=text)], _cfg(CHUNK_MODE_QA))
+    assert fallback is None
+    assert len(drafts) == 2
+    assert "问答1" in drafts[0].section_path
+    assert "如何重置密码" in drafts[0].content
+    assert "如何导出数据" in drafts[1].content
+
+    _, fb = chunk_sections_with_meta(
+        [Section(section_path="ROOT", text="这是一段没有问答标记的普通正文内容。")],
+        _cfg(CHUNK_MODE_QA))
+    assert fb["runtime_fallback_reason"] == "no_qa_pairs_detected"
+    assert fb["applied_mode"] == "GENERAL"
+
+
+def test_semantic_mode_pluggable_and_fallback():
+    sections = [Section(
+        section_path="ROOT", text="语义分段测试正文内容足够长，用于验证可插拔语义函数成功返回。")]
+    _, unavailable = chunk_sections_with_meta(
+        sections, _cfg(CHUNK_MODE_SEMANTIC))
+    assert unavailable["runtime_fallback_reason"] == "semantic_unavailable"
+
+    def ok_fn(secs, cfg):
+        return [s.text for s in secs]
+
+    drafts, fb_none = chunk_sections_with_meta(
+        sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=ok_fn)
+    assert fb_none is None and len(drafts) == 1
+    assert drafts[0].section_path == "ROOT"
+
+    def bad_fn(secs, cfg):
+        return ["完全不同的内容，长度足够长，但不是原文。"]
+
+    _, mismatch = chunk_sections_with_meta(
+        sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=bad_fn)
+    assert mismatch["runtime_fallback_reason"] == "semantic_invalid_output"
+
+    def boom(secs, cfg):
+        raise RuntimeError("gateway down")
+
+    _, failed = chunk_sections_with_meta(
+        sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=boom)
+    assert failed["runtime_fallback_reason"] == "semantic_call_failed"
+
+
+def test_project_decision_exposes_runtime_fallback_whitelist():
+    projected = project_decision({
+        "source": "LLM", "fallback": True,
+        "fallback_reason": "runtime_fallback:too_few_headings",
+        "runtime_fallback": True,
+        "runtime_fallback_reason": "too_few_headings",
+        "runtime_fallback_from_mode": "HEADING",
+        "requested_mode": "HEADING", "mode_fallback": True,
+        "mode_fallback_reason": "too_few_headings",
+        "applied_config": _cfg("GENERAL"), "raw_output": "SECRET",
+    })
+    assert set(projected) == set(DECISION_FIELDS)
+    assert projected["runtime_fallback"] is True
+    assert projected["runtime_fallback_reason"] == "too_few_headings"
+    assert projected["runtime_fallback_from_mode"] == "HEADING"
+    assert projected["requested_mode"] == "HEADING"
+    assert projected["mode_fallback"] is True
+    assert projected["mode_fallback_reason"] == "too_few_headings"
+    assert projected["source"] == "FALLBACK"
+    assert "raw_output" not in projected
+
+
+# ── A. service：绑定校验 / 上传快照与回退 / 删除保护 ────────────────────────
+def _service():
+    return KnowledgeService()
+
+
+def test_pipeline_create_update_clean_config_binding():
+    svc = _service()
+    strategy = _strategy(12)
+    s = _StrategySession(objects=[strategy], execute_results=[
+        _FakeResult(first=None),   # name unique
+    ])
+    created = svc.create_pipeline(
+        s, name="绑定流水线", clean_config={
+            "strategy": "STRATEGY", "strategy_id": 12},
+        created_by="tester")
+    assert created["clean_config"] == {"strategy": "STRATEGY",
+                                       "strategy_id": 12}
+    assert created["policy"]["clean_config"] == created["clean_config"]
+
+    # 更新仅 clean_config（保留其余策略）
+    updated = svc.update_pipeline(
+        s, created["pipeline_id"], expected_revision=1,
+        patch={"clean_config": {"strategy": "CUSTOM", "custom_rules": [
+            {"pattern": "x", "replacement": "y"}]}},
+        updated_by="tester")
+    assert updated["clean_config"]["strategy"] == "CUSTOM"
+    assert updated["revision"] == 2
+
+    # 缺失 / 停用策略拒绝
+    for bad, reason in (({"strategy": "STRATEGY", "strategy_id": 404},
+                         "strategy_not_found"),
+                        ({"strategy": "STRATEGY", "strategy_id": 13},
+                         "strategy_disabled")):
+        s2 = _StrategySession(objects=[_strategy(13, status="DISABLED")],
+                              execute_results=[_FakeResult(first=None)])
+        with pytest.raises(ApiError) as err:
+            svc.create_pipeline(s2, name="坏绑定", clean_config=bad)
+        assert err.value.code == "COMMON-0422"
+        assert err.value.details["field"] == "clean_config.strategy_id"
+        assert err.value.details["reason"] == reason
+
+    # 顶层 clean_config 与 policy.clean_config 冲突
+    s3 = _StrategySession(objects=[strategy], execute_results=[
+        _FakeResult(first=None)])
+    with pytest.raises(ApiError) as err:
+        svc.create_pipeline(
+            s3, name="冲突", policy={"clean_config": {"strategy": "NONE"}},
+            clean_config={"strategy": "STANDARD"})
+    assert err.value.details["reason"] == "conflict_with_policy"
+
+
+def test_pipeline_options_clean_strategies_includes_active_library(monkeypatch):
+    svc = _service()
+    active = _strategy(12, name="启用策略")
+    session = _StrategySession(execute_results=[
+        _FakeResult(rows=[active])])
+    monkeypatch.setattr(
+        service_mod.KnowledgeService, "_pipeline_model_routes",
+        staticmethod(lambda s: []))
+    opts = svc.pipeline_options(session)
+    strategies = opts["clean_strategies"]["strategies"]
+    assert len(strategies) == 1 and strategies[0]["id"] == 12
+    assert strategies[0]["strategy_id"] == 12
+    assert strategies[0]["name"] == "启用策略"
+    assert strategies[0]["step_summary"]
+    assert strategies[0]["revision"] == 2
+    assert [o["value"] for o in opts["clean_strategy_options"]] == [
+        "NONE", "BASIC", "STANDARD", "CUSTOM"]
+    assert opts["default_clean_strategy"] == "STANDARD"
+    assert opts["defaults"]["clean_strategy"] == "STANDARD"
+    assert opts["defaults"]["clean_config"] == {"strategy": "STANDARD"}
+
+
+def test_upload_pipeline_uses_strategy_snapshot_and_falls_back(
+        monkeypatch):
+    svc = _service()
+    submissions: list[tuple[str, dict]] = []
+
+    class _Engine:
+        def __init__(self, session):
+            self.session = session
+
+        def submit(self, task_type, **kwargs):
+            submissions.append((task_type, kwargs))
+            return 777
+
+    monkeypatch.setattr(task_engine_mod, "TaskEngine", _Engine)
+    monkeypatch.setattr(service_mod, "_put_original",
+                        lambda key, data, content_type: None)
+
+    strategy = _strategy(12)
+    pipeline = _pipeline(1, policy_json={
+        "clean_config": {"strategy": "STRATEGY", "strategy_id": 12}})
+    s = _StrategySession(objects=[pipeline, strategy])
+    result = svc.upload_document(
+        s, filename="a.md", data=b"# a\n\nbody", pipeline_id=1,
+        created_by="tester")
+    meta = _clean_meta(s, result["doc_version_id"])
+    assert meta["clean_config"]["strategy"] == "STRATEGY"
+    assert meta["clean_config"]["strategy_id"] == 12
+    assert meta["clean_config"]["strategy_name"] == "测试策略"
+    assert [x["type"] for x in meta["clean_config"]["steps"]] == [
+        "NORMALIZE", "HTML_MD"]
+    assert "clean_config_fallback" not in meta
+
+    # 策略停用后上传：确定性回退 STANDARD 并在 parse_meta 记审计原因
+    s2 = _StrategySession(objects=[
+        pipeline, _strategy(12, status="DISABLED")])
+    result2 = svc.upload_document(
+        s2, filename="b.md", data=b"# b\n\nbody", pipeline_id=1,
+        created_by="tester")
+    meta2 = _clean_meta(s2, result2["doc_version_id"])
+    assert meta2["clean_config"]["strategy"] == "STANDARD"
+    assert meta2["clean_config_fallback"] == {
+        "runtime_fallback": True,
+        "runtime_fallback_reason": "strategy_disabled",
+        "runtime_fallback_from_strategy_id": 12,
+        "applied_strategy": "STANDARD",
+    }
+    assert submissions
+
+
+def test_delete_clean_strategy_rejects_pipeline_reference():
+    svc = _service()
+    strategy = _strategy(12)
+    pipeline = _pipeline(1, policy_json={
+        "clean_config": {"strategy": "STRATEGY", "strategy_id": 12}})
+    s = _StrategySession(objects=[strategy], execute_results=[
+        _FakeResult(rows=[
+            (1, pipeline.name, pipeline.policy_json),
+        ])])
+    with pytest.raises(ApiError) as err:
+        svc.delete_clean_strategy(s, 12, updated_by="tester")
+    assert err.value.code == "COMMON-1409"
+    assert err.value.details["resource"] == "clean_strategy"
+    assert err.value.details["reason"] == "referenced_by_pipelines"
+    assert err.value.details["pipeline_ids"] == [1]
+    assert s.objects[(KnowledgeCleanStrategy, 12)] is strategy
