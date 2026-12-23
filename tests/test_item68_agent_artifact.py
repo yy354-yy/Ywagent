@@ -35,9 +35,30 @@ from backend.core.infrastructure.agent_artifact import (
 # ---------------------------------------------------------------------------
 
 
+def _valid_docx_bytes() -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<w:document/>")
+    return buf.getvalue()
+
+
+def _valid_png_bytes() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(buf, "PNG")
+    return buf.getvalue()
+
+
 def test_collector_whitelist_and_limits(tmp_path):
-    (tmp_path / "报告.docx").write_bytes(b"doc")
-    (tmp_path / "chart.png").write_bytes(b"png")
+    (tmp_path / "报告.docx").write_bytes(_valid_docx_bytes())
+    (tmp_path / "chart.png").write_bytes(_valid_png_bytes())
     (tmp_path / "skip.exe").write_bytes(b"bad")
     (tmp_path / ".hidden.txt").write_bytes(b"hidden")
     nested = tmp_path / ".runner"
@@ -68,7 +89,8 @@ def test_collector_duplicate_names_and_extension_whitelist(tmp_path):
         collect_artifacts(str(tmp_path))
     assert ei.value.reason == "duplicate_filename"
     assert set(ALLOWED_EXTENSIONS) == {
-        ".docx", ".pptx", ".xlsx", ".csv", ".pdf", ".png", ".jpg", ".md", ".txt"}
+        ".docx", ".pptx", ".xlsx", ".csv", ".pdf", ".png", ".jpg", ".jpeg",
+        ".md", ".txt"}
 
 
 def test_collector_limits_env_clamped(monkeypatch):
@@ -77,6 +99,56 @@ def test_collector_limits_env_clamped(monkeypatch):
     limits = ArtifactLimits.from_env()
     assert limits.max_files == 100
     assert limits.max_file_bytes == 20 * 1024 * 1024
+
+
+def test_collector_rejects_invalid_content_and_unsafe_names(tmp_path):
+    (tmp_path / "fake.docx").write_bytes(b"not a zip")
+    with pytest.raises(ArtifactCollectionError) as ei:
+        collect_artifacts(str(tmp_path))
+    assert ei.value.reason == "invalid_ooxml"
+    (tmp_path / "fake.docx").unlink()
+    (tmp_path / "fake.png").write_bytes(b"not a png")
+    with pytest.raises(ArtifactCollectionError) as ei:
+        collect_artifacts(str(tmp_path))
+    assert ei.value.reason == "invalid_image"
+    (tmp_path / "fake.png").unlink()
+    (tmp_path / "bad.pdf").write_bytes(b"not pdf")
+    with pytest.raises(ArtifactCollectionError) as ei:
+        collect_artifacts(str(tmp_path))
+    assert ei.value.reason == "invalid_pdf"
+    (tmp_path / "bad.pdf").unlink()
+    from backend.core.infrastructure.agent_artifact.collector import _safe_filename
+
+    with pytest.raises(ArtifactCollectionError) as ei:
+        _safe_filename("CON.txt")
+    assert ei.value.reason == "reserved_filename"
+    for bad_name in ("trail.txt ", "trail.", "a:b.txt", "line\nbreak.txt"):
+        with pytest.raises(ArtifactCollectionError) as ei:
+            _safe_filename(bad_name)
+        assert ei.value.reason == "invalid_filename"
+
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "<w:document/>")
+        zf.writestr("word/vbaProject.bin", b"macro")
+    (tmp_path / "macro.docx").write_bytes(buf.getvalue())
+    with pytest.raises(ArtifactCollectionError) as ei:
+        collect_artifacts(str(tmp_path))
+    assert ei.value.reason == "ooxml_macro_or_ole"
+
+
+def test_sanitize_error_tail_redacts_secrets():
+    from backend.core.infrastructure.agent_artifact.sanitize import sanitize_text
+
+    text = ("password=hunter2 token: abcdef123456 Authorization: Bearer "
+            "abcdefghijklmnop sk-abcdef123456 postgresql://u:p@host/db\x07")
+    out = sanitize_text(text, 200)
+    assert "hunter2" not in out and "abcdef123456" not in out
+    assert "sk-abcdef123456" not in out and "u:p@" not in out
+    assert "\x07" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -94,12 +166,19 @@ def test_runner_success_env_isolation_and_cleanup(tmp_path, monkeypatch):
         "pathlib.Path('hello.txt').write_text('ok', encoding='utf-8')\n"
         "print('DB=' + str(os.environ.get('OPS_DB_PASSWORD')))\n"
         "print('JWT=' + str(os.environ.get('OPS_JWT_SECRET')))\n"
+        "print('OPS_KEYS=' + ','.join(k for k in os.environ if k.startswith('OPS_')))\n"
+        "print('OUT=' + str(os.environ.get('AGENT_OUTPUT_DIR')))\n"
+        "print('IN=' + str(os.environ.get('AGENT_INPUT_DIR')))\n"
+        "print('FONT=' + str(os.environ.get('AGENT_CJK_FONT')))\n"
     )
     result = runner.run(script)
     assert result.ok and result.exit_code == 0 and result.timed_out is False
     assert [a.filename for a in result.artifacts] == ["hello.txt"]
     assert result.artifacts[0].data == b"ok"
     assert "DB=None" in result.stdout and "JWT=None" in result.stdout
+    assert "OPS_KEYS=\n" in result.stdout or "OPS_KEYS=\r\n" in result.stdout
+    assert "OUT=" in result.stdout and "IN=" in result.stdout
+    assert "FONT=" in result.stdout
     assert result.workdir_cleaned is True
     assert not list((tmp_path / "root").iterdir())
 
@@ -809,12 +888,12 @@ def test_migration_chain_single_head_and_down_revision():
     cfg = Config("alembic.ini")
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["m4_0034_agent_artifacts"]
-    rev = script.get_revision("m4_0034_agent_artifacts")
+    assert heads == ["m4_0034_agent_artifact"]
+    rev = script.get_revision("m4_0034_agent_artifact")
     assert rev is not None
     assert rev.down_revision == "m4_0033_knowledge_pipeline"
     # 迁移文件本身可编译且仅新增 agent_artifact 表
-    text = Path("backend/core/migrations/versions/m4_0034_agent_artifacts.py").read_text(
+    text = Path("backend/core/migrations/versions/m4_0034_agent_artifact.py").read_text(
         encoding="utf-8")
     assert '"agent_artifact"' in text and "sa.Identity()" in text
     assert "op.drop_table(\"agent_artifact\"" in text

@@ -22,6 +22,7 @@ from backend.core.infrastructure.agent_artifact import (
     SandboxRunner,
     get_default_runner,
 )
+from backend.core.infrastructure.agent_artifact.sanitize import sanitize_text
 from backend.core.infrastructure.minio import ArtifactStore
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 ARTIFACT_BUCKET_DEFAULT = "agent-artifacts"
 DEFAULT_SIGN_TTL_S = 300
 MAX_SIGN_TTL_S = 3600
-DEFAULT_STDERR_CHARS = 6000
+DEFAULT_STDERR_CHARS = 1500
 
 
 def artifact_bucket() -> str:
@@ -131,8 +132,8 @@ class AgentArtifactService:
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
             "duration_ms": result.duration_ms,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
+            "stdout": sanitize_text(result.stdout, DEFAULT_STDERR_CHARS),
+            "stderr": sanitize_text(result.stderr, DEFAULT_STDERR_CHARS),
             "error_reason": result.error_reason,
         }
         if not result.ok:
@@ -158,7 +159,7 @@ class AgentArtifactService:
                 "ok": False,
                 "error_reason": "no_artifacts",
                 "message": "脚本未生成可交付文件",
-                "stderr": stderr[-DEFAULT_STDERR_CHARS:],
+                "stderr": sanitize_text(stderr, DEFAULT_STDERR_CHARS),
                 "artifacts": [],
                 "artifact_count": 0,
             }
@@ -173,8 +174,9 @@ class AgentArtifactService:
                 "ok": False,
                 "error_reason": "artifact_save_failed",
                 "message": "产物保存失败",
-                "stderr": (result.stderr + f"\nartifact_save_failed: {exc}").strip()
-                [-DEFAULT_STDERR_CHARS:],
+                "stderr": sanitize_text(
+                    (result.stderr + f"\nartifact_save_failed: {exc}").strip(),
+                    DEFAULT_STDERR_CHARS),
                 "artifacts": [],
                 "artifact_count": 0,
             }
@@ -195,7 +197,7 @@ class AgentArtifactService:
             "timed_out": False,
             "duration_ms": 0,
             "stdout": "",
-            "stderr": stderr[-DEFAULT_STDERR_CHARS:],
+            "stderr": sanitize_text(stderr, DEFAULT_STDERR_CHARS),
             "error_reason": reason,
             "message": message,
             "artifacts": [],

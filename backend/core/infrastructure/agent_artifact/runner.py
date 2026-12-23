@@ -149,6 +149,36 @@ def _minimal_path() -> str:
         if os.path.isdir(p))
 
 
+def _detect_cjk_font() -> str | None:
+    """发现可用的中文字体文件路径（只给沙箱传路径，不传任何 OPS_* 配置）。"""
+    configured = os.environ.get("OPS_AGENT_CJK_FONT")
+    candidates: list[str] = []
+    if configured:
+        candidates.append(configured)
+    if sys.platform == "win32":
+        fonts_dir = os.path.join(
+            os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT") or r"C:\Windows",
+            "Fonts")
+        candidates.extend([
+            os.path.join(fonts_dir, "msyh.ttc"),
+            os.path.join(fonts_dir, "msyhbd.ttc"),
+            os.path.join(fonts_dir, "simhei.ttf"),
+            os.path.join(fonts_dir, "simsun.ttc"),
+        ])
+    else:
+        candidates.extend([
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ])
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def build_sandbox_env(workdir: str, tmpdir: str) -> dict[str, str]:
     """重建干净环境变量：只保留运行 Python/字体/绘图必需项，绝不透传密钥。"""
     env: dict[str, str] = {
@@ -161,12 +191,19 @@ def build_sandbox_env(workdir: str, tmpdir: str) -> dict[str, str]:
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
         "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "MPLBACKEND": "Agg",
         "MPLCONFIGDIR": os.path.join(tmpdir, "matplotlib"),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",
+        # 精确的沙箱约定键名（不使用宽泛 AGENT_* 透传）
+        "AGENT_OUTPUT_DIR": workdir,
+        "AGENT_INPUT_DIR": os.path.join(workdir, _RUNNER_DIR, "input"),
     }
+    font = _detect_cjk_font()
+    if font:
+        env["AGENT_CJK_FONT"] = font
     if sys.platform == "win32":
         # Windows Python 启动依赖系统目录（SYSTEMROOT/WINDIR），仅白名单复制
         for key in (
@@ -398,8 +435,11 @@ class SandboxRunner:
         workdir = tempfile.mkdtemp(prefix="task-", dir=root)
         runner_dir = os.path.join(workdir, _RUNNER_DIR)
         tmpdir = os.path.join(workdir, _TMP_DIR)
+        input_dir = os.path.join(runner_dir, "input")
         os.makedirs(runner_dir, exist_ok=True)
         os.makedirs(tmpdir, exist_ok=True)
+        os.makedirs(input_dir, exist_ok=True)
+        Path(input_dir, "data.json").write_text("{}", encoding="utf-8")
         script_path = os.path.join(runner_dir, "main.py")
         stdout_path = os.path.join(runner_dir, "stdout.log")
         stderr_path = os.path.join(runner_dir, "stderr.log")

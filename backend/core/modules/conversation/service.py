@@ -528,5 +528,8 @@ class ConversationService:
                 artifacts = saved.get("artifacts")
                 if isinstance(artifacts, list) and artifacts:
                     view["artifacts"] = artifacts
+                artifact_result = saved.get("artifact_result")
+                if isinstance(artifact_result, dict) and artifact_result:
+                    view["artifact_result"] = artifact_result
                 messages.append(view)
         return messages

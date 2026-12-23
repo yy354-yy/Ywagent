@@ -2,7 +2,7 @@
 
 ## 1. 能力与边界
 
-内置工具 `artifact.python_generate` 允许智能体生成可下载文件（`docx / pptx / xlsx / csv / pdf / png / jpg / md / txt`），
+内置工具 `artifact.python_generate` 允许智能体生成可下载文件（`docx / pptx / xlsx / csv / pdf / png / jpg / jpeg / md / txt`），
 产物保存到 MinIO 独立 bucket `agent-artifacts`，DB 表 `agent_artifact` 记录元数据与调用/消息关联。
 执行器在**独立沙箱子进程**运行模型生成的 Python，绝不在 API 主进程 `exec/eval`；每任务独立临时目录并在执行后清理。
 
@@ -24,15 +24,23 @@
 ## 2. 安全限制（执行器）
 
 - 独立子进程：`[sys.executable, "-I", sandbox_worker.py, script]`，`shell=False`，只经参数传路径；
-- 环境变量重建白名单：仅 `PATH/HOME/TEMP/TMP/MPLBACKEND/MPLCONFIGDIR/LANG/...`，不透传 `OPS_*`/DB/JWT/MinIO/云凭据等敏感变量；
+- 环境变量重建白名单：仅 `PATH/HOME/TEMP/TMP/MPLBACKEND/MPLCONFIGDIR/LANG/PYTHONDONTWRITEBYTECODE/...` 与精确的
+  `AGENT_OUTPUT_DIR`、`AGENT_INPUT_DIR`（`.runner/input/data.json`，本轮空对象）、`AGENT_CJK_FONT`；不透传 `OPS_*`/DB/JWT/MinIO/云凭据/代理变量；
+- 进程参数：`stdin=DEVNULL`、`close_fds=True`、stdout/stderr 写文件各自截断 8KB，父进程 `wait` 无管道死锁；子进程间无共享临时目录；
 - 每任务独立目录：`OPS_AGENT_PY_WORKSPACE_ROOT`（默认系统临时目录下 `yw-agent-artifacts`）下 `task-*`，结束 `shutil.rmtree` 清理；
 - 超时：默认 `120s`，上限 `300s`，参数 `timeout_s` 可调但被钳制；超时**强杀整个进程树**：
   Windows 优先 Job Object（`KILL_ON_JOB_CLOSE` + 内存/作业时间限制）并兜底 `psutil`/`taskkill /F /T`；
   Linux `start_new_session` + `killpg(SIGKILL)` + `resource.setrlimit`（内存/CPU），无 Job Object 依赖；
 - 并发：信号量限制 `OPS_AGENT_PY_MAX_CONCURRENCY`（默认 1，最大 2）；
-- 产物白名单：`docx/pptx/xlsx/csv/pdf/png/jpg/md/txt`；忽略 `.runner/.tmp/__pycache__`/隐藏文件/符号链接/越界路径；
+- 产物白名单：`docx/pptx/xlsx/csv/pdf/png/jpg/jpeg/md/txt`；拒绝工作目录/out 本身为 symlink/reparse point、文件 hardlink（nlink>1）、设备/管道等特殊文件；忽略 `.runner/.tmp/__pycache__`/隐藏文件/符号链接/越界路径；
   默认单文件 `20MB`、文件数 `20`、总大小 `50MB`（可环境变量调小，硬顶 200MB/100 个/500MB）；
+- 父进程内容验收（`collector.py`）：文件名 NFC、长度 ≤255、拒绝 Windows 保留名（CON/PRN/NUL/COM1 等）/尾点空格/非法字符；
+  OOXML（docx/pptx/xlsx）预检合法 Zip、成员数 ≤500、单成员解压 ≤20MB、总解压 ≤200MB、压缩比 >100 拒绝、成员路径穿越/符号链接成员拒绝、`vbaProject.bin`/`oleObject*`/`embeddings`/`activeX` 宏或嵌入 OLE 拒绝、`TargetMode="External"` 外部关系拒绝；
+  PDF 必须以 `%PDF-` 开头；PNG/JPG 用 Pillow 校验格式与 `verify()` 且像素 ≤2500 万；csv/md/txt 必须 UTF-8 且无 NUL；
+- 错误/stderr 清洗：截断 1500 字符、去控制字符、对 `sk-*`/Bearer/JWT/`password/token/api_key`/DSN 连接串脱敏，原始代码/完整 stdout 不入库/事件/审计；
 - 只落库哈希与元数据，不存代码与原始 stderr 到消息内容/事件；对象键 `agent-artifacts/{user_id}/{run_id|adhoc}/{public_id}/{filename}`。
+- **部署隔离前置风险（P1）**：Windows 开发/E2E 与业务同账号属弱隔离，Job Object 只限制内存/杀进程树，不隔离文件系统/网络；
+  生产启用前必须使用独立低权限本地账号 + NTFS ACL 拒绝仓库/config/密钥文件 + 防火墙禁出站，或 Linux 专用低权限用户/独立容器（只读根、`--network=none`、非 root、cgroup v2 限内存/CPU/pids）；当前未引入 Docker/K8s/Celery 独立队列，父进程为执行智能体 run 的进程（API/worker），模型代码始终只在独立子进程运行。
 
 可配置环境变量：
 
@@ -56,13 +64,13 @@
 - `GET /api/v1/agent-artifacts/{artifact_id}/download` → 文件字节；响应头 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`、RFC 5987 `Content-Disposition`
 - `POST /api/v1/agent-artifacts/{artifact_id}/signed-url`，请求体 `{"expiresS": 300}`（兼容 `expires_s`，缺省取配置 TTL，30–3600 钳制）
   → `{data: {artifact_id, filename, url, expires_in, expires_at}}`
-- 会话历史 `GET /api/v1/conversations/{id}/messages`：assistant 消息顶层带 `artifacts` 数组（同产物视图，`status=READY`），供刷新后文件卡片/下载。
+- 会话历史 `GET /api/v1/conversations/{id}/messages`：assistant 消息顶层带 `artifacts` 数组（同产物视图，`status=READY`）与 `artifact_result`（`{ok, rounds, error?}`，仅存在时返回；失败历史可读 `ok:false/error`，不返回失败 artifact 行），供刷新后文件卡片/下载。
 - SSE 新增事件：`files.ready`（`{files:[...artifact, status:"READY"]}`）、`file.failed`（`{files:[{file_id, name, status:"FAILED", error}]}`）。
 
 ## 4. 数据库与迁移
 
 - 新表 `agent_artifact`（`backend/core/modules/agent_artifact/models.py`）：`artifact_id` Identity 主键、`public_id` 唯一、`run_id`、`tool_invocation_id`、`conversation_id`、`message_id`、`user_id`、`filename`、`extension`、`content_type`、`size_bytes`、`sha256`、`bucket`、`object_key`、`status`、`revision`、审计列；索引 `run_id/tool_invocation_id/conversation_id/message_id/user_id`。
-- 迁移 `backend/core/migrations/versions/m4_0034_agent_artifacts.py`：`revision=m4_0034_agent_artifacts`，`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表，不修改既有表；`alembic heads` 唯一 head 为 `m4_0034_agent_artifacts`。
+- 迁移 `backend/core/migrations/versions/m4_0034_agent_artifact.py`：`revision=m4_0034_agent_artifact`，`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表，不修改既有表；`alembic heads` 唯一 head 为 `m4_0034_agent_artifact`。
 - 业务库升级须按负责人/技术经理批准的窗口执行（先备份、迁移、只读核验、重启加载新代码）；本仓库开发阶段未对业务库执行迁移，业务库仍为 `m4_0033_knowledge_pipeline`。
 
 ## 5. Python 依赖与中文字体部署

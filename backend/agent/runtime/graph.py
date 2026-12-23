@@ -750,15 +750,19 @@ class ArtifactGenerateNode:
             "运行环境：独立受控 Python 沙箱子进程，当前工作目录就是唯一输出目录，"
             "Windows/Linux 同一份代码需兼容；脚本默认超时 120 秒（最大 300 秒）。",
             "安全与产物规则（必须遵守）：",
-            "- 只能把最终文件写到当前工作目录下的相对路径；禁止绝对路径、.. 穿越、"
-            "写系统目录、符号链接、访问网络、读取环境变量/密钥、执行 shell 或启动子进程。",
+            "- 只能把最终文件写到当前工作目录（即 AGENT_OUTPUT_DIR）下的相对路径；"
+            "禁止绝对路径、.. 穿越、写系统目录、符号链接、访问网络、读取密钥、"
+            "执行 shell 或启动子进程。",
+            "- 输出目录可用 os.environ.get('AGENT_OUTPUT_DIR')；输入数据在 "
+            "os.environ.get('AGENT_INPUT_DIR')/data.json（本轮为空对象 {}）；"
+            "中文字体文件路径可用 os.environ.get('AGENT_CJK_FONT')（存在时）。",
             "- 可用依赖：Python 标准库、python-docx、python-pptx、openpyxl、pandas、"
             "matplotlib、pillow；PDF 可用 matplotlib.backends.backend_pdf.PdfPages 生成"
             "多页图表报告；不要依赖未安装的第三方库，不要 pip install。",
             "- 图表必须保存为 png 或 pdf 文件；matplotlib 中文需设置字体回退："
             "['Microsoft YaHei', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'SimHei', "
             "'DejaVu Sans']，并设置 axes.unicode_minus=False。",
-            "- 产物扩展名仅限 docx/pptx/xlsx/csv/pdf/png/jpg/md/txt；单文件 ≤20MB、"
+            "- 产物扩展名仅限 docx/pptx/xlsx/csv/pdf/png/jpg/jpeg/md/txt；单文件 ≤20MB、"
             "文件数 ≤20、总大小 ≤50MB；文件名使用有意义的业务名称与正确扩展名。",
             "- 不要打印二进制内容；不要依赖仓库内 backend 包、数据库或外部服务。",
         ]
