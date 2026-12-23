@@ -49,7 +49,11 @@ CLEAN_BINDING_STRATEGIES: tuple[str, ...] = tuple(CLEAN_STRATEGIES) + (
 )
 DEFAULT_PIPELINE_CLEAN_CONFIG: dict[str, Any] = {"strategy": "STANDARD"}
 
+PIPELINE_POLICY_SCHEMA_VERSION = 2
+DEFAULT_PIPELINE_PUBLIC_ID = "kp_default_000000000000001"
+
 DEFAULT_PIPELINE_POLICY: dict[str, Any] = {
+    "policy_schema_version": PIPELINE_POLICY_SCHEMA_VERSION,
     "allowed_modes": list(_ALLOWED_MODES),
     "clean_config": {"strategy": "STANDARD"},
     "defaults": {
@@ -407,9 +411,9 @@ def normalize_pipeline_policy(raw: Any) -> dict[str, Any]:
     data = _snake_keys(raw)
 
     canonical_keys = {
-        "allowed_modes", "defaults", "bounds", "clean_config",
-        "llm_failure_policy", "max_input_chars", "sample_max_sections",
-        "section_sample_chars",
+        "policy_schema_version", "allowed_modes", "defaults", "bounds",
+        "clean_config", "llm_failure_policy", "max_input_chars",
+        "sample_max_sections", "section_sample_chars",
     }
     flat_default_keys = {
         "default_mode", "default_separator_preset", "default_separator",
@@ -526,8 +530,16 @@ def normalize_pipeline_policy(raw: Any) -> dict[str, Any]:
     sample_max_sections = _int_in_range("sample_max_sections", 20, 1, 100)
     section_sample_chars = _int_in_range("section_sample_chars", 300, 50, 2000)
     clean_config = normalize_pipeline_clean_config(data.get("clean_config"))
+    schema_version = data.get(
+        "policy_schema_version", PIPELINE_POLICY_SCHEMA_VERSION)
+    if (not _is_int(schema_version)
+            or int(schema_version) not in (1, PIPELINE_POLICY_SCHEMA_VERSION)):
+        raise _policy_error("policy_schema_version", "invalid_value",
+                            allowed=[1, PIPELINE_POLICY_SCHEMA_VERSION])
+    schema_version = PIPELINE_POLICY_SCHEMA_VERSION
 
     return {
+        "policy_schema_version": schema_version,
         "allowed_modes": modes,
         "defaults": defaults,
         "bounds": bounds,
@@ -537,6 +549,50 @@ def normalize_pipeline_policy(raw: Any) -> dict[str, Any]:
         "sample_max_sections": sample_max_sections,
         "section_sample_chars": section_sample_chars,
     }
+
+
+def effective_pipeline_policy(pipeline: Any) -> dict[str, Any]:
+    """模板有效策略：兼容旧默认 seed 行，不扩大旧自定义模板的显式 allowed_modes。
+
+    - 旧默认 seed（public_id=kp_default_000000000000001）且 policy_json 无
+      policy_schema_version：读时补全 allowed_modes=5 项，其余 defaults/bounds
+      保持原值（默认回退仍 PARENT_CHILD/PARAGRAPH/128/0/512）；
+    - is_default 且缺 version 且缺 clean_config 的旧默认行同样按默认模板兼容；
+    - 旧自定义模板缺 version：保留其显式 allowed_modes；
+    - 新/改模板写 policy_schema_version=2 + 显式 allowed_modes：读时不再扩回。
+    """
+    raw_policy: Any = None
+    public_id = ""
+    is_default = False
+    if isinstance(pipeline, dict):
+        if any(key in pipeline for key in (
+                "policy_json", "policy", "public_id", "is_default")):
+            raw_policy = pipeline.get(
+                "policy_json", pipeline.get("policy"))
+            public_id = str(pipeline.get("public_id") or "")
+            is_default = bool(pipeline.get("is_default"))
+        else:
+            raw_policy = pipeline
+    elif pipeline is not None:
+        raw_policy = getattr(pipeline, "policy_json", None)
+        public_id = str(getattr(pipeline, "public_id", "") or "")
+        is_default = bool(getattr(pipeline, "is_default", False))
+    if isinstance(raw_policy, str):
+        try:
+            raw_policy = json.loads(raw_policy or "{}")
+        except ValueError:
+            raw_policy = {}
+    payload = dict(raw_policy) if isinstance(raw_policy, dict) else {}
+    normalized_keys = _snake_keys(payload) if payload else {}
+    has_version = "policy_schema_version" in normalized_keys
+    has_clean = "clean_config" in normalized_keys
+    is_legacy_seed = (
+        not has_version
+        and (public_id == DEFAULT_PIPELINE_PUBLIC_ID
+             or (is_default and not has_clean)))
+    if is_legacy_seed:
+        payload["allowed_modes"] = list(_ALLOWED_MODES)
+    return normalize_pipeline_policy(payload)
 
 
 def fallback_chunk_config(policy: Any | None = None) -> dict[str, Any]:

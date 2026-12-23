@@ -15,7 +15,6 @@ PUBLISHED / FAILED（KB-1001 记 error_summary，可从 process_step 重跑）�
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import queue
 import re
@@ -510,10 +509,10 @@ _LLM_SPLIT_KEEP_RATIO = 0.4       # LLM 输出比原文短于该比例视为改�
 
 # SEMANTIC 分段受控调用预算（按现有 LLM_SPLIT 标记协议；超预算/超时/非法输出
 # 由 chunk_sections_with_meta 确定性回退 GENERAL，不置 FAILED）。
-SEMANTIC_MAX_TOTAL_CHARS = 24000  # 单次运行交给语义分段 LLM 的总字符预算
-SEMANTIC_MAX_CALLS = 8            # 单次运行语义分段 LLM 最大调用次数
+SEMANTIC_MAX_TOTAL_CHARS = 60000  # 单文档交给语义分段 LLM 的总字符预算
+SEMANTIC_MAX_CALLS = 20           # 单文档语义分段 LLM 最大调用次数
 SEMANTIC_CALL_TIMEOUT_S = 30.0    # 单次调用超时（秒）
-SEMANTIC_TOTAL_TIMEOUT_S = 60.0   # 整次运行语义分段总时长预算（秒）
+SEMANTIC_TOTAL_TIMEOUT_S = 600.0  # 整次运行语义分段总时长预算（秒，上限=20*30s）
 
 
 class SemanticChunkFallback(Exception):
@@ -939,16 +938,21 @@ def semantic_llm_chunk_fn(
             {"role": "user", "content": user_prompt},
         ]
         content = _strip_code_fence(_semantic_call_with_timeout(
-            lambda: _semantic_llm_complete(
-                route_key, messages, usage_ctx=usage_ctx),
+            lambda _messages=messages: _semantic_llm_complete(
+                route_key, _messages, usage_ctx=usage_ctx),
             timeout_s,
         ))
         parts = [p.strip() for p in content.split(LLM_SPLIT_MARKER) if p.strip()]
         if len(parts) <= 1:
+            # 缺失标记：确定性回退 GENERAL
             raise SemanticChunkFallback("semantic_invalid_output")
         src_norm = "".join(text.split())
         out_norm = "".join("".join(parts).split())
-        if not out_norm or out_norm != src_norm:
+        if not out_norm:
+            raise SemanticChunkFallback("semantic_invalid_output")
+        if len(out_norm) / max(1, len(src_norm)) < _LLM_SPLIT_KEEP_RATIO:
+            raise SemanticChunkFallback("semantic_invalid_output")
+        if out_norm != src_norm:
             raise SemanticChunkFallback("semantic_invalid_output")
         pieces: list[str] = []
         for part in parts:
@@ -965,6 +969,162 @@ def semantic_llm_chunk_fn(
                 "page_no": sec.page_no,
             })
     return out
+
+
+def _semantic_section_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _semantic_raw_item(item: Any) -> tuple[str | None, str | None, int | None]:
+    """从 semantic_fn 返回项提取 content/section_path/page_no。"""
+    if isinstance(item, str):
+        return item, None, None
+    if isinstance(item, dict):
+        content = item.get("content", item.get("text"))
+        path = item.get("section_path")
+        page_no = item.get("page_no")
+        return (content if isinstance(content, str) else None,
+                str(path) if path else None,
+                page_no if isinstance(page_no, int) else None)
+    return None, None, None
+
+
+def _build_semantic_layout_from_raw(
+    sections: list[Section], raw_chunks: Any,
+) -> dict[str, Any] | None:
+    """由语义分段结果生成确定性边界快照（章节 source_hash + 段字符偏移）。
+
+    不保存模型原文/正文；仅保存每章节文本哈希与段落在章节原文中的字符偏移，
+    供重试/resume/reindex 免 LLM 复现完全一致的切分。
+    """
+    if not isinstance(raw_chunks, list) or not raw_chunks:
+        return None
+    nonempty = [sec for sec in sections if (sec.text or "").strip()]
+    if not nonempty:
+        return None
+    chapters: list[dict[str, Any]] = []
+    for sec in nonempty:
+        text = sec.text or ""
+        chapters.append({
+            "source_hash": _semantic_section_hash(text),
+            "chars": len(text),
+            "offsets": [],
+        })
+    segments: list[dict[str, Any]] = []
+    sec_idx = 0
+    cursor = 0
+    for item in raw_chunks:
+        content, _path, _page = _semantic_raw_item(item)
+        if content is None or not content.strip():
+            return None
+        piece = content.strip()
+        while sec_idx < len(nonempty):
+            text = nonempty[sec_idx].text or ""
+            pos = text.find(piece, cursor)
+            if pos >= 0:
+                end = pos + len(piece)
+                chapters[sec_idx]["offsets"].append([pos, end])
+                segments.append({
+                    "chapter_index": sec_idx,
+                    "source_hash": chapters[sec_idx]["source_hash"],
+                    "start": pos,
+                    "end": end,
+                })
+                cursor = end
+                break
+            sec_idx += 1
+            cursor = 0
+        else:
+            return None
+    if any(not ch["offsets"] for ch in chapters):
+        return None
+    return {
+        "version": 1,
+        "mode": CHUNK_MODE_SEMANTIC,
+        "chapters": chapters,
+        "segments": segments,
+    }
+
+
+def semantic_layout_chunk_fn(
+    sections: list[Section], layout: Any,
+) -> list[dict[str, Any]]:
+    """按已保存 semantic_layout 确定性复现语义分段；不调用 LLM。"""
+    if not isinstance(layout, dict):
+        raise SemanticChunkFallback("semantic_layout_missing")
+    chapters = layout.get("chapters")
+    if not isinstance(chapters, list):
+        raise SemanticChunkFallback("semantic_layout_invalid")
+    nonempty = [sec for sec in sections if (sec.text or "").strip()]
+    if len(chapters) != len(nonempty):
+        raise SemanticChunkFallback("semantic_layout_invalid")
+    out: list[dict[str, Any]] = []
+    for idx, (sec, chapter) in enumerate(zip(nonempty, chapters)):
+        text = sec.text or ""
+        if not isinstance(chapter, dict):
+            raise SemanticChunkFallback("semantic_layout_invalid")
+        if chapter.get("source_hash") != _semantic_section_hash(text):
+            raise SemanticChunkFallback("semantic_layout_invalid")
+        offsets = chapter.get("offsets")
+        if not isinstance(offsets, list) or not offsets:
+            raise SemanticChunkFallback("semantic_layout_invalid")
+        pieces: list[str] = []
+        last_end = 0
+        for pair in offsets:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or not all(isinstance(v, int) and not isinstance(v, bool)
+                               for v in pair)):
+                raise SemanticChunkFallback("semantic_layout_invalid")
+            start, end = int(pair[0]), int(pair[1])
+            if start < 0 or end <= start or end > len(text) or start < last_end:
+                raise SemanticChunkFallback("semantic_layout_invalid")
+            piece = text[start:end].strip()
+            if not piece:
+                raise SemanticChunkFallback("semantic_layout_invalid")
+            pieces.append(piece)
+            last_end = end
+        base_path = sec.section_path or "SEMANTIC"
+        multi = len(pieces) > 1
+        for piece_idx, piece in enumerate(pieces):
+            path = (f"{base_path} · 片段{piece_idx + 1}"
+                    if multi else base_path)
+            out.append({
+                "content": piece,
+                "section_path": path[:255],
+                "page_no": sec.page_no,
+                "chapter_index": idx,
+            })
+    return out
+
+
+def document_failure_non_retryable(doc_version_id: int) -> bool:
+    """确定性内容解析失败（如 KB-1001 坏 PDF）不可自动重试。
+
+    以 version 终态 error_summary 的稳定错误码 + 失败阶段判定；仅 PARSE 阶段
+    的 KB-1001 属于内容本身不可解析，瞬时依赖异常仍保留自动重试。
+    """
+    try:
+        from backend.core.modules.knowledge.models import DocumentVersion
+        from backend.shared.persistence.base import transactional
+
+        @transactional()
+        def _load() -> tuple[str | None, str | None, str | None]:
+            from backend.shared.persistence.base import current_session
+
+            row = current_session().get(DocumentVersion, int(doc_version_id))
+            if row is None:
+                return None, None, None
+            return row.status, row.process_step, row.error_summary
+
+        status, step, summary = _load()
+    except Exception:  # noqa: BLE001 — 判定失败按可重试处理，避免误伤瞬时异常
+        return False
+    if status != "FAILED":
+        return False
+    text_value = str(summary or "")
+    if step != "PARSE":
+        return False
+    return text_value.startswith((f"{ERR_PARSE_FAILED}:", ERR_PARSE_FAILED))
 
 
 def _apply_html_md(text: str) -> str:
@@ -1815,6 +1975,9 @@ def _process_document(
         parse_meta = _load_parse_meta(doc_version_id)
         clean_cfg = parse_meta.get("clean_config") if isinstance(parse_meta, dict) else None
         clean_cfg = normalize_clean_config(clean_cfg)
+        clean_fallback_meta = (
+            parse_meta.get("clean_config_fallback")
+            if isinstance(parse_meta, dict) else None)
         ocr_cfg = None
         if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
             ocr_cfg = ocr_request_from_steps(clean_cfg.get("steps"))
@@ -1840,6 +2003,14 @@ def _process_document(
                 exclude_patterns=clean_cfg["exclude_patterns"])
         if not sections:
             raise ApiError(ERR_PARSE_FAILED, details={"reason": "清洗后无有效内容"})
+        if isinstance(clean_fallback_meta, dict):
+            fallback_reason = (
+                clean_fallback_meta.get("runtime_fallback_reason")
+                or "strategy_unavailable")
+            clean_warnings.insert(
+                0,
+                "清洗策略不可用，已确定性回退 STANDARD"
+                f"（原因：{str(fallback_reason)[:120]}）")
         # 清洗结果快照：给运维/知识管理员回看“清洗成什么样”，不参与检索。
         _save_clean_result(doc_version_id, sections, raw_chars=raw_chars,
                            clean_cfg=clean_cfg, warnings=clean_warnings,
@@ -1857,6 +2028,7 @@ def _process_document(
                 sum(len(sec.text or "") for sec in sections))
 
     # ---- pipeline plan（仅流水线运行；失败回退，不阻断文档入库） ----
+    meta_before_plan = parse_meta if isinstance(parse_meta, dict) else {}
     decision: dict[str, Any] | None = None
     chunk_config: dict[str, Any] | None = None
     if run_id is not None or pipeline_id is not None:
@@ -1873,16 +2045,56 @@ def _process_document(
             chunk_config if chunk_config is not None
             else _load_chunk_config(doc_version_id))
         semantic_fn = None
+        new_semantic_layout: dict[str, Any] | None = None
         if isinstance(requested_chunk_config, dict) and (
                 str(requested_chunk_config.get("mode") or "").upper()
                 == CHUNK_MODE_SEMANTIC):
-            def semantic_fn(secs: list[Section], cfg: dict[str, Any],
-                            *, _decision: dict[str, Any] | None = decision,
-                            _doc_id: int = meta[0]) -> list[dict[str, Any]]:
-                return semantic_llm_chunk_fn(
-                    secs, cfg, route_key=(_decision or {}).get("route_key"),
-                    doc_id=_doc_id, doc_version_id=doc_version_id,
-                    run_id=run_id)
+            existing_layout = meta_before_plan.get("semantic_layout") or (
+                parse_meta.get("semantic_layout")
+                if isinstance(parse_meta, dict) else None)
+            snapshot_decision = meta_before_plan.get("pipeline_decision")
+            snapshot_cfg = (
+                snapshot_decision.get("applied_config")
+                if isinstance(snapshot_decision, dict) else None)
+            snapshot_semantic = bool(
+                isinstance(snapshot_cfg, dict)
+                and str(snapshot_cfg.get("mode") or "").upper()
+                == CHUNK_MODE_SEMANTIC
+                and not replan)
+            layout_required = bool(
+                not isinstance(existing_layout, dict)
+                and (meta_before_plan.get("semantic_layout_required")
+                     or snapshot_semantic))
+            if isinstance(existing_layout, dict) and existing_layout:
+                def semantic_fn(secs: list[Section], cfg: dict[str, Any],
+                                *, _layout: dict[str, Any] = existing_layout
+                                ) -> list[dict[str, Any]]:
+                    return semantic_layout_chunk_fn(secs, _layout)
+            elif layout_required:
+                def semantic_fn(secs: list[Section], cfg: dict[str, Any]
+                                ) -> list[dict[str, Any]]:
+                    raise SemanticChunkFallback("semantic_layout_missing")
+            else:
+                def semantic_fn(secs: list[Section], cfg: dict[str, Any],
+                                *, _decision: dict[str, Any] | None = decision,
+                                _doc_id: int = meta[0]) -> list[dict[str, Any]]:
+                    nonlocal new_semantic_layout
+                    try:
+                        _write_parse_meta_key(
+                            doc_version_id, "semantic_layout_required", True)
+                    except Exception as exc:  # noqa: BLE001 — 标记失败不阻断调用
+                        logger.warning(
+                            "knowledge.semantic mark required failed "
+                            "doc_version=%s: %s", doc_version_id, exc)
+                    raw = semantic_llm_chunk_fn(
+                        secs, cfg, route_key=(_decision or {}).get("route_key"),
+                        doc_id=_doc_id, doc_version_id=doc_version_id,
+                        run_id=run_id)
+                    built = _build_semantic_layout_from_raw(secs, raw)
+                    if built is None:
+                        raise SemanticChunkFallback("semantic_invalid_output")
+                    new_semantic_layout = built
+                    return raw
         drafts, runtime_fallback = chunk_sections_with_meta(
             sections, requested_chunk_config, semantic_fn=semantic_fn)
         if runtime_fallback:
@@ -1896,6 +2108,13 @@ def _process_document(
                     decision, runtime_fallback)
             except Exception as exc:  # noqa: BLE001 — 审计回写失败不得阻断入库
                 logger.warning("knowledge.chunk runtime fallback persist failed "
+                               "doc_version=%s: %s", doc_version_id, exc)
+        elif new_semantic_layout is not None:
+            try:
+                _write_parse_meta_key(
+                    doc_version_id, "semantic_layout", new_semantic_layout)
+            except Exception as exc:  # noqa: BLE001 — 快照失败不得阻断入库
+                logger.warning("knowledge.semantic layout persist failed "
                                "doc_version=%s: %s", doc_version_id, exc)
         _write_chunks(doc_version_id, drafts)
     except ApiError as exc:
@@ -2011,6 +2230,7 @@ def _load_run_context(run_id: int) -> dict[str, Any] | None:
 
 def _load_pipeline_policy(pipeline_id: int) -> tuple[dict[str, Any], str | None]:
     from backend.core.modules.knowledge.models import KnowledgePipeline
+    from backend.core.modules.knowledge.planner import effective_pipeline_policy
     from backend.shared.persistence.base import transactional
 
     @transactional()
@@ -2020,13 +2240,11 @@ def _load_pipeline_policy(pipeline_id: int) -> tuple[dict[str, Any], str | None]
         row = current_session().get(KnowledgePipeline, int(pipeline_id))
         if row is None:
             return {}, None
-        raw = row.policy_json
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw or "{}")
-            except ValueError:
-                raw = {}
-        return (raw if isinstance(raw, dict) else {}), row.model_route_key
+        try:
+            policy = effective_pipeline_policy(row)
+        except ApiError:
+            policy = {}
+        return policy, row.model_route_key
 
     return _run()
 
@@ -2215,6 +2433,9 @@ def _save_plan(
         meta["chunk_config"] = chunk_config
         meta["pipeline_decision"] = safe_decision
         meta.pop("pipeline_manual_override", None)
+        if safe_decision.get("runtime_fallback"):
+            meta.pop("semantic_layout", None)
+            meta.pop("semantic_layout_required", None)
         if run is not None:
             pipeline_meta = dict(meta.get("pipeline") or {})
             pipeline_meta["run_id"] = int(run_id)
@@ -2291,6 +2512,8 @@ def _apply_runtime_fallback(
             "runtime_fallback_from_mode": from_mode,
             "applied_mode": CHUNK_MODE_GENERAL,
         }
+        meta.pop("semantic_layout", None)
+        meta.pop("semantic_layout_required", None)
         version.parse_meta_json = meta
 
     _record_manual()

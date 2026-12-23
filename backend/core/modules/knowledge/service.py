@@ -47,6 +47,7 @@ from backend.core.modules.knowledge.planner import (
     DEFAULT_PIPELINE_CLEAN_CONFIG,
     PIPELINE_POLICY_BOUNDS,
     PLANNER_PROMPT_VERSION,
+    effective_pipeline_policy,
     normalize_pipeline_clean_config,
     normalize_pipeline_policy,
 )
@@ -288,7 +289,7 @@ class KnowledgeService:
         clean_fallback: dict[str, Any] | None = None
         if pipeline is not None:
             try:
-                pol = normalize_pipeline_policy(pipeline.policy_json)
+                pol = effective_pipeline_policy(pipeline)
             except ApiError:
                 pol = normalize_pipeline_policy({})
             chunk_cfg = normalize_chunk_config(pol["defaults"])
@@ -459,10 +460,19 @@ class KnowledgeService:
         return row
 
     @staticmethod
+    def _clean_config_audit_summary(clean_config: Any) -> dict[str, Any]:
+        cfg = clean_config if isinstance(clean_config, dict) else {}
+        summary: dict[str, Any] = {
+            "strategy": cfg.get("strategy") or "STANDARD",
+        }
+        if summary["strategy"] == "STRATEGY":
+            summary["strategy_id"] = cfg.get("strategy_id")
+        return summary
+
+    @staticmethod
     def _pipeline_view(row: Any) -> dict[str, Any]:
-        raw = row.policy_json if isinstance(row.policy_json, dict) else {}
         try:
-            policy = normalize_pipeline_policy(raw)
+            policy = effective_pipeline_policy(row)
         except ApiError:
             policy = normalize_pipeline_policy({})
         return {
@@ -756,7 +766,9 @@ class KnowledgeService:
             object_type="knowledge_pipeline", object_id=str(row.pipeline_id),
             detail={"name": row.name, "model_route_key": row.model_route_key,
                     "enabled": bool(row.enabled), "status": row.status,
-                    "is_default": bool(row.is_default), "revision": 1},
+                    "is_default": bool(row.is_default), "revision": 1,
+                    "clean_config": self._clean_config_audit_summary(
+                        normalized_policy["clean_config"])},
             created_by=created_by,
         )
         return self._pipeline_view(row)
@@ -865,7 +877,9 @@ class KnowledgeService:
             detail={"name": row.name, "changed": changed,
                     "revision": int(row.revision),
                     "model_route_key": row.model_route_key,
-                    "enabled": bool(row.enabled), "status": row.status},
+                    "enabled": bool(row.enabled), "status": row.status,
+                    "clean_config": self._clean_config_audit_summary(
+                        effective_pipeline_policy(row)["clean_config"])},
             created_by=updated_by,
         )
         return self._pipeline_view(row)
