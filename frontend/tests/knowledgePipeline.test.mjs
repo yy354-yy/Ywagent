@@ -1109,6 +1109,25 @@ test('phase2 run/decision：实际 mode 标签、模式回退原因、清洗策�
     },
   })
   assert.ok(runtimeQa.modeFallbackReason.includes('问答'))
+  // 后端同时给出 mode_fallback_reason=原始代码时转为中文原因
+  const codeReasonView = buildDecisionView({
+    status: 'FALLBACK',
+    decision: {
+      source: 'FALLBACK',
+      fallback: true,
+      applied_config: { mode: 'GENERAL' },
+      requested_mode: 'SEMANTIC',
+      mode_fallback: true,
+      mode_fallback_reason: 'semantic_budget_exceeded',
+      runtime_fallback: true,
+      runtime_fallback_reason: 'semantic_budget_exceeded',
+      runtime_fallback_from_mode: 'SEMANTIC',
+    },
+  })
+  assert.equal(codeReasonView.modeFallback, true)
+  assert.ok(codeReasonView.modeFallbackReason.includes('语义'))
+  assert.ok(codeReasonView.modeFallbackReason.includes('预算'))
+  assert.ok(!codeReasonView.modeFallbackReason.includes('semantic_budget_exceeded'))
 
   // 清洗回退审计 meta（clean_config_fallback）映射为可读告警
   const metaFallbackView = buildRunCleanView(

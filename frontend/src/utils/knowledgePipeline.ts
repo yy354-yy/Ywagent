@@ -1639,8 +1639,17 @@ export function buildDecisionView(run: unknown): PipelineDecisionView {
       mismatch ||
       (fallback && requestedMode && requestedMode === actualMode && requestedMode !== 'PARENT_CHILD'),
   )
+  const explicitReasonCode = RUNTIME_MODE_FALLBACK_REASON_LABELS[explicitModeFallbackReason]
+    ? explicitModeFallbackReason
+    : ''
   const modeFallbackReason =
-    explicitModeFallbackReason ||
+    (explicitReasonCode
+      ? runtimeModeFallbackReason(
+          runtimeFallbackFromMode || requestedMode,
+          explicitReasonCode,
+          actualMode || 'GENERAL',
+        )
+      : explicitModeFallbackReason) ||
     (runtimeFallback || runtimeFallbackFromMode
       ? runtimeModeFallbackReason(
           runtimeFallbackFromMode || requestedMode,
@@ -1713,6 +1722,8 @@ const RUNTIME_MODE_FALLBACK_REASON_LABELS: Record<string, string> = {
   too_few_headings: '检测到的标题层级过少，无法稳定按标题切分',
   no_qa_pairs_detected: '未检测到可用问答对',
   qa_too_short: '问答内容过短或无法成对',
+  semantic_budget_exceeded: '语义分段超出字数、调用次数或时长预算',
+  semantic_total_timeout: '语义分段总时长超时',
   semantic_unavailable: '语义分段当前不可用（无可用语义实现）',
   semantic_timeout: '语义分段调用超时',
   semantic_call_failed: '语义分段调用失败',
