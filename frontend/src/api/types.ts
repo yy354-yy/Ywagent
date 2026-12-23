@@ -1,4 +1,5 @@
 import type { ApiError } from './client'
+import type { ChatFileItem } from '@/utils/chatFiles'
 
 /** 07-接口契约 §4 SSE 事件全集（前端消费到的子集 + 透传） */
 export type SseEventType =
@@ -13,6 +14,11 @@ export type SseEventType =
   | 'reasoning.delta'
   | 'reasoning.done'
   | 'citations.ready'
+  | 'file.created'
+  | 'file.updated'
+  | 'file.ready'
+  | 'file.failed'
+  | 'files.ready'
   | 'run.completed'
   | 'run.failed'
   | 'run.canceled'
@@ -144,11 +150,92 @@ export interface ToolRun {
   summary: string
 }
 
+export type ChatFileStatusDto = 'GENERATING' | 'READY' | 'FAILED' | string
+
+/** 对话文件卡片（生成文件/附件）通用 DTO：后端字段为 snake_case，camelCase 由 client 深度转换。 */
+export interface ChatFileDto {
+  fileId?: string
+  file_id?: string
+  id?: string
+  name?: string
+  filename?: string
+  fileName?: string
+  file_name?: string
+  extension?: string
+  mimeType?: string
+  mime_type?: string
+  contentType?: string
+  content_type?: string
+  size?: number
+  sizeBytes?: number
+  size_bytes?: number
+  sha256?: string
+  status?: ChatFileStatusDto
+  state?: string
+  phase?: string
+  error?: string | null
+  errorMessage?: string | null
+  error_message?: string | null
+  reason?: string | null
+  downloadUrl?: string
+  download_url?: string
+  signedUrl?: string
+  signed_url?: string
+  presignedUrl?: string
+  presigned_url?: string
+  downloadPath?: string
+  download_path?: string
+  url?: string
+  expiresAt?: string | null
+  expires_at?: string | null
+  expiresIn?: number
+  expires_in?: number
+  messageId?: string
+  message_id?: string
+  conversationId?: string
+  conversation_id?: string
+  source?: string
+  origin?: string
+  artifactId?: string
+  artifact_id?: string
+  [key: string]: unknown
+}
+
+/** GET /api/v1/agent-artifacts/{artifact_id} 产物元数据（Envelope data）。 */
+export interface AgentArtifactViewDto {
+  artifactId: string
+  artifact_id?: string
+  name: string
+  filename?: string
+  extension?: string
+  contentType?: string
+  content_type?: string
+  size: number
+  sizeBytes?: number
+  size_bytes?: number
+  sha256?: string
+  downloadUrl?: string
+  download_url?: string
+}
+
+/** POST /api/v1/agent-artifacts/{artifact_id}/signed-url 返回的临时下载链接。 */
+export interface AgentArtifactSignedUrlDto {
+  artifactId?: string
+  artifact_id?: string
+  filename?: string
+  url: string
+  expiresIn?: number
+  expires_in?: number
+  expiresAt?: string
+  expires_at?: string
+}
+
 export type MessagePart =
   | { kind: 'user'; who: string; text: string; attachments?: string[] }
   | { kind: 'tool'; tool: ToolRun }
   | { kind: 'facts'; card: FactCard }
   | { kind: 'ai'; text: string; streaming: boolean; citations: Citation[]; reasoning?: string; reasoningLive?: boolean }
+  | { kind: 'files'; files: ChatFileItem[] }
   | { kind: 'candidates'; set: CandidateSet; chosenIndex: number | null; remainMs: number }
 
 export interface ChatMessage {
@@ -1355,6 +1442,11 @@ export interface ConversationMessageDto {
   content: string
   citations?: Citation[]
   createdAt?: string
+  files?: ChatFileDto[]
+  generatedFiles?: ChatFileDto[]
+  generated_files?: ChatFileDto[]
+  attachments?: ChatFileDto[]
+  artifacts?: ChatFileDto[]
 }
 
 export interface ConversationPolicyDto {

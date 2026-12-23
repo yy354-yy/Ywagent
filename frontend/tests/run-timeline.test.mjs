@@ -7,6 +7,7 @@ test('run isolation, parallel channels, reconnect replay, fold, failure and revo
   // Node 22.15+: mirror bundler extension resolution without launching a dev server.
   const hooks = registerHooks({
     resolve(specifier, context, next) {
+      if (specifier === '@/utils/chatFiles') return next('../utils/chatFiles.ts', context)
       return next(specifier === './runTimeline' ? './runTimeline.ts' : specifier, context)
     },
   })

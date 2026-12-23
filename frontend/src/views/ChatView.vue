@@ -2,7 +2,7 @@
 import { computed, inject, onUnmounted, provide, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
 import { useConversationFiles } from '@/composables/conversationFiles'
 import { makeRequestId, request } from '@/api/client'
-import { cancelRun as cancelRunApi, selectCandidateSet } from '@/api/endpoints'
+import { cancelRun as cancelRunApi, downloadChatFile, fetchConversationMessages, selectCandidateSet } from '@/api/endpoints'
 import { MOCK_RUN_ID } from '@/api/mock'
 import type { PreparedAttachment } from '@/composables/attachmentQueue'
 import ContentDock from '@/components/chat/ContentDock.vue'
@@ -12,6 +12,7 @@ import { PanelLeftOpen, PanelRight, RotateCcw, X } from 'lucide-vue-next'
 import UserBubble from '@/components/chat/UserBubble.vue'
 import { useSessionStore } from '@/stores/session'
 import { subscribeSse, type SseHandle } from '@/composables/useSse'
+import { chatFilesFromMessage, type ChatFileItem } from '@/utils/chatFiles'
 
 const session = useSessionStore()
 const archive = useConversationFiles(session)
@@ -38,6 +39,26 @@ let handle: SseHandle | null = null
 let subscribeGen = 0
 const sent = shallowReactive(new Map<string, PreparedAttachment[]>())
 const retryLast = ref<(() => void) | null>(null)
+const downloadingFileId = ref('')
+function showFileError(message: string) {
+  error.value = message
+}
+
+async function downloadFileCard(file: ChatFileItem) {
+  if (downloadingFileId.value) return
+  downloadingFileId.value = file.id
+  error.value = ''
+  try {
+    await downloadChatFile(file, {
+      conversationId: session.sessionId ?? file.conversationId ?? undefined,
+      messageId: file.messageId || undefined,
+    })
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '文件下载失败，请稍后重试'
+  } finally {
+    if (downloadingFileId.value === file.id) downloadingFileId.value = ''
+  }
+}
 function preview(file: File, text?: string) { dock.value?.preview(file, text) }
 function getParts(id: string) {
   return id === 'pending' ? pending.value?.parts ?? [] : sent.get(id) ?? []
@@ -96,6 +117,7 @@ function detach() {
   archive.reset()
   retryLast.value = null
   resuming.value = disconnected.value = false
+  downloadingFileId.value = ''
   error.value = ''
   dock.value?.reset()
 }
@@ -177,6 +199,20 @@ async function onSend(text: string, attachments: PreparedAttachment[], accepted:
   )
 }
 
+/** run.completed 后按 final_message_id 兜底读取该条 assistant 的 artifacts（后端历史 DTO 携带时展示文件卡片）。 */
+async function syncRunArtifacts(gen: number, finalMessageId: string) {
+  const conversationId = session.sessionId
+  if (!conversationId || !finalMessageId || useMock) return
+  try {
+    const rows = await fetchConversationMessages(conversationId, 100)
+    if (gen !== subscribeGen || session.sessionId !== conversationId) return
+    const finalRow = rows.find(row => row.role === 'assistant' && row.messageId === finalMessageId)
+    if (finalRow) session.mergeFiles(chatFilesFromMessage(finalRow))
+  } catch {
+    /* 文件卡片兜底刷新失败不打断对话；重新打开历史会话时仍会展示 */
+  }
+}
+
 function subscribeRun(runId: string, opts: { resume?: boolean; cursor?: number } = {}) {
   const gen = ++subscribeGen
   if (opts.resume) session.runStatus = 'running'
@@ -212,6 +248,10 @@ function subscribeRun(runId: string, opts: { resume?: boolean; cursor?: number }
       resuming.value = false
       disconnected.value = false
       session.applySseEvent(ev)
+      if (ev.event === 'run.completed') {
+        const finalMessageId = typeof ev.data.final_message_id === 'string' ? ev.data.final_message_id : ''
+        void syncRunArtifacts(gen, finalMessageId)
+      }
     },
     (err) => {
       if (gen !== subscribeGen) return
@@ -290,7 +330,7 @@ async function cancelRun() {
           <PanelRight :size="19" />
         </button>
       </header>
-      <MessageStream :sending="!!pending" @locate="locateLog" @select-candidate="selectCandidate" @cite="dock?.cite($event)">
+      <MessageStream :sending="!!pending" :downloading-file-id="downloadingFileId" @locate="locateLog" @select-candidate="selectCandidate" @cite="dock?.cite($event)" @download-file="downloadFileCard" @file-error="showFileError">
         <template #welcome>
           <div class="welcome-title">
             <img src="/ops-logo.png" width="54" height="54" alt="" />

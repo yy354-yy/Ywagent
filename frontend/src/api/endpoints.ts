@@ -1,10 +1,13 @@
 /* 真实后端端点封装（VITE_USE_MOCK=false 时由 store 调用）
  * 端点：07-接口契约 §2.0 / §3.x；错误信封经 client.ts 抛 ApiClientError */
 import { downloadFile, request, requestForm, serialize } from './client'
+import { resolveChatFileDownload, type ChatFileContext, type ChatFileItem } from '@/utils/chatFiles'
 import type {
   AlertSourceBody,
   AlertSourceDto,
   AlertSourcePatchBody,
+  AgentArtifactSignedUrlDto,
+  AgentArtifactViewDto,
   AssistantConfigDto,
   AssistantConfigSaveBody,
   AssistantPublishResultDto,
@@ -1578,6 +1581,67 @@ export function fetchConversationMessages(id: string, limit = 100): Promise<Conv
   ).then(rows => rows.map(({ message_id, created_at, ...row }) => ({
     ...row, messageId: message_id, createdAt: created_at,
   })))
+}
+
+/** 下载用户消息的原始附件（鉴权端点，带 Bearer）。 */
+export function downloadConversationAttachment(conversationId: string, messageId: string, index: number, filename = 'attachment'): Promise<void> {
+  return downloadFile(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/attachments/${index}`,
+    filename,
+  )
+}
+
+/** 读取生成产物元数据（鉴权，仅本人产物可读）。 */
+export function fetchAgentArtifact(artifactId: string): Promise<AgentArtifactViewDto> {
+  return request<AgentArtifactViewDto>(`/api/v1/agent-artifacts/${encodeURIComponent(artifactId)}`)
+}
+
+/** 申请短时 MinIO 临时下载链接（鉴权，默认 300s，后端限制 30-3600s）。 */
+export function fetchAgentArtifactSignedUrl(artifactId: string, expiresS?: number): Promise<AgentArtifactSignedUrlDto> {
+  return request<AgentArtifactSignedUrlDto>(
+    `/api/v1/agent-artifacts/${encodeURIComponent(artifactId)}/signed-url`,
+    { method: 'POST', body: expiresS != null ? { expiresS } : {} },
+  )
+}
+
+function openSignedDownload(url: string, filename: string) {
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.rel = 'noopener'
+  link.target = '_blank'
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+}
+
+/**
+ * 下载对话文件卡片：
+ * - 已有临时签名链接：直接触发浏览器下载；
+ * - 鉴权端点（如 /api/v1/agent-artifacts/{id}/download）：带 Bearer 拉取 blob；
+ * - 签名链接过期但仍有 artifact_id：重新 POST signed-url 取新链接后下载；
+ * - 生成中/失败/无下载信息：抛出可读中文错误。
+ */
+export async function downloadChatFile(file: ChatFileItem, ctx: ChatFileContext = {}): Promise<void> {
+  const plan = resolveChatFileDownload(file, ctx)
+  if (plan.mode === 'auth') {
+    await downloadFile(plan.url, plan.filename)
+    return
+  }
+  if (plan.mode === 'signed') {
+    openSignedDownload(plan.url, plan.filename)
+    return
+  }
+  const artifactId = file.fileId
+  if (plan.expired && artifactId && file.status === 'ready') {
+    const signed = await fetchAgentArtifactSignedUrl(artifactId)
+    if (signed?.url) {
+      openSignedDownload(signed.url, signed.filename || plan.filename)
+      return
+    }
+  }
+  throw new Error(plan.reason || '该文件暂不支持下载')
 }
 
 /* ---- 历史会话留存（管理中心 · audit:read，跨用户只读） ---- */

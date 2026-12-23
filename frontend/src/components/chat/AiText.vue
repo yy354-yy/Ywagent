@@ -2,11 +2,13 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { BookOpen, ChevronRight, FileText } from 'lucide-vue-next'
 import type { Citation } from '@/api/types'
+import { downloadFile } from '@/api/client'
 import { renderMarkdown } from '@/utils/markdown'
+import { isAgentArtifactDownloadHref } from '@/utils/chatFiles'
 import { chartBlocks } from './chartData'
 import AnswerChart from './AnswerChart.vue'
 const props = defineProps<{ text: string; streaming: boolean; citations: Citation[] }>()
-const emit = defineEmits<{ cite: [source: Citation]; locate: [file: string, line: number] }>()
+const emit = defineEmits<{ cite: [source: Citation]; locate: [file: string, line: number]; downloadError: [message: string] }>()
 const displayed = ref(props.text)
 let frame = 0
 watch([() => props.text, () => props.streaming], () => {
@@ -24,6 +26,18 @@ const logRefs = computed(() => {
   return [...refs.values()]
 })
 async function onBodyClick(ev: MouseEvent) {
+  const anchor = (ev.target as HTMLElement).closest<HTMLAnchorElement>('a')
+  if (anchor) {
+    const href = anchor.getAttribute('href') ?? ''
+    if (isAgentArtifactDownloadHref(href)) {
+      ev.preventDefault()
+      const filename = (anchor.textContent || '生成文件').trim()
+      void downloadFile(href, filename).catch(err => {
+        emit('downloadError', err instanceof Error ? err.message : '文件下载失败，请稍后重试')
+      })
+      return
+    }
+  }
   const button = (ev.target as HTMLElement).closest<HTMLButtonElement>('button')
   if (!button) return
   if (button.hasAttribute('data-copy')) {

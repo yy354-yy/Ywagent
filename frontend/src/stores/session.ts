@@ -5,11 +5,23 @@ import type {
   CandidateSet,
   ChatMessage,
   Citation,
+  ConversationMessageDto,
   FactCard,
   MessagePart,
   RunNode,
   SseEvent,
 } from '@/api/types'
+import {
+  chatFileEventFromSse,
+  chatFilesFromMessage,
+  mergeChatFiles,
+  normalizeChatFile,
+  settleGeneratingChatFiles,
+  type ChatFileItem,
+} from '@/utils/chatFiles'
+
+/** 文件生成节点开始时的临时占位卡片 id（真实文件事件到达后移除）。 */
+const GENERATING_FILE_ID = 'artifact-generating'
 
 /** 常见运行失败码 → 值班可读文案（未知码不暴露内部细节） */
 const RUN_ERROR_TEXT: Record<string, string> = {
@@ -92,6 +104,29 @@ export const useSessionStore = defineStore('session', () => {
         (d.run_id !== undefined && d.run_id !== ev.runId) || (d.sequence !== undefined && d.sequence !== ev.id)) return
     lastSequence.value = ev.id
     updateTimeline(timeline, ev)
+    const nodeId = typeof d.node_id === 'string' ? d.node_id : ''
+    if (ev.event === 'node.started' && nodeId === 'artifact_generate' && d.skipped !== true) {
+      // 后端文件生成节点开始即展示“生成中”占位卡片，files.ready/file.failed 到达后替换为真实结果。
+      const placeholder = normalizeChatFile({
+        id: GENERATING_FILE_ID, name: '文件生成中', status: 'generating',
+      })
+      if (placeholder) applyFileEvent('upsert', [placeholder])
+    }
+    if (ev.event === 'node.completed' && nodeId === 'artifact_generate') removeGeneratingPlaceholder()
+    const fileEvent = chatFileEventFromSse(ev.event, d)
+    if (fileEvent) {
+      removeGeneratingPlaceholder()
+      applyFileEvent(fileEvent.action, fileEvent.files)
+      return
+    }
+    // 兼容后端把产物元数据随 tool.completed / run.completed 携带（顶层或 result 内）。
+    if (ev.event === 'tool.completed' || ev.event === 'run.completed') {
+      const nested = typeof d.result === 'object' && d.result !== null && !Array.isArray(d.result)
+        ? d.result as Record<string, unknown>
+        : d
+      const embedded = chatFilesFromMessage(nested)
+      if (embedded.length) applyFileEvent('upsert', embedded)
+    }
     switch (ev.event) {
       // Tool metadata lives under the matching stage, never in the answer body.
       case 'evidence.ready':
@@ -131,12 +166,14 @@ export const useSessionStore = defineStore('session', () => {
         connectionState.value = 'done'
         cancelRequested.value = false
         finishStreaming()
+        settleRunFiles('生成未完成，请稍后重试')
         break
       case 'run.failed': {
         runStatus.value = 'failed'
         connectionState.value = 'done'
         cancelRequested.value = false
         finishStreaming()
+        settleRunFiles('生成失败，请稍后重试')
         const code = String(d.code ?? d.error_code ?? '')
         runNotice.value = Object.hasOwn(RUN_ERROR_TEXT, code) ? RUN_ERROR_TEXT[code] : '本次运行失败，请稍后重试'
         runNoticeTone.value = 'error'
@@ -146,6 +183,7 @@ export const useSessionStore = defineStore('session', () => {
         runStatus.value = 'failed'
         connectionState.value = 'done'
         finishStreaming()
+        settleRunFiles('生成已中断，请稍后重试')
         runNotice.value = d.error_code === 'AGENT-1420'
           ? '事件缓冲已过期，无法续传，请重新发送问题'
           : '本次运行已中断'
@@ -167,6 +205,7 @@ export const useSessionStore = defineStore('session', () => {
           runNotice.value = '访问权限已撤销，本次运行已中断，已隐藏生成的回答'
           runNoticeTone.value = 'error'
         } else {
+          settleRunFiles('生成已取消')
           runNotice.value = reason === 'USER' ? '已取消本次运行' : '本次运行已取消'
           runNoticeTone.value = 'warn'
         }
@@ -183,6 +222,51 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
+  /** 合并本轮 SSE 文件事件到唯一的文件卡片 part。 */
+  function applyFileEvent(action: 'upsert' | 'replace' | 'remove', files: ChatFileItem[]) {
+    for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
+      const part = messages.value[i].parts.find(p => p.kind === 'files') as
+        | Extract<MessagePart, { kind: 'files' }>
+        | undefined
+      if (part) {
+        part.files = mergeChatFiles(part.files, files, action)
+        return
+      }
+    }
+    if (action === 'remove') return
+    pushPart({ kind: 'files', files })
+  }
+
+  function settleRunFiles(error: string) {
+    for (const message of messages.value.slice(runMessageStart)) {
+      for (const part of message.parts) {
+        if (part.kind === 'files') part.files = settleGeneratingChatFiles(part.files, error)
+      }
+    }
+  }
+
+  /** 移除本轮临时“生成中”占位卡片（真实 files.ready/file.failed 或节点结束时调用）。 */
+  function removeGeneratingPlaceholder() {
+    for (let mi = messages.value.length - 1; mi >= runMessageStart; mi--) {
+      const message = messages.value[mi]
+      for (let pi = message.parts.length - 1; pi >= 0; pi--) {
+        const part = message.parts[pi]
+        if (part.kind !== 'files') continue
+        part.files = part.files.filter(file => file.id !== GENERATING_FILE_ID)
+        if (part.files.length === 0) {
+          message.parts.splice(pi, 1)
+          if (message.parts.length === 0 && !message.timeline) messages.value.splice(mi, 1)
+        }
+      }
+    }
+  }
+
+  /** 合并外部（历史刷新/产物接口）文件卡片到当前展示，不打断现有流式内容。 */
+  function mergeFiles(files: ChatFileItem[], action: 'upsert' | 'replace' | 'remove' = 'upsert') {
+    if (!files.length) return
+    applyFileEvent(action, files)
+  }
+
   function chooseCandidate(setId: string, index: number) {
     for (const message of messages.value) {
       for (const part of message.parts) {
@@ -194,7 +278,7 @@ export const useSessionStore = defineStore('session', () => {
   /** 载入历史会话（只读渲染）：user 进气泡，assistant 进正文 + 引用 */
   function loadHistory(
     id: string,
-    rows: Array<{ role: string; content: string; citations?: Citation[]; createdAt?: string; messageId?: string }>,
+    rows: ConversationMessageDto[],
     title = '',
   ) {
     reset()
@@ -219,8 +303,12 @@ export const useSessionStore = defineStore('session', () => {
         }
         pushPart({ kind: 'user', who: '我', text, attachments: historyFiles.map(f => f.name) }, row.createdAt)
         if (historyFiles.length) Object.assign(messages.value.at(-1)!, { serverId: row.messageId, historyFiles })
-      } else if (row.role === 'assistant' && row.content) {
-        pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] }, row.createdAt)
+      } else if (row.role === 'assistant') {
+        const files = chatFilesFromMessage(row)
+        if (row.content) {
+          pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] }, row.createdAt)
+        }
+        if (files.length) pushPart({ kind: 'files', files }, row.createdAt)
       }
     }
   }
@@ -261,6 +349,7 @@ export const useSessionStore = defineStore('session', () => {
     setConnection,
     applySseEvent,
     chooseCandidate,
+    mergeFiles,
     loadHistory,
     reset,
   }

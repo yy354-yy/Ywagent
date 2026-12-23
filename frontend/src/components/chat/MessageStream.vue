@@ -5,16 +5,20 @@ import UserBubble from './UserBubble.vue'
 import FactPanel from './FactPanel.vue'
 import AiText from './AiText.vue'
 import CandidateList from './CandidateList.vue'
+import ChatFileCard from './ChatFileCard.vue'
 import RunTimeline from './RunTimeline.vue'
 import { useSessionStore } from '@/stores/session'
+import type { ChatFileItem } from '@/utils/chatFiles'
 
 const session = useSessionStore()
-const props = defineProps<{ sending?: boolean }>()
+const props = defineProps<{ sending?: boolean; downloadingFileId?: string }>()
 watch(() => props.sending, value => { if (value) void nextTick(latest) })
 const emit = defineEmits<{
   selectCandidate: [setId: string, index: number]
   cite: [source: Citation]
   locate: [messageId: string, file: string, line: number]
+  downloadFile: [file: ChatFileItem]
+  fileError: [message: string]
 }>()
 type Row = typeof session.messages[number]
 // One visual turn per run, preserving individual message IDs for files and citations.
@@ -69,9 +73,14 @@ watch([() => session.sessionId, () => session.messages.length], ([id], [old]) =>
               <template v-for="(part, i) in msg.parts" :key="i">
                 <FactPanel v-if="part.kind === 'facts'" :card="part.card" />
                 <AiText v-else-if="part.kind === 'ai' && (part.text || part.citations.length)" :text="part.text" :streaming="part.streaming" :citations="part.citations"
-                  @cite="emit('cite', $event)" @locate="(file,line) => emit('locate',msg.id,file,line)" />
+                  @cite="emit('cite', $event)" @locate="(file,line) => emit('locate',msg.id,file,line)"
+                  @download-error="emit('fileError', $event)" />
                 <CandidateList v-else-if="part.kind === 'candidates'" :set="part.set" :chosen-index="part.chosenIndex" :remain-ms="part.remainMs"
                   @select="(id,index) => emit('selectCandidate',id,index)" />
+                <div v-else-if="part.kind === 'files'" class="file-cards">
+                  <ChatFileCard v-for="file in part.files" :key="file.id" :file="file"
+                    :downloading="downloadingFileId === file.id" @download="emit('downloadFile', $event)" />
+                </div>
               </template>
             </template>
           </div>
@@ -93,6 +102,7 @@ watch([() => session.sessionId, () => session.messages.length], ([id], [old]) =>
 .answer{min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
 .byline{display:flex;align-items:center;gap:12px;font-size:14px;font-weight:650;line-height:24px;margin-bottom:-8px}
 time{font-size:12px;font-variant-numeric:tabular-nums;color:var(--text-muted);font-weight:400}
+.file-cards{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0;max-width:100%}
 .run-notice{margin:0;color:var(--text-secondary);font-size:14px;overflow-wrap:anywhere}.warn{color:var(--warning)}.error{color:var(--danger)}
 .latest{display:block;position:sticky;bottom:4px;margin:0 auto;border:1px solid var(--line);background:var(--surface);color:var(--brand);padding:8px 14px;border-radius:20px;box-shadow:var(--shadow-card);cursor:pointer}
 @container messages (max-width:600px){.assistant-turn{padding-right:0;gap:8px}}
