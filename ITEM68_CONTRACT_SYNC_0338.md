@@ -1,6 +1,6 @@
 # Item68 最终契约同步（锁定 WIP；2026-12-24 03:46）
 
-依据：技术经理 03:40 更正（冻结 v1 若与 WIP/前端 99a41ef 不一致则锁定 WIP、不重命名、不重写）+ 架构师 03:41 澄清（迁移 revision 用单数 `m4_0034_agent_artifact`、对外 `artifact_id=public_id`、仅 READY 进 artifacts）。前端已提交 `99a41ef`/`18f53a1` 按 WIP 契约实现；后端本地提交 `e98acc5`（迁移文件/ revision 名另行小改并提交）。
+依据：技术经理最终裁决（锁定 WIP/前端 `99a41ef`/`18f53a1` 契约，不再改名/重写；迁移 `revision=m4_0034_agent_artifacts`、`down_revision=m4_0033_knowledge_pipeline`；对外 `artifact_id=public_id`、仅 READY 进 artifacts）。后端本地提交 `e98acc5` + `7cb2585`（加固/脱敏）+ 本次迁移 revision 回归 WIP 复数名提交（均本地，不 push）。
 
 ## 1. 最终锁定清单（前端/测试/架构/审计以此为准）
 
@@ -12,7 +12,7 @@
 - **执行器**：独立子进程 `[sys.executable,"-I",sandbox_worker.py,script]`、`shell=False`、`stdin=DEVNULL`、`cwd=任务独立目录`；环境白名单重建（`PATH,HOME,USERPROFILE,TEMP,TMP,TMPDIR,TZ,LANG,LC_ALL,PYTHONIOENCODING,PYTHONUTF8,PYTHONNOUSERSITE,MPLBACKEND=Agg,MPLCONFIGDIR`，Windows 另加 `SYSTEMROOT/WINDIR/COMSPEC/PATHEXT/NUMBER_OF_PROCESSORS/PROCESSOR_ARCHITECTURE/OS`；不透传 `OPS_*`/DB/MinIO/JWT/Redis/代理）；每任务 `task-*` 目录并在 finally 清理；超时默认 120s/上限 300s，超时/取消强杀进程树（Windows Job Object `KILL_ON_JOB_CLOSE`+内存/时间限制，psutil/taskkill 兜底；Linux `start_new_session`+`killpg`+`rlimit`）；并发信号量默认 1、上限 2；stdout/stderr 各截断 8KB；代码不落库/审计仅摘要。
 - **产物验收**：仅收集工作目录内普通文件，忽略 `.runner/.tmp/__pycache__`/隐藏/符号链接/越界；扩展名白名单 `docx/pptx/xlsx/csv/pdf/png/jpg/jpeg/md/txt`（`.jpeg` 已按审计/冻结白名单加入，`.jpg` 继续支持）；默认 1..20 个、单文件 ≤20MB、合计 ≤50MB（可调有硬顶）；SHA-256；父进程已加：工作目录/out symlink/reparse 拒绝、hardlink/特殊文件拒绝、文件名 NFC/Windows 保留名/尾点空格/长度 255 清洗、OOXML zip 成员/解压大小/压缩比/路径穿越/宏/OLE/外部关系预检、PDF 头校验、Pillow 格式+verify+像素≤2500万、csv/md/txt UTF-8 无 NUL。
 - **存储/DB**：MinIO bucket `OPS_AGENT_ARTIFACT_BUCKET`（默认 `agent-artifacts`，自动建桶）；对象键 `agent-artifacts/{user_id}/{run_id|adhoc}/{public_id}/{filename}`；仅成功产物落库；DB 失败回滚已上传对象。表 `agent_artifact` 字段：`artifact_id` Identity PK、`public_id`(26,unique)、`run_id`、`tool_invocation_id`、`conversation_id`、`message_id`、`user_id`、`filename`、`extension`、`content_type`、`size_bytes`、`sha256`、`bucket`、`object_key`、`status`('ACTIVE')、`revision`、审计四列（`created_at/created_by/updated_at/updated_by`）；索引 `run_id/tool_invocation_id/conversation_id/message_id/user_id`。无物理 FK（逻辑关联 run/tool_invocation/message）。
-- **迁移**：`backend/core/migrations/versions/m4_0034_agent_artifact.py`，`revision=m4_0034_agent_artifact`（单数，架构师澄清已改）、`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表+5 索引，不改既有表/旧迁移/seed；升级/降级带 `SET LOCAL lock_timeout='5s'`；单一 head。**未对业务库执行**，业务库仍 `m4_0033_knowledge_pipeline`，真实迁移由经理窗口执行。
+- **迁移**：`backend/core/migrations/versions/m4_0034_agent_artifacts.py`，`revision=m4_0034_agent_artifacts`（按经理最终裁决保持 WIP 复数名）、`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表+5 索引，不改既有表/旧迁移/seed；升级/降级带 `SET LOCAL lock_timeout='5s'`；单一 head。**未对业务库执行**，业务库仍 `m4_0033_knowledge_pipeline`，真实迁移由经理窗口执行。
 - **下载/签名 API**（权限 `agent:chat`；Bearer；仅产物归属用户；未命中/非本人统一 404 `COMMON-0404`；无过期 410/清理任务）：
   - `GET /api/v1/agent-artifacts/{artifact_id}` → `{"data": ArtifactView}`
   - `GET /api/v1/agent-artifacts/{artifact_id}/download` → 文件字节；响应头 `Content-Type`、`Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`、`Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`
@@ -36,11 +36,11 @@
 
 ## 2. 与冻结 v1 的差异（经理 03:40 更正后按 WIP 锁定；如实披露）
 
-1. 工具名 `artifact.python_generate`（非 `file.generate`）；权限 `agent:chat`（非 `tool:file:generate`）；输入 `code/title/timeout_s`（非 `filename/description/data`）；不使用 `AGENT_OUTPUT_DIR/AGENT_INPUT_DIR/AGENT_CJK_FONT` 约定（脚本直接写 cwd；中文字体由模型代码字体回退列表 + 系统字体）。
+1. 工具名 `artifact.python_generate`（非 `file.generate`）；权限 `agent:chat`（非 `tool:file:generate`）；输入 `code/title/timeout_s`（非 `filename/description/data`）；脚本直接写 cwd；沙箱另提供精确键 `AGENT_OUTPUT_DIR`（=cwd）、`AGENT_INPUT_DIR`（`.runner/input/data.json` 空对象）、`AGENT_CJK_FONT`（自动探测字体路径）作为可选约定，模型代码仍用 cwd 与字体回退列表。
 2. 循环为 `ArtifactGenerateNode` 直接写码-执行-重试（默认 3/硬顶 5 轮），非 `GENERATION` 可选 plan / `PLAN_GENERATION` / 每 run 2 次；无 `ARTIFACT-1501/1502/1503/1504` 错误码。
 3. 未新增 Celery `agent.file_generate` 任务与 `q.agent` 独立 worker：由执行智能体 run 的父进程启动独立 `python -I` 子进程并验收上传。**开发/Windows 同账号为弱隔离，生产需独立低权限账号/NTFS ACL 或 Linux 专用用户/容器+禁出站（P1 前置风险，不阻断本轮功能验收）**；API 进程不 exec/eval 模型代码，但父进程仍可能位于 API 进程，尚未实现入队隔离。
 4. 下载/签名：保留 WIP 的 `/api/v1/agent-artifacts/...` 与 `POST .../signed-url`（前端已实现）；未加 `GET /api/v1/agent/artifacts/...` 新路由；无过期 410；临时签名会向已鉴权归属用户返回 MinIO 预签名 URL（短时 30-3600s），不公开 bucket/凭证；如安全评审认为不可接受，可后续切换纯后端流式下载（前端 download_url 不变）。
-5. 表字段按 WIP 模型（`filename/extension/content_type/status=ACTIVE/revision` 等），非冻结 v1 的 `name/ext/mime/session_id/description/error_code/error_detail/expires_at` 状态机；迁移 revision 已按架构师澄清改单数 `m4_0034_agent_artifact`（与表 `agent_artifact` 单数一致）。
+5. 表字段按 WIP 模型（`filename/extension/content_type/status=ACTIVE/revision` 等），非冻结 v1 的 `name/ext/mime/session_id/description/error_code/error_detail/expires_at` 状态机；迁移 revision 按经理最终裁决保持 `m4_0034_agent_artifacts`（表 `agent_artifact` 单数、bucket `agent-artifacts` 复数）。
 6. SSE 采用新事件 `files.ready`/`file.failed`（非仅 `tool.completed.artifacts`）；前端 99a41ef 已消费；`tool.completed` 保持原 payload。
 
 ## 3. 审计高价值加固项落实状态（04:00 更新）
@@ -58,6 +58,6 @@
 
 ## 5. 当前提交与待办
 
-- 本地提交 `e98acc5`（26 文件，+2869/-33）已提交；迁移 revision 改名 `m4_0034_agent_artifact` 的补充提交待提交（本地，不 push）。
-- 已通过：`tests/test_item68_agent_artifact.py` 22 passed；全量 `pytest` on `e98acc5`：770 passed, 522 skipped, 5 warnings in 32.39s；ruff 0 问题；`tests/check_contracts.py` 通过；`lint-imports` 5 kept；`alembic heads` 改名单数后复验。
-- 待经理窗口：真实迁移 `m4_0033→m4_0034_agent_artifact` + 重启加载 + 真实 CHAT E2E（docx/pptx/xlsx/中文图表报告）+ 清理台账。
+- 本地提交 `e98acc5`（26 文件，+2869/-33）+ `7cb2585`（产物验收加固、stderr 脱敏、`artifact_result` 历史透传、迁移临时改名）+ 本次迁移 revision 回归 `m4_0034_agent_artifacts` 提交（均本地，不 push）。
+- 已通过：`tests/test_item68_agent_artifact.py` 24 passed；全量 `pytest`：772 passed, 522 skipped, 5 warnings in 32.45s；ruff 0 问题；`tests/check_contracts.py` 通过；`lint-imports` 5 kept；`alembic heads` 复验为 `m4_0034_agent_artifacts (head)`。
+- 待经理窗口：真实迁移 `m4_0033→m4_0034_agent_artifacts` + 重启加载 + 真实 CHAT E2E（docx/pptx/xlsx/中文图表报告）+ 清理台账。

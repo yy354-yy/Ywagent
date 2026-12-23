@@ -70,7 +70,7 @@
 ## 4. 数据库与迁移
 
 - 新表 `agent_artifact`（`backend/core/modules/agent_artifact/models.py`）：`artifact_id` Identity 主键、`public_id` 唯一、`run_id`、`tool_invocation_id`、`conversation_id`、`message_id`、`user_id`、`filename`、`extension`、`content_type`、`size_bytes`、`sha256`、`bucket`、`object_key`、`status`、`revision`、审计列；索引 `run_id/tool_invocation_id/conversation_id/message_id/user_id`。
-- 迁移 `backend/core/migrations/versions/m4_0034_agent_artifact.py`：`revision=m4_0034_agent_artifact`，`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表，不修改既有表；`alembic heads` 唯一 head 为 `m4_0034_agent_artifact`。
+- 迁移 `backend/core/migrations/versions/m4_0034_agent_artifacts.py`：`revision=m4_0034_agent_artifacts`，`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表，不修改既有表；`alembic heads` 唯一 head 为 `m4_0034_agent_artifacts`。
 - 业务库升级须按负责人/技术经理批准的窗口执行（先备份、迁移、只读核验、重启加载新代码）；本仓库开发阶段未对业务库执行迁移，业务库仍为 `m4_0033_knowledge_pipeline`。
 
 ## 5. Python 依赖与中文字体部署

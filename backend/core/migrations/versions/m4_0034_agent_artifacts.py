@@ -2,7 +2,7 @@
 
 - 新增 public.agent_artifact：产物元数据 + 私有 MinIO 对象键 + run/tool_invocation/
   conversation/message 关联；不修改既有表，不触碰 m4_0033_knowledge_pipeline 对象。
-- 迁移链：m4_0033_knowledge_pipeline -> m4_0034_agent_artifact（单 head）。
+- 迁移链：m4_0033_knowledge_pipeline -> m4_0034_agent_artifacts（单 head）。
 - downgrade 删除本表与索引。
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "m4_0034_agent_artifact"
+revision = "m4_0034_agent_artifacts"
 down_revision = "m4_0033_knowledge_pipeline"
 branch_labels = None
 depends_on = None

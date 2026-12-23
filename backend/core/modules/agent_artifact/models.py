@@ -1,4 +1,4 @@
-"""agent_artifact ORM 模型（Item68；迁移 m4_0034_agent_artifact）。
+"""agent_artifact ORM 模型（Item68；迁移 m4_0034_agent_artifacts）。
 
 每个产物一行：关联 run/tool_invocation/conversation/message，私有 MinIO 对象键；
 不保存原始文件字节，仅元数据与 sha256。

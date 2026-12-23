@@ -888,12 +888,12 @@ def test_migration_chain_single_head_and_down_revision():
     cfg = Config("alembic.ini")
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["m4_0034_agent_artifact"]
-    rev = script.get_revision("m4_0034_agent_artifact")
+    assert heads == ["m4_0034_agent_artifacts"]
+    rev = script.get_revision("m4_0034_agent_artifacts")
     assert rev is not None
     assert rev.down_revision == "m4_0033_knowledge_pipeline"
     # 迁移文件本身可编译且仅新增 agent_artifact 表
-    text = Path("backend/core/migrations/versions/m4_0034_agent_artifact.py").read_text(
+    text = Path("backend/core/migrations/versions/m4_0034_agent_artifacts.py").read_text(
         encoding="utf-8")
     assert '"agent_artifact"' in text and "sa.Identity()" in text
     assert "op.drop_table(\"agent_artifact\"" in text
