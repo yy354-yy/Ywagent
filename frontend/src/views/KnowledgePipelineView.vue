@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { ApiClientError } from '@/api/client'
 import {
+  fetchCleanStrategies,
   fetchKnowledgePipelineOptions,
   fetchKnowledgePipelineRun,
   fetchKnowledgePipelineRuns,
@@ -28,7 +29,9 @@ import StatusTag from '@/components/ui/StatusTag.vue'
 import PipelineRunDetailDrawer from '@/components/knowledge/PipelineRunDetailDrawer.vue'
 import PipelineTemplateDrawer from '@/components/knowledge/PipelineTemplateDrawer.vue'
 import {
+  buildCleanView,
   buildDecisionView,
+  buildRunCleanView,
   decisionIsFallback,
   extractPipelinePolicy,
   formatDuration,
@@ -36,6 +39,7 @@ import {
   isRunActive,
   modeLabel,
   modelRouteSelectOptions,
+  normalizeCleanStrategyLibrary,
   normalizePipelineList,
   normalizePipelineOptions,
   normalizePipelinePolicy,
@@ -48,6 +52,7 @@ import {
   runStatusText,
   runStatusTone,
   stageLabel,
+  type PipelineCleanLibraryItem,
   type PipelineOptions,
 } from '@/utils/knowledgePipeline'
 
@@ -169,10 +174,17 @@ function runFinishedAt(runInput: unknown): unknown {
 }
 
 const templateSelectOptions = computed(() =>
-  pipelines.value.map((p) => ({
-    id: pipelineIdOf(p),
-    label: `${pipelineNameOf(p)}${p.enabled === false ? '（已停用）' : ''}`,
-  })),
+  pipelines.value.map((p) => {
+    const policy = normalizePipelinePolicy(extractPipelinePolicy(p), options.value)
+    const clean = buildCleanView(policy.cleanConfig, options.value.cleanLibrary)
+    const cleanText = clean.strategy === 'STRATEGY'
+      ? `策略库：${clean.strategyName || '未记录名称'}`
+      : clean.strategyLabel
+    return {
+      id: pipelineIdOf(p),
+      label: `${pipelineNameOf(p)}${p.enabled === false ? '（已停用）' : ''} · 清洗：${cleanText}${clean.isFallback ? '（已回退）' : ''}`,
+    }
+  }),
 )
 
 const selectedTemplate = computed<AnyObj | null>(() => {
@@ -211,6 +223,23 @@ const selectedPolicySummary = computed(() => {
   ].join(' · ')
 })
 
+const selectedCleanView = computed(() => {
+  if (!selectedTemplate.value) {
+    return buildCleanView(null, options.value.cleanLibrary)
+  }
+  return buildCleanView(selectedPolicy.value.cleanConfig, options.value.cleanLibrary)
+})
+
+function runModeText(runInput: unknown): string {
+  const d = buildDecisionView(runInput)
+  const mode = d.appliedConfig.mode || d.mode
+  return mode ? `${modeLabel(mode)}（${mode}）` : ''
+}
+
+function runCleanViewOf(runInput: unknown) {
+  return buildRunCleanView(runInput, options.value.cleanLibrary)
+}
+
 const anyActiveRun = computed(() => runs.value.some((r) => isRunActive(r)))
 
 const selectedKsCount = computed(() => selectedKsIds.value.length)
@@ -227,13 +256,29 @@ function pickDefaultTemplate(keepId: number | null): void {
   selectedTemplateId.value = pipelineIdOf(fallback ?? null)
 }
 
+async function loadFullCleanLibrary(): Promise<PipelineCleanLibraryItem[] | null> {
+  try {
+    const list = normalizeCleanStrategyLibrary(await fetchCleanStrategies())
+    return list.length ? list : null
+  } catch {
+    return null
+  }
+}
+
 async function loadOptions(): Promise<void> {
   optionsError.value = ''
+  const fullLibrary = await loadFullCleanLibrary()
   try {
-    options.value = normalizePipelineOptions(await fetchKnowledgePipelineOptions())
+    const opts = normalizePipelineOptions(await fetchKnowledgePipelineOptions())
+    // options 的 clean_strategies 仅含 ACTIVE 策略；合并完整策略库以展示已停用的绑定策略
+    if (fullLibrary) opts.cleanLibrary = fullLibrary
+    else if (!opts.cleanLibrary.length) opts.cleanLibrary = []
+    options.value = opts
   } catch (e) {
     optionsError.value = message(e, '流水线选项加载失败，已使用内置默认参数')
-    options.value = normalizePipelineOptions({})
+    const fallback = normalizePipelineOptions({})
+    fallback.cleanLibrary = fullLibrary ?? []
+    options.value = fallback
   }
 }
 
@@ -676,6 +721,8 @@ function gotoKnowledge(): void {
             </div>
             <div class="meta-line"><span class="k">模型路由</span>{{ selectedRouteText }}</div>
             <div class="meta-line"><span class="k">默认参数</span>{{ selectedPolicySummary }}</div>
+            <div class="meta-line"><span class="k">清洗策略</span>{{ selectedCleanView.displayText }}</div>
+            <p v-if="selectedCleanView.fallbackWarning" class="warn-line" role="status">{{ selectedCleanView.fallbackWarning }}</p>
             <p v-if="selectedTemplate.description" class="template-desc">{{ selectedTemplate.description }}</p>
           </div>
           <p v-else-if="!loading" class="hint">
@@ -695,6 +742,14 @@ function gotoKnowledge(): void {
           </p>
         </div>
       </div>
+
+      <p v-if="selectedTemplate" class="upload-plan">
+        将按当前模板执行：分段方式 {{ modeLabel(selectedPolicy.defaults.mode) }}（{{ selectedPolicy.defaults.mode }}） ·
+        清洗策略 {{ selectedCleanView.displayText }}
+      </p>
+      <p v-if="selectedTemplate && selectedCleanView.fallbackWarning" class="warn-line" role="status">
+        {{ selectedCleanView.fallbackWarning }}（仍可上传，实际生效策略以运行详情为准）
+      </p>
 
       <div
         class="dropzone"
@@ -833,6 +888,11 @@ function gotoKnowledge(): void {
           <div class="status-cell">
             <StatusTag :tone="runStatusTone(row)" :text="runStatusText(row)" />
             <StatusTag v-if="runFallback(row) && runStatusUpper(row) !== 'FALLBACK'" tone="warning" text="已回退" />
+            <span v-if="runModeText(row)" class="row-meta">实际分段：{{ runModeText(row) }}</span>
+            <span v-if="runCleanViewOf(row).present" class="row-meta">清洗：{{ runCleanViewOf(row).displayText }}</span>
+            <span v-if="runCleanViewOf(row).fallbackWarning" class="warn-line">
+              {{ runCleanViewOf(row).fallbackWarning }}
+            </span>
             <span v-if="runErrorSummary(row)" class="row-error" :title="runErrorSummary(row)">{{ runErrorSummary(row) }}</span>
           </div>
         </template>
@@ -876,6 +936,7 @@ function gotoKnowledge(): void {
       :run="detailRun"
       :can-manage="canManage"
       :action-busy="detailActionBusy"
+      :clean-library="options.cleanLibrary"
       @retry="onRetry"
       @replan="onReplan"
       @refresh="onRefreshRun"
@@ -912,6 +973,8 @@ function gotoKnowledge(): void {
 .hint { margin: 0; color: var(--txt-3); font-size: 11.5px; line-height: 1.65; max-width: 760px; }
 .polling { color: var(--acc, #6ea8ff); margin-left: 6px; }
 .warn-line { color: var(--warn, #e3bd78); font-size: 11.5px; line-height: 1.5; }
+.upload-plan { margin: 0; color: var(--txt-2); font-size: 12px; line-height: 1.6; }
+.row-meta { color: var(--txt-3); font-size: 11px; line-height: 1.45; }
 .label { font-size: 10.5px; letter-spacing: 0.04em; color: var(--txt-3); }
 .template-bar { display: flex; flex-direction: column; gap: 12px; }
 .template-select { display: flex; flex-direction: column; gap: 5px; max-width: 420px; }

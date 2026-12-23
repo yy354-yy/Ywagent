@@ -603,6 +603,30 @@ export function fetchDocumentCleanResult(docVersionId: number): Promise<CleanRes
   )
 }
 
+export interface DocumentCleanConfigDto {
+  docVersionId: number
+  status?: string | null
+  cleanConfig?: {
+    strategy?: string
+    strategyId?: number | null
+    strategyName?: string | null
+    stepSummary?: string | null
+    steps?: unknown[] | null
+    customRules?: { pattern: string; replacement?: string; isRegex?: boolean }[]
+    excludePatterns?: string[]
+    llmFailurePolicy?: string | null
+    [key: string]: unknown
+  } | null
+  stepSummary?: string | null
+  [key: string]: unknown
+}
+
+export function fetchDocumentCleanConfig(docVersionId: number): Promise<DocumentCleanConfigDto> {
+  return request<DocumentCleanConfigDto>(
+    `/api/v1/knowledge/documents/${docVersionId}/clean-config`,
+  )
+}
+
 export function updateDocumentChunkConfig(
   docVersionId: number,
   config: ChunkConfigDto,

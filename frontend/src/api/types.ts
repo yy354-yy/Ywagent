@@ -873,7 +873,7 @@ export interface KnowledgeDocumentRowDto {
 }
 
 /** 分段配置（GET/PUT /knowledge/documents/{id}/chunk-config） */export interface ChunkConfigDto {
-  mode: 'GENERAL' | 'PARENT_CHILD'
+  mode: 'GENERAL' | 'PARENT_CHILD' | 'HEADING' | 'SEMANTIC' | 'QA'
   separatorPreset: string
   separator: string
   chunkSize: number
@@ -1438,6 +1438,40 @@ export interface PipelineBoundsDto {
   separatorMaxLength: number
 }
 
+export interface PipelineCleanRuleDto {
+  pattern: string
+  replacement?: string | null
+  isRegex?: boolean
+}
+
+export interface PipelineCleanConfigDto {
+  strategy: string
+  strategyId?: number | null
+  strategyName?: string | null
+  steps?: unknown[] | null
+  stepSummary?: string | null
+  customRules?: PipelineCleanRuleDto[] | null
+  excludePatterns?: string[] | null
+  llmFailurePolicy?: string | null
+  [key: string]: unknown
+}
+
+export interface PipelineCleanStrategyLibraryDto {
+  id: number
+  name: string
+  description?: string | null
+  stepSummary?: string | null
+  status?: string
+  revision?: number | null
+  [key: string]: unknown
+}
+
+export interface PipelineCleanStrategyOptionDto {
+  value: string
+  label: string
+  desc?: string | null
+}
+
 export interface PipelinePolicyDto {
   defaultMode: string
   defaultSeparatorPreset: string
@@ -1447,7 +1481,15 @@ export interface PipelinePolicyDto {
   defaultParentSize: number
   llmFailurePolicy: string
   bounds: PipelineBoundsDto
+  cleanConfig?: PipelineCleanConfigDto | null
+  allowedModes?: string[] | null
   [key: string]: unknown
+}
+
+export interface PipelineCleanStrategyOptionsDto {
+  builtin?: PipelineCleanStrategyOptionDto[] | null
+  strategies?: PipelineCleanStrategyLibraryDto[] | null
+  default?: PipelineCleanConfigDto | null
 }
 
 export interface PipelineDto {
@@ -1476,6 +1518,8 @@ export interface PipelineSaveBody {
   enabled: boolean
   isDefault?: boolean
   policy: PipelinePolicyDto
+  /** 兼容：部分后端入口接受顶层 clean_config 绑定，与 policy.cleanConfig 二选一 */
+  cleanConfig?: PipelineCleanConfigDto | null
   expectedRevision?: number
 }
 
@@ -1493,7 +1537,13 @@ export interface PipelineOptionsDto {
   failurePolicies?: PipelineFailurePolicyOptionDto[] | null
   llmFailurePolicies?: PipelineFailurePolicyOptionDto[] | null
   modes?: { value: string; label: string; description?: string | null }[] | null
+  allowedModes?: string[] | null
   separatorPresets?: { value: string; label: string; separator?: string | null }[] | null
+  cleanStrategies?: PipelineCleanStrategyLibraryDto[] | PipelineCleanStrategyOptionsDto | null
+  cleanStrategyOptions?: PipelineCleanStrategyOptionDto[] | null
+  defaultCleanStrategy?: string | null
+  cleanConfig?: PipelineCleanConfigDto | null
+  clean?: Record<string, unknown> | null
   [key: string]: unknown
 }
 
@@ -1504,9 +1554,13 @@ export interface PipelineAppliedConfigDto {
   chunkSize: number
   overlap: number
   parentSize: number
+  cleanConfig?: PipelineCleanConfigDto | null
+  requestedMode?: string | null
+  [key: string]: unknown
 }
 
 export interface PipelineDecisionDto {
+  source?: string | null
   fallback?: boolean
   fallbackReason?: string | null
   modelRouteKey?: string | null
@@ -1515,6 +1569,13 @@ export interface PipelineDecisionDto {
   provider?: string | null
   configId?: number | null
   mode?: string
+  requestedMode?: string | null
+  requestedConfig?: Record<string, unknown> | null
+  modeFallback?: boolean
+  modeFallbackReason?: string | null
+  runtimeFallback?: boolean
+  runtimeFallbackReason?: string | null
+  runtimeFallbackFromMode?: string | null
   separatorPreset?: string
   separator?: string
   chunkSize?: number
@@ -1528,6 +1589,8 @@ export interface PipelineDecisionDto {
   completionTokens?: number | null
   latencyMs?: number | null
   appliedConfig?: Partial<PipelineAppliedConfigDto> | null
+  cleanConfig?: PipelineCleanConfigDto | null
+  cleanFallbackReason?: string | null
   evidence?: unknown
   promptVersion?: string | null
   [key: string]: unknown
@@ -1546,6 +1609,11 @@ export interface PipelineRunDto {
   modelRouteKey?: string | null
   decision?: PipelineDecisionDto | Record<string, unknown> | null
   decisionJson?: PipelineDecisionDto | Record<string, unknown> | string | null
+  cleanConfig?: PipelineCleanConfigDto | null
+  cleanConfigFallback?: Record<string, unknown> | null
+  cleanFallbackReason?: string | null
+  modeFallbackReason?: string | null
+  fallbackReason?: string | null
   errorCode?: string | null
   errorSummary?: string | null
   startedAt?: string | null

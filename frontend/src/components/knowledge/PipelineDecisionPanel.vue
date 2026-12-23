@@ -3,15 +3,41 @@
  * 是否回退/回退原因、边界收敛调整、tokens/latency、证据摘要。 */
 import { computed } from 'vue'
 import {
+  buildCleanView,
+  defaultModeFallbackReason,
   modeLabel,
+  type PipelineCleanView,
   type PipelineDecisionView,
 } from '@/utils/knowledgePipeline'
 
 const props = defineProps<{
   decision: PipelineDecisionView
+  clean?: PipelineCleanView | null
 }>()
 
 const d = computed(() => props.decision)
+const cleanView = computed<PipelineCleanView>(
+  () =>
+    props.clean ??
+    buildCleanView({
+      cleanConfig: d.value.cleanConfig,
+      fallbackReason: d.value.cleanFallbackReason,
+    }),
+)
+const sourceText = computed(() => {
+  const source = d.value.source
+  if (source === 'LLM') return 'LLM 自动规划'
+  if (source === 'FALLBACK') return '回退默认机械分段'
+  if (source === 'MANUAL') return '手工配置/重规划'
+  return source || '—'
+})
+const modeFallbackText = computed(
+  () =>
+    d.value.modeFallbackReason ||
+    (d.value.modeFallback
+      ? defaultModeFallbackReason(d.value.requestedMode, applied.value.mode)
+      : ''),
+)
 
 /** 实际生效配置：应用配置优先，缺省回落到决策字段 */
 const applied = computed(() => {
@@ -75,6 +101,15 @@ const evidenceRows = computed(() => {
       <span>已按模型建议应用分段参数并完成切分/索引。</span>
     </div>
 
+    <div v-if="d.modeFallback" class="mode-fallback" role="status">
+      <strong>分段模式回退</strong>
+      <span>
+        请求模式：{{ d.requestedMode ? `${modeLabel(d.requestedMode)}（${d.requestedMode}）` : '—' }}
+        → 实际模式：{{ applied.mode ? `${modeLabel(applied.mode)}（${applied.mode}）` : '—' }}
+      </span>
+      <span>{{ modeFallbackText }}</span>
+    </div>
+
     <p v-if="!d.present" class="hint">尚未产生决策记录（文档可能仍在解析/规划中，或本次运行未启用 LLM 规划）。</p>
 
     <template v-else>
@@ -111,6 +146,10 @@ const evidenceRows = computed(() => {
           <span class="k">提示词版本</span>
           <span class="v">{{ d.promptVersion || '—' }}</span>
         </div>
+        <div class="kv">
+          <span class="k">决策来源</span>
+          <span class="v">{{ sourceText }}</span>
+        </div>
       </div>
 
       <section class="block">
@@ -142,7 +181,36 @@ const evidenceRows = computed(() => {
           </div>
         </div>
         <p style="margin: 8px 0 0; font-size: 11.5px; color: var(--txt-3); line-height: 1.55">
-          已知限制：父段参数当前仅校验/记录，切分仍按章节，不按 parent_size 截断。
+          父段参数来自模板/默认兜底，不来自 LLM 规划。已知限制：父段参数当前仅校验/记录，切分仍按章节，不按 parent_size 截断。
+        </p>
+      </section>
+
+      <section class="block">
+        <h4>实际清洗策略</h4>
+        <div class="config-grid">
+          <div class="kv">
+            <span class="k">清洗策略</span>
+            <span class="v">
+              {{ cleanView.strategyLabel }}
+              <span class="mono sub">（{{ cleanView.strategy }}）</span>
+            </span>
+          </div>
+          <div v-if="cleanView.strategy === 'STRATEGY'" class="kv">
+            <span class="k">策略库名称</span>
+            <span class="v">{{ cleanView.strategyName || '—' }}</span>
+          </div>
+          <div v-if="cleanView.strategy === 'STRATEGY'" class="kv">
+            <span class="k">步骤摘要</span>
+            <span class="v">{{ cleanView.stepSummary || '—' }}</span>
+          </div>
+          <div v-if="cleanView.strategy === 'CUSTOM'" class="kv">
+            <span class="k">自定义规则</span>
+            <span class="v">替换 {{ cleanView.customRulesCount }} 条 · 排除行 {{ cleanView.excludePatternsCount }} 条</span>
+          </div>
+        </div>
+        <p class="hint">仅展示策略名称/步骤摘要/规则数量，不展示正文、提示词或模型原始输出。</p>
+        <p v-if="cleanView.fallbackWarning || d.cleanFallbackReason" class="clean-fb" role="status">
+          {{ cleanView.fallbackWarning || d.cleanFallbackReason }}
         </p>
       </section>
 
@@ -173,6 +241,22 @@ const evidenceRows = computed(() => {
 
 <style scoped>
 .decision { display: flex; flex-direction: column; gap: 14px; }
+.mode-fallback,
+.clean-fb {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn, #e3bd78) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn, #e3bd78) 9%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--txt-2);
+}
+.mode-fallback strong,
+.clean-fb strong { color: var(--warn, #e3bd78); font-weight: 620; }
 .fallback-banner,
 .decided-banner {
   display: flex;

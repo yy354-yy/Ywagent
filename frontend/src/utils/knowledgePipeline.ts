@@ -75,6 +75,80 @@ export const PIPELINE_FAILURE_POLICY_LABELS: Record<string, string> = {
 export const PIPELINE_MODE_LABELS: Record<string, string> = {
   GENERAL: '通用分段',
   PARENT_CHILD: '父子分段',
+  HEADING: '按标题',
+  SEMANTIC: '按语义',
+  QA: '按问答',
+}
+
+/* 清洗策略：公共层按候选契约适配，最终枚举/字段以架构师冻结契约为准。
+ * 内置 NONE/BASIC/STANDARD/CUSTOM/STRATEGY；策略库来自 /knowledge/pipelines/options 或 /clean-strategies。 */
+export const PIPELINE_CLEAN_STRATEGIES = ['NONE', 'BASIC', 'STANDARD', 'CUSTOM', 'STRATEGY'] as const
+export type PipelineCleanStrategyValue = (typeof PIPELINE_CLEAN_STRATEGIES)[number]
+
+export const PIPELINE_CLEAN_LABELS: Record<string, string> = {
+  NONE: '不清洗（原文入库）',
+  BASIC: '基础清洗',
+  STANDARD: '标准清洗（推荐）',
+  CUSTOM: '自定义规则',
+  STRATEGY: '自定义策略库',
+}
+
+export const PIPELINE_CLEAN_FALLBACK_HINT = '绑定清洗策略不可用，运行时回退 STANDARD 标准清洗'
+export const DEFAULT_PIPELINE_CLEAN_STRATEGY = 'STANDARD'
+export const PIPELINE_PARENT_SIZE_HINT = '父段参数来自模板/默认兜底，不来自 LLM 规划；当前仅校验/记录，切分仍按章节，不按 parent_size 截断'
+
+export interface PipelineCleanStrategyOption {
+  value: string
+  label: string
+  desc: string
+}
+
+export const DEFAULT_PIPELINE_CLEAN_STRATEGY_OPTIONS: PipelineCleanStrategyOption[] = [
+  { value: 'NONE', label: '不清洗（原文入库）', desc: '不做任何清洗，原文直接进入后续规划/切分' },
+  { value: 'BASIC', label: '基础清洗', desc: '统一空白/换行等基础规范化' },
+  { value: 'STANDARD', label: '标准清洗（推荐）', desc: '按平台标准口径清洗，适配大多数文档' },
+  { value: 'CUSTOM', label: '自定义规则', desc: '使用自定义替换规则与排除行模式' },
+  { value: 'STRATEGY', label: '自定义策略库', desc: '选用「知识加工 → 清洗策略」中维护的策略' },
+]
+
+export interface PipelineCleanLibraryItem {
+  id: number
+  name: string
+  description: string
+  stepSummary: string
+  status: string
+  revision: number | null
+}
+
+export interface PipelineCleanRule {
+  pattern: string
+  replacement: string
+  isRegex: boolean
+}
+
+export interface PipelineCleanConfig {
+  strategy: string
+  strategyId: number | null
+  strategyName: string
+  steps: unknown[]
+  stepSummary: string
+  customRules: PipelineCleanRule[]
+  excludePatterns: string[]
+  llmFailurePolicy: string
+}
+
+export interface PipelineCleanView {
+  present: boolean
+  strategy: string
+  strategyLabel: string
+  strategyId: number | null
+  strategyName: string
+  stepSummary: string
+  customRulesCount: number
+  excludePatternsCount: number
+  displayText: string
+  fallbackWarning: string
+  isFallback: boolean
 }
 
 export const PIPELINE_DECISION_LABELS: Record<string, string> = {
@@ -116,6 +190,7 @@ export interface PipelineDefaults {
   overlap: number
   parentSize: number
   llmFailurePolicy: string
+  cleanStrategy: string
 }
 
 export interface PipelineModelRouteOption {
@@ -150,6 +225,10 @@ export interface PipelineOptions {
   failurePolicies: PipelineFailurePolicyOption[]
   modes: PipelineModeOption[]
   separatorPresets: PipelineSeparatorOption[]
+  /** 后端支持的 mode 清单；未返回时回落到 modes 的 value 列表 */
+  allowedModes: string[]
+  cleanStrategyOptions: PipelineCleanStrategyOption[]
+  cleanLibrary: PipelineCleanLibraryItem[]
 }
 
 export const DEFAULT_PIPELINE_BOUNDS: PipelineBounds = {
@@ -169,11 +248,15 @@ export const DEFAULT_PIPELINE_DEFAULTS: PipelineDefaults = {
   overlap: 0,
   parentSize: 512,
   llmFailurePolicy: 'FALLBACK',
+  cleanStrategy: DEFAULT_PIPELINE_CLEAN_STRATEGY,
 }
 
 export const DEFAULT_PIPELINE_MODES: PipelineModeOption[] = [
   { value: 'PARENT_CHILD', label: '父子分段', description: '父段保留上下文，子段用于检索' },
   { value: 'GENERAL', label: '通用分段', description: '按分隔符切成等长片段' },
+  { value: 'HEADING', label: '按标题', description: '按标题层级切分；文档无可用标题时回退通用分段' },
+  { value: 'SEMANTIC', label: '按语义', description: '按语义相关性切分；语义分段失败时回退通用分段' },
+  { value: 'QA', label: '按问答', description: '按问答对切分；未识别到问答对时回退通用分段' },
 ]
 
 export const DEFAULT_SEPARATOR_PRESETS: PipelineSeparatorOption[] = [
@@ -193,6 +276,109 @@ export const PLATFORM_DEFAULT_ROUTE: PipelineModelRouteOption = {
   label: '平台默认对话路由',
   modelName: null,
   provider: null,
+}
+
+function optPositiveInt(value: unknown): number | null {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null
+}
+
+function normalizeCleanRuleList(raw: unknown): PipelineCleanRule[] {
+  const list = Array.isArray(raw) ? raw : []
+  const out: PipelineCleanRule[] = []
+  for (const item of list) {
+    const r = asObj(item)
+    const pattern = str(pick(r, ['pattern', 'regex', 'from']), '')
+    if (!pattern && !str(pick(r, ['replacement', 'replace', 'to']), '')) continue
+    out.push({
+      pattern,
+      replacement: str(pick(r, ['replacement', 'replace', 'to']), ''),
+      isRegex: bool(pick(r, ['isRegex', 'is_regex']), true),
+    })
+  }
+  return out
+}
+
+function normalizeExcludePatterns(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map((v) => str(v).trim()).filter(Boolean)
+  if (typeof raw === 'string') return raw.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean)
+  return []
+}
+
+export function normalizeCleanStrategyLibrary(raw: unknown): PipelineCleanLibraryItem[] {
+  const source = Array.isArray(raw)
+    ? raw
+    : Array.isArray(asObj(raw).items)
+      ? asObj(raw).items as unknown[]
+      : Array.isArray(asObj(raw).data)
+        ? asObj(raw).data as unknown[]
+        : Array.isArray(asObj(raw).strategies)
+          ? asObj(raw).strategies as unknown[]
+          : []
+  const out: PipelineCleanLibraryItem[] = []
+  const seen = new Set<number>()
+  for (const item of source) {
+    const r = asObj(item)
+    const id = optPositiveInt(
+      pick(r, ['id', 'cleanStrategyId', 'clean_strategy_id', 'strategyId', 'strategy_id']),
+    )
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const rawSteps = pick(r, ['steps'])
+    const steps = Array.isArray(rawSteps) ? rawSteps : []
+    let stepSummary = str(pick(r, ['stepSummary', 'step_summary', 'stepsSummary', 'steps_summary']), '')
+    if (!stepSummary && steps.length) {
+      stepSummary = steps
+        .map((s) => {
+          const so = asObj(s)
+          return str(pick(so, ['label', 'name', 'type']), '')
+        })
+        .filter(Boolean)
+        .join(' → ')
+    }
+    out.push({
+      id,
+      name: str(pick(r, ['name', 'strategyName', 'strategy_name']), `策略 #${id}`),
+      description: str(pick(r, ['description', 'desc']), ''),
+      stepSummary,
+      status: str(pick(r, ['status', 'state']), 'ACTIVE').toUpperCase(),
+      revision: optPositiveIntOrZero(pick(r, ['revision', 'version'])),
+    })
+  }
+  return out
+}
+
+function optPositiveIntOrZero(value: unknown): number | null {
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null
+}
+
+function normalizeCleanStrategyOptions(raw: unknown): PipelineCleanStrategyOption[] {
+  const out: PipelineCleanStrategyOption[] = []
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const o = asObj(item)
+      const value = str(pick(o, ['value', 'key', 'code', 'strategy']), '').toUpperCase()
+      if (!value) continue
+      out.push({
+        value,
+        label: str(pick(o, ['label', 'name', 'title']), PIPELINE_CLEAN_LABELS[value] ?? value),
+        desc: str(pick(o, ['desc', 'description']), ''),
+      })
+    }
+  }
+  const byValue = new Map(out.map((o) => [o.value, o]))
+  const base = out.length ? out : DEFAULT_PIPELINE_CLEAN_STRATEGY_OPTIONS.map((o) => ({ ...o }))
+  // 内置五种策略始终可用：后端仅返回四种内置时补充 自定义策略库（STRATEGY）
+  for (const def of DEFAULT_PIPELINE_CLEAN_STRATEGY_OPTIONS) {
+    if (!byValue.has(def.value)) byValue.set(def.value, { ...def })
+  }
+  const merged = base
+    .map((o) => ({ ...(byValue.get(o.value) ?? o) }))
+  for (const def of DEFAULT_PIPELINE_CLEAN_STRATEGY_OPTIONS) {
+    if (!merged.some((o) => o.value === def.value)) merged.push({ ...def })
+  }
+  return merged
 }
 
 export function normalizePipelineOptions(raw: unknown): PipelineOptions {
@@ -280,6 +466,12 @@ export function normalizePipelineOptions(raw: unknown): PipelineOptions {
       pick(defaultSource, ['llmFailurePolicy', 'llm_failure_policy', 'failurePolicy', 'failure_policy']),
       str(pick(o, ['llmFailurePolicy', 'llm_failure_policy', 'failurePolicy', 'failure_policy']), DEFAULT_PIPELINE_DEFAULTS.llmFailurePolicy),
     ),
+    cleanStrategy: str(
+      pick(asObj(pick(defaultSource, ['cleanConfig', 'clean_config'])), ['strategy', 'cleanStrategy', 'clean_strategy']) ??
+        pick(defaultSource, ['cleanStrategy', 'clean_strategy', 'defaultCleanStrategy', 'default_clean_strategy']) ??
+        pick(o, ['cleanStrategy', 'clean_strategy', 'defaultCleanStrategy', 'default_clean_strategy']),
+      DEFAULT_PIPELINE_CLEAN_STRATEGY,
+    ).toUpperCase(),
   }
 
   const rawPolicies = pick(o, ['failurePolicies', 'failure_policies', 'llmFailurePolicies', 'llm_failure_policies'])
@@ -308,10 +500,11 @@ export function normalizePipelineOptions(raw: unknown): PipelineOptions {
       const m = asObj(item)
       const value = str(pick(m, ['value', 'key', 'mode']))
       if (!value) continue
+      const defaultDesc = DEFAULT_PIPELINE_MODES.find((x) => x.value === value)?.description ?? ''
       modes.push({
         value,
         label: str(pick(m, ['label', 'name']), PIPELINE_MODE_LABELS[value] ?? value),
-        description: str(pick(m, ['description', 'desc'])),
+        description: str(pick(m, ['description', 'desc']), defaultDesc),
       })
     }
   }
@@ -333,7 +526,38 @@ export function normalizePipelineOptions(raw: unknown): PipelineOptions {
   }
   if (!separatorPresets.length) separatorPresets.push(...DEFAULT_SEPARATOR_PRESETS.map((p) => ({ ...p })))
 
-  return { modelRoutes, defaults, bounds, failurePolicies, modes, separatorPresets }
+  const allowedRaw = strList(pick(o, ['allowedModes', 'allowed_modes']))
+  const allowedModes = allowedRaw.length ? allowedRaw : modes.map((m) => m.value)
+
+  const nestedClean = asObj(pick(o, ['clean', 'cleanConfig', 'clean_config']))
+  const cleanLibSource =
+    pick(o, ['cleanStrategies', 'clean_strategies', 'cleanLibrary', 'clean_library', 'cleanStrategyLibrary', 'clean_strategy_library']) ??
+    pick(nestedClean, ['library', 'strategies', 'items'])
+  const cleanLibrary = normalizeCleanStrategyLibrary(cleanLibSource)
+  const builtinRaw =
+    pick(o, ['cleanStrategyOptions', 'clean_strategy_options', 'cleanOptions', 'clean_options']) ??
+    pick(nestedClean, ['strategyOptions', 'strategy_options', 'options']) ??
+    pick(asObj(cleanLibSource), ['builtin', 'builtins', 'options'])
+  let cleanStrategyOptions = normalizeCleanStrategyOptions(builtinRaw)
+  if (Array.isArray(cleanLibSource)) {
+    const builtFromSameList = cleanLibSource.filter((item) => {
+      const r = asObj(item)
+      return pick(r, ['value', 'key', 'code']) !== undefined && optPositiveInt(pick(r, ['id', 'cleanStrategyId', 'clean_strategy_id'])) === null
+    })
+    if (builtFromSameList.length) cleanStrategyOptions = normalizeCleanStrategyOptions(builtFromSameList)
+  }
+
+  return {
+    modelRoutes,
+    defaults,
+    bounds,
+    failurePolicies,
+    modes,
+    separatorPresets,
+    allowedModes,
+    cleanStrategyOptions,
+    cleanLibrary,
+  }
 }
 
 /** 供下拉使用：始终保证有「平台默认」空值项，并去重已有 null 路由 */
@@ -354,6 +578,10 @@ export interface PipelinePolicy {
   defaults: PipelineDefaults
   bounds: PipelineBounds
   llmFailurePolicy: string
+  /** 模板绑定的清洗配置（canonical policy.clean_config） */
+  cleanConfig: PipelineCleanConfig
+  /** 模板允许的分段方式；保存时保留并确保当前默认 mode 在其中 */
+  allowedModes: string[]
   /** 读取自后端 policy_json 的未知字段，保存时原样带回 */
   extra: AnyObj
   /** 后端 policy 采用嵌套 defaults 还是扁平 default_* */
@@ -377,6 +605,11 @@ const KNOWN_POLICY_KEYS = [
   'chunkSizeMin', 'chunkSizeMax', 'parentSizeMin', 'parentSizeMax',
   'overlapMaxRatio', 'separatorMaxLength', 'maxInputChars',
   'sampleMaxSections', 'sectionSampleChars',
+  // 清洗策略绑定（canonical policy.clean_config）
+  'cleanConfig', 'clean_config', 'cleanStrategy', 'clean_strategy',
+  'cleanStrategyId', 'clean_strategy_id', 'strategy', 'strategyId', 'strategy_id',
+  'strategyName', 'strategy_name', 'steps', 'stepSummary', 'step_summary',
+  'customRules', 'custom_rules', 'excludePatterns', 'exclude_patterns',
 ]
 
 export function normalizePipelinePolicy(rawPolicy: unknown, options: PipelineOptions): PipelinePolicy {
@@ -423,6 +656,7 @@ export function normalizePipelinePolicy(rawPolicy: unknown, options: PipelineOpt
         ? str(pick(source, ['llmFailurePolicy', 'llm_failure_policy', 'failurePolicy', 'failure_policy']))
         : options.defaults.llmFailurePolicy || 'FALLBACK',
     ),
+    cleanStrategy: options.defaults.cleanStrategy || DEFAULT_PIPELINE_CLEAN_STRATEGY,
   }
   const bounds: PipelineBounds = {
     chunkSizeMin: bound('chunkSizeMin', 'chunk_size_min', options.bounds.chunkSizeMin),
@@ -432,11 +666,128 @@ export function normalizePipelinePolicy(rawPolicy: unknown, options: PipelineOpt
     parentSizeMax: bound('parentSizeMax', 'parent_size_max', options.bounds.parentSizeMax),
     separatorMaxLength: bound('separatorMaxLength', 'separator_max_length', options.bounds.separatorMaxLength),
   }
+  const rawCleanNested = asObj(pick(p, ['cleanConfig', 'clean_config']))
+  const rawCleanDefaults = asObj(pick(nested, ['cleanConfig', 'clean_config']))
+  const rawClean =
+    Object.keys(rawCleanNested).length
+      ? rawCleanNested
+      : Object.keys(rawCleanDefaults).length
+        ? rawCleanDefaults
+        : pick(p, ['cleanStrategy', 'clean_strategy', 'strategy']) !== undefined
+          ? {
+              strategy: pick(p, ['cleanStrategy', 'clean_strategy', 'strategy']),
+              strategyId: pick(p, ['cleanStrategyId', 'clean_strategy_id', 'strategyId', 'strategy_id']),
+              strategyName: pick(p, ['cleanStrategyName', 'clean_strategy_name', 'strategyName', 'strategy_name']),
+              stepSummary: pick(p, ['cleanStepSummary', 'clean_step_summary', 'stepSummary', 'step_summary']),
+              customRules: pick(p, ['customRules', 'custom_rules']),
+              excludePatterns: pick(p, ['excludePatterns', 'exclude_patterns']),
+              steps: pick(p, ['steps']),
+              llmFailurePolicy: pick(p, ['cleanLlmFailurePolicy', 'clean_llm_failure_policy']),
+            }
+          : undefined
+  const cleanConfig = normalizeCleanConfig(rawClean, options)
+  defaults.cleanStrategy = cleanConfig.strategy
+
   const extra: AnyObj = {}
   for (const [key, value] of Object.entries(p)) {
     if (!KNOWN_POLICY_KEYS.includes(key)) extra[key] = value
   }
-  return { defaults, bounds, llmFailurePolicy: defaults.llmFailurePolicy, extra, shape, boundsKey }
+  return {
+    defaults,
+    bounds,
+    llmFailurePolicy: defaults.llmFailurePolicy,
+    cleanConfig,
+    allowedModes,
+    extra,
+    shape,
+    boundsKey,
+  }
+}
+
+/** 清洗配置归一化：兼容 canonical snake/camel、策略库字段与扁平常量，缺省回退 STANDARD。 */
+export function normalizeCleanConfig(raw: unknown, options?: PipelineOptions): PipelineCleanConfig {
+  const r = asObj(raw)
+  const inner = asObj(pick(r, ['cleanConfig', 'clean_config']))
+  const src = Object.keys(inner).length ? { ...r, ...inner } : r
+  const fallbackStrategy = options?.defaults?.cleanStrategy || DEFAULT_PIPELINE_CLEAN_STRATEGY
+  const rawStrategy = str(
+    pick(src, ['strategy', 'cleanStrategy', 'clean_strategy']),
+    fallbackStrategy,
+  ).toUpperCase()
+  const strategy = rawStrategy || fallbackStrategy
+  const strategyId = optPositiveInt(
+    pick(src, ['strategyId', 'strategy_id', 'cleanStrategyId', 'clean_strategy_id', 'id']),
+  )
+  let strategyName = str(pick(src, ['strategyName', 'strategy_name', 'name']), '')
+  const rawSteps = pick(src, ['steps'])
+  const steps = Array.isArray(rawSteps) ? rawSteps : []
+  let stepSummary = str(pick(src, ['stepSummary', 'step_summary', 'stepsSummary', 'steps_summary']), '')
+  if (!stepSummary && steps.length) {
+    stepSummary = steps
+      .map((s) => {
+        const so = asObj(s)
+        return str(pick(so, ['label', 'name', 'type']), '')
+      })
+      .filter(Boolean)
+      .join(' → ')
+  }
+  if (strategy === 'STRATEGY' && options?.cleanLibrary?.length) {
+    const hit = options.cleanLibrary.find(
+      (item) => (strategyId !== null && item.id === strategyId) || (strategyName !== '' && item.name === strategyName),
+    )
+    if (hit) {
+      if (!strategyName) strategyName = hit.name
+      if (!stepSummary) stepSummary = hit.stepSummary
+    }
+  }
+  return {
+    strategy,
+    strategyId,
+    strategyName,
+    steps,
+    stepSummary,
+    customRules: normalizeCleanRuleList(pick(src, ['customRules', 'custom_rules'])),
+    excludePatterns: normalizeExcludePatterns(pick(src, ['excludePatterns', 'exclude_patterns'])),
+    llmFailurePolicy: str(pick(src, ['llmFailurePolicy', 'llm_failure_policy']), 'FALLBACK').toUpperCase(),
+  }
+}
+
+/** 生成 canonical 清洗配置 payload（camel 输出，request 序列化后为 snake；对应后端 normalize_clean_config）。 */
+export function buildCleanConfigPayload(
+  form: PipelineForm,
+  _options: PipelineOptions,
+  _existing?: PipelineCleanConfig | null,
+): Record<string, unknown> {
+  const strategy = String(form.cleanStrategy ?? '').toUpperCase()
+  // 与后端 normalize_pipeline_clean_config 严格对齐：
+  // - STRATEGY 只允许 strategy + strategy_id；
+  // - CUSTOM 允许 strategy + custom_rules + exclude_patterns；
+  // - NONE/BASIC/STANDARD 只允许 strategy（携带其它字段会被 0422 拒绝）。
+  if (strategy === 'STRATEGY') {
+    return {
+      strategy: 'STRATEGY',
+      strategyId: optPositiveInt(form.cleanStrategyId),
+    }
+  }
+  if (strategy === 'CUSTOM') {
+    const rules = (form.cleanCustomRules ?? [])
+      .filter((r) => String(r.pattern ?? '').trim() !== '')
+      .map((r) => ({
+        pattern: String(r.pattern),
+        replacement: String(r.replacement ?? ''),
+        isRegex: r.isRegex !== false,
+      }))
+    return {
+      strategy: 'CUSTOM',
+      customRules: rules,
+      excludePatterns: splitExcludePatterns(form.cleanExcludePatterns),
+    }
+  }
+  return { strategy }
+}
+
+export function splitExcludePatterns(raw: unknown): string[] {
+  return normalizeExcludePatterns(raw)
 }
 
 export function extractPipelinePolicy(pipeline: unknown): unknown {
@@ -467,6 +818,11 @@ export interface PipelineForm {
   parentSizeMin: string
   parentSizeMax: string
   separatorMaxLength: string
+  /** 清洗策略绑定：内置 NONE/BASIC/STANDARD/CUSTOM/STRATEGY */
+  cleanStrategy: string
+  cleanStrategyId: number | null
+  cleanCustomRules: { pattern: string; replacement: string; isRegex?: boolean }[]
+  cleanExcludePatterns: string
 }
 
 function ratioToPercent(ratio: number): string {
@@ -503,6 +859,10 @@ export function hydratePipelineForm(pipeline: unknown, options: PipelineOptions)
     parentSizeMin: String(b.parentSizeMin),
     parentSizeMax: String(b.parentSizeMax),
     separatorMaxLength: String(b.separatorMaxLength),
+    cleanStrategy: policy.cleanConfig.strategy || d.cleanStrategy,
+    cleanStrategyId: policy.cleanConfig.strategyId,
+    cleanCustomRules: policy.cleanConfig.customRules.map((r) => ({ ...r })),
+    cleanExcludePatterns: policy.cleanConfig.excludePatterns.join(', '),
   }
 }
 
@@ -541,6 +901,69 @@ export function validatePipelineForm(form: PipelineForm, options?: PipelineOptio
   }
   if (!opt.failurePolicies.some((p) => p.value === form.llmFailurePolicy)) {
     errors.llmFailurePolicy = '请选择受支持的 LLM 失败回退策略'
+  }
+
+  const cleanStrategy = String(form.cleanStrategy ?? '').toUpperCase()
+  if (!opt.cleanStrategyOptions.some((o) => o.value === cleanStrategy)) {
+    errors.cleanStrategy = '请选择受支持的清洗策略'
+  } else if (cleanStrategy === 'STRATEGY') {
+    const id = optPositiveInt(form.cleanStrategyId)
+    if (id === null) {
+      errors.cleanStrategyId = '请选择清洗策略库中的策略'
+    } else {
+      const hit = opt.cleanLibrary.find((s) => s.id === id)
+      if (!hit) {
+        errors.cleanStrategyId = '未找到所选清洗策略，请检查策略库或重新选择'
+      } else if (hit.status !== 'ACTIVE') {
+        errors.cleanStrategyId = `所选清洗策略「${hit.name}」已停用，请重新选择启用策略`
+      }
+    }
+  } else if (cleanStrategy === 'CUSTOM') {
+    const allRules = form.cleanCustomRules ?? []
+    const activeRules = allRules
+      .map((rule, index) => ({ rule, index }))
+      .filter(({ rule }) => String(rule.pattern ?? '').trim() !== '')
+    if (activeRules.length > 100) {
+      errors.cleanCustomRules = '自定义替换规则最多 100 条'
+    }
+    for (const { rule, index } of activeRules) {
+      if (errors.cleanCustomRules) break
+      const pattern = String(rule.pattern ?? '')
+      const replacement = String(rule.replacement ?? '')
+      if (pattern.length > 512) {
+        errors.cleanCustomRules = `第 ${index + 1} 条替换规则的模式最多 512 个字符`
+        break
+      }
+      if (replacement.length > 512) {
+        errors.cleanCustomRules = `第 ${index + 1} 条替换规则的替换文本最多 512 个字符`
+        break
+      }
+      if (rule.isRegex !== false) {
+        try {
+          new RegExp(pattern)
+        } catch {
+          errors.cleanCustomRules = `第 ${index + 1} 条替换规则不是合法的正则表达式`
+          break
+        }
+      }
+    }
+    const excludes = splitExcludePatterns(form.cleanExcludePatterns)
+    if (excludes.length > 100) {
+      errors.cleanExcludePatterns = '排除行模式最多 100 条'
+    }
+    for (let i = 0; i < excludes.length; i += 1) {
+      if (errors.cleanExcludePatterns) break
+      if (excludes[i].length > 512) {
+        errors.cleanExcludePatterns = `第 ${i + 1} 条排除行模式最多 512 个字符`
+        break
+      }
+      try {
+        new RegExp(excludes[i])
+      } catch {
+        errors.cleanExcludePatterns = `第 ${i + 1} 条排除行模式不是合法的正则表达式`
+        break
+      }
+    }
   }
 
   const separatorsMax = intField(form.separatorMaxLength, '分段符最大长度', errors, 'separatorMaxLength')
@@ -663,6 +1086,7 @@ export function buildPipelinePayload(
     overlap: Number(form.defaultOverlap),
     parentSize: Number(form.defaultParentSize),
     llmFailurePolicy: form.llmFailurePolicy,
+    cleanStrategy: form.cleanStrategy,
   }
   const extra = existingPolicy ? { ...existingPolicy.extra } : {}
   const shape = existingPolicy?.shape ?? 'flat'
@@ -687,6 +1111,10 @@ export function buildPipelinePayload(
   }
   policy.llmFailurePolicy = defaults.llmFailurePolicy
   policy[boundsKey] = { ...bounds }
+  policy.cleanConfig = buildCleanConfigPayload(form, options, existingPolicy?.cleanConfig)
+  if (existingPolicy?.allowedModes?.length && !existingPolicy.allowedModes.includes(defaults.mode)) {
+    policy.allowedModes = Array.from(new Set([...existingPolicy.allowedModes, defaults.mode]))
+  }
 
   const payload: PipelineSaveBody = {
     name: String(form.name).trim(),
@@ -767,6 +1195,24 @@ const FIELD_ALIASES: Record<string, keyof PipelineForm> = {
   parent_size: 'defaultParentSize',
   allowed_modes: 'defaultMode',
   allowedmodes: 'defaultMode',
+  // 清洗策略绑定：canonical policy.clean_config 字段与常见别名
+  cleanstrategy: 'cleanStrategy',
+  clean_strategy: 'cleanStrategy',
+  cleanconfig: 'cleanStrategy',
+  clean_config: 'cleanStrategy',
+  strategy: 'cleanStrategy',
+  strategytype: 'cleanStrategy',
+  strategy_type: 'cleanStrategy',
+  cleanstrategyid: 'cleanStrategyId',
+  clean_strategy_id: 'cleanStrategyId',
+  strategyid: 'cleanStrategyId',
+  strategy_id: 'cleanStrategyId',
+  customrules: 'cleanCustomRules',
+  custom_rules: 'cleanCustomRules',
+  customrule: 'cleanCustomRules',
+  excludepatterns: 'cleanExcludePatterns',
+  exclude_patterns: 'cleanExcludePatterns',
+  excludepattern: 'cleanExcludePatterns',
 }
 
 export function mapPipelineErrorField(field: string): keyof PipelineForm | null {
@@ -774,7 +1220,18 @@ export function mapPipelineErrorField(field: string): keyof PipelineForm | null 
   if (!raw) return null
   const direct = FIELD_ALIASES[raw] ?? FIELD_ALIASES[raw.toLowerCase()]
   if (direct) return direct
+  // 先识别 clean_config 组合路径，避免 custom_rules.0.pattern 等末段丢失语义
+  if (/clean[_.]?config/i.test(raw)) {
+    if (/(strategy[_.]?id|clean[_.]?strategy[_.]?id)/i.test(raw)) return 'cleanStrategyId'
+    if (/(custom[_.]?rules?|exclude[_.]?patterns?)/i.test(raw)) {
+      return /exclude/i.test(raw) ? 'cleanExcludePatterns' : 'cleanCustomRules'
+    }
+    if (/strateg/i.test(raw)) return 'cleanStrategy'
+  }
   const last = raw.split(/[.[\]/]/).filter(Boolean).pop() ?? raw
+  if (last === 'pattern' || last === 'replacement' || last === 'is_regex' || last === 'isRegex') {
+    if (/rules?/i.test(raw)) return 'cleanCustomRules'
+  }
   return FIELD_ALIASES[last] ?? FIELD_ALIASES[last.toLowerCase()] ?? null
 }
 
@@ -957,6 +1414,7 @@ export interface PipelineAppliedConfig {
 
 export interface PipelineDecisionView {
   present: boolean
+  source: string
   fallback: boolean
   fallbackReason: string
   modelRouteKey: string
@@ -969,7 +1427,14 @@ export interface PipelineDecisionView {
   chunkSize: number | null
   overlap: number | null
   parentSize: number | null
+  /** 请求模式（LLM 建议/模板请求）；与实际 mode 不同表示发生模式回退 */
+  requestedMode: string
+  modeFallback: boolean
+  modeFallbackReason: string
   appliedConfig: PipelineAppliedConfig
+  /** 实际生效清洗配置（canonical policy.clean_config / decision.clean_config）；只保留白名单字段 */
+  cleanConfig: PipelineCleanConfig
+  cleanFallbackReason: string
   reason: string
   confidence: number | null
   adjustments: string[]
@@ -1115,7 +1580,7 @@ export function buildDecisionView(run: unknown): PipelineDecisionView {
     Boolean(pick(r, ['fallbackReason', 'fallback_reason']) ?? pick(r, ['decisionJson', 'decision_json']))
 
   const appliedConfig: PipelineAppliedConfig = {
-    mode: str(pick(cfgSource, ['mode']), '') || null,
+    mode: str(pick(cfgSource, ['mode']), '').toUpperCase() || null,
     separatorPreset: str(pick(cfgSource, ['separatorPreset', 'separator_preset']), '') || null,
     separator: pick(cfgSource, ['separator']) !== undefined ? str(pick(cfgSource, ['separator'])) : null,
     chunkSize: pick(cfgSource, ['chunkSize', 'chunk_size']) !== undefined ? num(pick(cfgSource, ['chunkSize', 'chunk_size']), 0) : null,
@@ -1123,10 +1588,95 @@ export function buildDecisionView(run: unknown): PipelineDecisionView {
     parentSize: pick(cfgSource, ['parentSize', 'parent_size']) !== undefined ? num(pick(cfgSource, ['parentSize', 'parent_size']), 0) : null,
   }
 
+  const requestedRaw = pick(base, ['requestedConfig', 'requested_config', 'requested', 'llmConfig', 'llm_config']) ??
+    pick(rawDecision, ['requestedConfig', 'requested_config', 'requested']) ??
+    pick(r, ['requestedConfig', 'requested_config'])
+  const requestedObj = asObj(requestedRaw)
+  const runtimeFallbackRaw =
+    pick(base, ['runtimeFallback', 'runtime_fallback']) ?? pick(r, ['runtimeFallback', 'runtime_fallback'])
+  const runtimeFallback = runtimeFallbackRaw === true || str(runtimeFallbackRaw).toLowerCase() === 'true'
+  const runtimeFallbackFromMode = str(
+    pick(base, ['runtimeFallbackFromMode', 'runtime_fallback_from_mode']) ??
+      pick(r, ['runtimeFallbackFromMode', 'runtime_fallback_from_mode']),
+  ).toUpperCase()
+  const runtimeFallbackReasonRaw = str(
+    pick(base, ['runtimeFallbackReason', 'runtime_fallback_reason']) ??
+      pick(r, ['runtimeFallbackReason', 'runtime_fallback_reason']),
+  )
+  const fallbackReason = str(
+    pick(base, ['fallbackReason', 'fallback_reason']) ?? pick(r, ['fallbackReason', 'fallback_reason']),
+  )
+  const requestedMode = (
+    str(
+      pick(requestedObj, ['mode', 'requestedMode', 'requested_mode']) ??
+        pick(base, ['requestedMode', 'requested_mode', 'llmMode', 'llm_mode']) ??
+        pick(r, ['requestedMode', 'requested_mode']),
+    ) ||
+    runtimeFallbackFromMode
+  ).toUpperCase()
+  const actualMode =
+    appliedConfig.mode ||
+    (runtimeFallback ? 'GENERAL' : '') ||
+    str(pick(base, ['mode'])).toUpperCase()
+  const explicitModeFallbackReason = str(
+    pick(base, ['modeFallbackReason', 'mode_fallback_reason']) ??
+      pick(r, ['modeFallbackReason', 'mode_fallback_reason']) ??
+      pick(applied, ['modeFallbackReason', 'mode_fallback_reason']),
+  )
+  const explicitModeFallbackFlag =
+    pick(base, ['modeFallback', 'mode_fallback']) === true ||
+    str(pick(base, ['modeFallback', 'mode_fallback'])).toLowerCase() === 'true' ||
+    pick(r, ['modeFallback', 'mode_fallback']) === true
+  const runtimeReasonCode =
+    runtimeFallbackReasonRaw ||
+    (fallbackReason.startsWith('runtime_fallback:') ? fallbackReason.slice('runtime_fallback:'.length) : '')
+  const mismatch = Boolean(requestedMode && actualMode && requestedMode !== actualMode)
+  const modeFallback = Boolean(
+    explicitModeFallbackReason ||
+      explicitModeFallbackFlag ||
+      runtimeFallback ||
+      (runtimeFallbackFromMode && runtimeFallbackFromMode !== actualMode) ||
+      mismatch ||
+      (fallback && requestedMode && requestedMode === actualMode && requestedMode !== 'PARENT_CHILD'),
+  )
+  const modeFallbackReason =
+    explicitModeFallbackReason ||
+    (runtimeFallback || runtimeFallbackFromMode
+      ? runtimeModeFallbackReason(
+          runtimeFallbackFromMode || requestedMode,
+          runtimeReasonCode,
+          actualMode || 'GENERAL',
+        )
+      : '') ||
+    (mismatch
+      ? runtimeModeFallbackReason(requestedMode, runtimeReasonCode, actualMode) ||
+        fallbackReason ||
+        defaultModeFallbackReason(requestedMode, actualMode)
+      : '')
+
+  const cleanSource = pick(applied, ['cleanConfig', 'clean_config', 'clean']) ??
+    pick(base, ['cleanConfig', 'clean_config', 'clean']) ??
+    pick(rawDecision, ['cleanConfig', 'clean_config']) ??
+    pick(r, ['cleanConfig', 'clean_config'])
+  const cleanConfig = normalizeCleanConfig(cleanSource ?? {}, undefined)
+  const cleanFallbackReason =
+    extractCleanFallbackWarning(applied) ||
+    extractCleanFallbackWarning(base) ||
+    extractCleanFallbackWarning(rawDecision) ||
+    extractCleanFallbackWarning(r) ||
+    extractCleanFallbackWarning(cleanSource)
+  const rawSource = str(
+    pick(base, ['source', 'decisionSource', 'decision_source']) ??
+      pick(rawDecision, ['source', 'decisionSource', 'decision_source']) ??
+      pick(r, ['source', 'decisionSource', 'decision_source']),
+  ).toUpperCase()
+  const source = rawSource || (fallback ? 'FALLBACK' : present ? 'LLM' : '')
+
   return {
     present,
+    source,
     fallback,
-    fallbackReason: str(pick(base, ['fallbackReason', 'fallback_reason']) ?? pick(r, ['fallbackReason', 'fallback_reason'])),
+    fallbackReason,
     modelRouteKey: str(
       pick(base, ['modelRouteKey', 'model_route_key', 'routeKey', 'route_key']) ??
         pick(r, ['modelRouteKey', 'model_route_key']),
@@ -1134,13 +1684,18 @@ export function buildDecisionView(run: unknown): PipelineDecisionView {
     modelName: str(pick(base, ['modelName', 'model_name', 'model', 'actualModel', 'actual_model'])),
     provider: str(pick(base, ['provider', 'providerName', 'provider_name'])),
     configId: configIdRaw !== undefined ? num(configIdRaw, 0) : null,
-    mode: str(base.mode),
+    mode: str(base.mode).toUpperCase(),
     separatorPreset: str(pick(base, ['separatorPreset', 'separator_preset'])),
     separator: pick(base, ['separator']) !== undefined ? str(pick(base, ['separator'])) : '',
     chunkSize: pick(base, ['chunkSize', 'chunk_size']) !== undefined ? num(pick(base, ['chunkSize', 'chunk_size']), 0) : null,
     overlap: pick(base, ['overlap']) !== undefined ? num(pick(base, ['overlap']), 0) : null,
     parentSize: pick(base, ['parentSize', 'parent_size']) !== undefined ? num(pick(base, ['parentSize', 'parent_size']), 0) : null,
+    requestedMode,
+    modeFallback,
+    modeFallbackReason,
     appliedConfig,
+    cleanConfig,
+    cleanFallbackReason,
     reason: str(pick(base, ['reason', 'rationale', 'explanation'])),
     confidence: confidenceRaw !== undefined ? num(confidenceRaw, 0) : null,
     adjustments,
@@ -1153,9 +1708,194 @@ export function buildDecisionView(run: unknown): PipelineDecisionView {
   }
 }
 
+const RUNTIME_MODE_FALLBACK_REASON_LABELS: Record<string, string> = {
+  no_headings_detected: '文档未检测到可用标题结构',
+  too_few_headings: '检测到的标题层级过少，无法稳定按标题切分',
+  no_qa_pairs_detected: '未检测到可用问答对',
+  qa_too_short: '问答内容过短或无法成对',
+  semantic_unavailable: '语义分段当前不可用（无可用语义实现）',
+  semantic_timeout: '语义分段调用超时',
+  semantic_call_failed: '语义分段调用失败',
+  semantic_invalid_output: '语义分段输出不合法',
+  semantic_too_short: '语义分段内容过短',
+}
+
+/** 将后端 runtime_fallback_reason 代码转为可读中文原因，并拼出实际回退目标。 */
+export function runtimeModeFallbackReason(
+  fromMode: unknown,
+  reasonCode: unknown,
+  toMode: unknown,
+): string {
+  const from = str(fromMode).toUpperCase()
+  const to = str(toMode).toUpperCase() || 'GENERAL'
+  const toLabel = modeLabel(to)
+  const code = str(reasonCode)
+  const detail = RUNTIME_MODE_FALLBACK_REASON_LABELS[code]
+  if (detail) {
+    return from
+      ? `${modeLabel(from)}（${from}）运行期回退：${detail}，改用${toLabel}（${to}）`
+      : `分段模式运行期回退：${detail}，改用${toLabel}（${to}）`
+  }
+  if (from && from !== to) return defaultModeFallbackReason(from, to)
+  return `分段模式运行期回退，实际采用${toLabel}（${to}）`
+}
+
+export function defaultModeFallbackReason(fromMode: unknown, toMode: unknown): string {
+  const from = str(fromMode).toUpperCase()
+  const to = str(toMode).toUpperCase() || 'GENERAL'
+  const toLabel = modeLabel(to)
+  if (from === 'HEADING' && to === 'GENERAL') return `文档未检测到可用标题结构，回退${toLabel}（${to}）`
+  if (from === 'SEMANTIC' && to === 'GENERAL') return `语义分段失败或不可用，回退${toLabel}（${to}）`
+  if (from === 'QA' && to === 'GENERAL') return `未检测到可用问答对，回退${toLabel}（${to}）`
+  return `${modeLabel(from)}不可用，回退${toLabel}（${to}）`
+}
+
+function extractCleanFallbackWarning(raw: unknown): string {
+  const r = asObj(raw)
+  const fallbackMeta = asObj(
+    pick(r, ['cleanConfigFallback', 'clean_config_fallback', 'cleanFallbackMeta', 'clean_fallback_meta']),
+  )
+  if (Object.keys(fallbackMeta).length) {
+    const metaReason = str(
+      pick(fallbackMeta, ['runtimeFallbackReason', 'runtime_fallback_reason', 'reason']),
+    )
+    const fromId = pick(fallbackMeta, ['runtimeFallbackFromStrategyId', 'runtime_fallback_from_strategy_id', 'strategyId', 'strategy_id'])
+    const metaFlag = pick(fallbackMeta, ['runtimeFallback', 'runtime_fallback', 'fallback'])
+    if (metaFlag === true || str(metaFlag).toLowerCase() === 'true' || metaReason) {
+      if (metaReason === 'strategy_disabled') {
+        return `绑定策略${fromId !== undefined && fromId !== null ? `（ID ${fromId}）` : ''}已停用，运行时回退 STANDARD 标准清洗`
+      }
+      if (metaReason === 'strategy_not_found') {
+        return `绑定策略${fromId !== undefined && fromId !== null ? `（ID ${fromId}）` : ''}已不存在，运行时回退 STANDARD 标准清洗`
+      }
+      if (metaReason === 'strategy_unresolvable') {
+        return '绑定策略无法解析，运行时回退 STANDARD 标准清洗'
+      }
+      return PIPELINE_CLEAN_FALLBACK_HINT
+    }
+  }
+  const direct = pick(r, [
+    'cleanFallbackReason', 'clean_fallback_reason', 'cleanFallbackWarning', 'clean_fallback_warning',
+    'cleanFallback', 'clean_fallback', 'strategyFallbackReason', 'strategy_fallback_reason',
+  ])
+  if (typeof direct === 'string' && direct.trim()) return direct.trim()
+  const cfg = asObj(pick(r, ['cleanConfig', 'clean_config']))
+  const nested = pick(cfg, [
+    'fallbackReason', 'fallback_reason', 'fallbackWarning', 'fallback_warning',
+    'warning', 'fallback',
+  ])
+  if (typeof nested === 'string' && nested.trim()) return nested.trim()
+  if (nested === true) return PIPELINE_CLEAN_FALLBACK_HINT
+  const warnings = pick(cfg, ['warnings']) ?? pick(r, ['warnings'])
+  if (Array.isArray(warnings)) {
+    const hit = warnings.map((w) => str(w)).find((w) => /清洗|策略|clean|STANDARD/i.test(w))
+    if (hit) return hit
+  }
+  const fb = str(pick(r, ['fallbackReason', 'fallback_reason', 'fallbackWarning', 'fallback_warning']))
+  if (fb && /清洗|策略|clean|STANDARD/i.test(fb)) return fb
+  return ''
+}
+
+/** 模板/运行通用清洗配置展示视图（白名单：不包含原始 steps 内容/LLM 输出）。 */
+export function buildCleanView(input: unknown, library: PipelineCleanLibraryItem[] = []): PipelineCleanView {
+  const src = asObj(input)
+  const wrapped =
+    pick(src, ['cleanConfig', 'clean_config']) !== undefined ||
+    pick(src, ['strategy', 'cleanStrategy', 'clean_strategy']) !== undefined
+  const rawClean = wrapped ? pick(src, ['cleanConfig', 'clean_config']) ?? src : undefined
+  const present = rawClean !== undefined && rawClean !== null
+  const cfg = normalizeCleanConfig(rawClean ?? {})
+  const hit = cfg.strategyId !== null
+    ? library.find((item) => item.id === cfg.strategyId)
+    : cfg.strategyName
+      ? library.find((item) => item.name === cfg.strategyName)
+      : undefined
+  const strategyName = cfg.strategyName || hit?.name || ''
+  const stepSummary = cfg.stepSummary || hit?.stepSummary || ''
+  let fallbackWarning = extractCleanFallbackWarning(src) || extractCleanFallbackWarning(rawClean)
+  if (!fallbackWarning && cfg.strategy === 'STRATEGY') {
+    if (hit && hit.status !== 'ACTIVE') {
+      fallbackWarning = `绑定策略「${hit.name}」已${hit.status === 'DISABLED' ? '停用' : '不可用'}，运行时回退 STANDARD 标准清洗`
+    } else if (!hit && cfg.strategyId !== null && library.length) {
+      fallbackWarning = '绑定策略已不存在或不可用，运行时回退 STANDARD 标准清洗'
+    }
+  }
+  const strategyLabel = PIPELINE_CLEAN_LABELS[cfg.strategy] ?? cfg.strategy
+  let displayText: string
+  if (cfg.strategy === 'STRATEGY') {
+    displayText = `策略库：${strategyName || '未记录名称'}${stepSummary ? `（${stepSummary}）` : ''}`
+  } else if (cfg.strategy === 'CUSTOM') {
+    displayText = `自定义规则（替换 ${cfg.customRules.length} 条 · 排除行 ${cfg.excludePatterns.length} 条）`
+  } else {
+    displayText = strategyLabel
+  }
+  if (!present) displayText = `${strategyLabel}（历史记录未单独记录，按默认口径）`
+  return {
+    present,
+    strategy: cfg.strategy,
+    strategyLabel,
+    strategyId: cfg.strategyId,
+    strategyName,
+    stepSummary,
+    customRulesCount: cfg.customRules.length,
+    excludePatternsCount: cfg.excludePatterns.length,
+    displayText,
+    fallbackWarning,
+    isFallback: Boolean(fallbackWarning),
+  }
+}
+
+/** 从运行/决策记录中读取实际生效清洗策略并生成展示视图。 */
+export function buildRunCleanView(run: unknown, library: PipelineCleanLibraryItem[] = []): PipelineCleanView {
+  const r = asObj(run)
+  const rawDecision = parseMaybeJson(pick(r, ['decision', 'decisionJson', 'decision_json']))
+  const inner = asObj(pick(rawDecision, ['decision', 'plan', 'llm', 'result']))
+  const base = Object.keys(inner).length ? { ...rawDecision, ...inner } : rawDecision
+  const applied = asObj(
+    pick(base, ['appliedConfig', 'applied_config', 'applied', 'effectiveConfig', 'effective_config', 'finalConfig', 'final_config']) ??
+      pick(rawDecision, ['appliedConfig', 'applied_config']) ??
+      pick(r, ['appliedConfig', 'applied_config']),
+  )
+  let cleanRaw = pick(applied, ['cleanConfig', 'clean_config', 'clean']) ??
+    pick(base, ['cleanConfig', 'clean_config', 'clean']) ??
+    pick(rawDecision, ['cleanConfig', 'clean_config']) ??
+    pick(r, ['cleanConfig', 'clean_config', 'clean'])
+  if (cleanRaw === undefined && pick(r, ['cleanStrategy', 'clean_strategy', 'strategy']) !== undefined) {
+    cleanRaw = {
+      strategy: pick(r, ['cleanStrategy', 'clean_strategy', 'strategy']),
+      strategyId: pick(r, ['cleanStrategyId', 'clean_strategy_id', 'strategyId', 'strategy_id']),
+      strategyName: pick(r, ['cleanStrategyName', 'clean_strategy_name', 'strategyName', 'strategy_name']),
+      stepSummary: pick(r, ['cleanStepSummary', 'clean_step_summary', 'stepSummary', 'step_summary']),
+      customRules: pick(r, ['customRules', 'custom_rules']),
+      excludePatterns: pick(r, ['excludePatterns', 'exclude_patterns']),
+    }
+  }
+  const fallbackReason =
+    extractCleanFallbackWarning(r) ||
+    extractCleanFallbackWarning(applied) ||
+    extractCleanFallbackWarning(base) ||
+    extractCleanFallbackWarning(rawDecision) ||
+    extractCleanFallbackWarning(cleanRaw)
+  return buildCleanView(
+    { cleanConfig: cleanRaw, fallbackReason, present: cleanRaw !== undefined && cleanRaw !== null },
+    library,
+  )
+}
+
 export function modeLabel(value: unknown): string {
-  const raw = str(value)
-  return PIPELINE_MODE_LABELS[raw] ?? raw ?? '—'
+  const raw = str(value).toUpperCase()
+  return PIPELINE_MODE_LABELS[raw] ?? (str(value) || '—')
+}
+
+export function modeDescription(value: unknown, options?: PipelineOptions): string {
+  const raw = str(value).toUpperCase()
+  const hit = options?.modes.find((m) => m.value === raw)
+  return hit?.description || DEFAULT_PIPELINE_MODES.find((m) => m.value === raw)?.description || ''
+}
+
+export function cleanStrategyLabel(value: unknown): string {
+  const raw = str(value).toUpperCase()
+  return PIPELINE_CLEAN_LABELS[raw] ?? (str(value) || '—')
 }
 
 export function stageLabel(value: unknown): string {

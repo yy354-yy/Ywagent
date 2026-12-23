@@ -2,17 +2,25 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, existsSync } from 'node:fs'
 import {
+  buildCleanConfigPayload,
+  buildCleanView,
   buildDecisionView,
   buildPipelinePayload,
+  buildRunCleanView,
+  cleanStrategyLabel,
   decisionIsFallback,
+  defaultModeFallbackReason,
   DEFAULT_FAILURE_POLICIES,
   extractPipelinePolicy,
   formatDuration,
   hydratePipelineForm,
   isRunActive,
   mapPipelineErrorField,
+  modeDescription,
   modeLabel,
   modelRouteSelectOptions,
+  normalizeCleanConfig,
+  normalizeCleanStrategyLibrary,
   normalizePipelineList,
   normalizePipelineOptions,
   normalizePipelinePolicy,
@@ -725,6 +733,461 @@ test('list/upload: 列表与上传返回兼容数组、分页与嵌套对象', (
   assert.equal(empty.docId, null)
 })
 
+test('phase2 options：清洗策略库/内置策略选项与 HEADING/SEMANTIC/QA 模式适配', () => {
+  const options = normalizePipelineOptions({
+    modes: [
+      { value: 'GENERAL', label: '通用分段' },
+      { value: 'PARENT_CHILD', label: '父子分段' },
+      { value: 'HEADING', label: '按标题' },
+      { value: 'SEMANTIC', label: '按语义', description: '按语义相关性切分' },
+      { value: 'QA', label: '按问答' },
+    ],
+    allowed_modes: ['PARENT_CHILD', 'GENERAL', 'HEADING', 'SEMANTIC', 'QA'],
+    defaults: {
+      mode: 'PARENT_CHILD',
+      separator_preset: 'PARAGRAPH',
+      separator: '\n\n',
+      chunk_size: 128,
+      overlap: 0,
+      parent_size: 512,
+      default_clean_strategy: 'STANDARD',
+    },
+    clean_strategies: [
+      { id: 7, name: '合同清洗', step_summary: '基础归一化 → 排除页眉', status: 'ACTIVE', revision: 3 },
+      { clean_strategy_id: 8, name: '旧策略', step_summary: 'HTML/Markdown 清理', status: 'DISABLED', revision: 1 },
+    ],
+  })
+  assert.equal(options.defaults.mode, 'PARENT_CHILD')
+  assert.equal(options.defaults.separator, '\n\n')
+  assert.equal(options.defaults.chunkSize, 128)
+  assert.equal(options.defaults.overlap, 0)
+  assert.equal(options.defaults.parentSize, 512)
+  assert.equal(options.defaults.cleanStrategy, 'STANDARD')
+  assert.deepEqual(options.modes.map((m) => m.value), ['GENERAL', 'PARENT_CHILD', 'HEADING', 'SEMANTIC', 'QA'])
+  assert.equal(options.allowedModes.length, 5)
+  assert.equal(modeLabel('HEADING'), '按标题')
+  assert.equal(modeLabel('semantic'), '按语义')
+  assert.equal(modeLabel('QA'), '按问答')
+  assert.ok(modeDescription('SEMANTIC', options).includes('语义'))
+  assert.ok(modeDescription('QA', options).length > 0)
+  assert.equal(cleanStrategyLabel('STRATEGY'), '自定义策略库')
+  assert.equal(options.cleanLibrary.length, 2)
+  assert.deepEqual(options.cleanLibrary[0], {
+    id: 7,
+    name: '合同清洗',
+    description: '',
+    stepSummary: '基础归一化 → 排除页眉',
+    status: 'ACTIVE',
+    revision: 3,
+  })
+  assert.equal(options.cleanLibrary[1].id, 8)
+  assert.equal(options.cleanLibrary[1].status, 'DISABLED')
+  // 内置五种清洗策略选项始终可用（后端 clean_options 仅返回四种内置时补 STRATEGY）
+  assert.deepEqual(options.cleanStrategyOptions.map((o) => o.value), ['NONE', 'BASIC', 'STANDARD', 'CUSTOM', 'STRATEGY'])
+
+  // 兼容：options 里 cleanStrategies 仍是旧内置 {value,label,desc} 列表；策略库可回退 /clean-strategies 响应
+  const compat = normalizePipelineOptions({
+    cleanStrategies: [
+      { value: 'NONE', label: '不清洗', desc: '原文入库' },
+      { value: 'STANDARD', label: '标准清洗（推荐）', desc: '标准' },
+    ],
+  })
+  assert.deepEqual(compat.cleanStrategyOptions.map((o) => o.value), ['NONE', 'STANDARD', 'BASIC', 'CUSTOM', 'STRATEGY'])
+  assert.equal(compat.cleanLibrary.length, 0)
+  const fromEndpoint = normalizeCleanStrategyLibrary({
+    items: [
+      { clean_strategy_id: 7, name: '合同清洗', step_summary: '基础归一化 → 排除页眉', status: 'ACTIVE', revision: 2 },
+    ],
+  })
+  assert.equal(fromEndpoint[0].stepSummary, '基础归一化 → 排除页眉')
+
+  // 未返回 modes 时本地兜底包含新候选模式，但默认参数保持不变
+  const local = normalizePipelineOptions(null)
+  assert.ok(local.modes.some((m) => m.value === 'HEADING'))
+  assert.ok(local.modes.some((m) => m.value === 'SEMANTIC'))
+  assert.ok(local.modes.some((m) => m.value === 'QA'))
+  assert.equal(local.defaults.mode, 'PARENT_CHILD')
+  assert.equal(local.defaults.parentSize, 512)
+
+  // 后端当前 options 形态：clean_strategies 为 {builtin, strategies, default}，defaults 带 clean_strategy/clean_config
+  const backend = normalizePipelineOptions({
+    clean_strategies: {
+      builtin: [
+        { value: 'NONE', label: '不清洗', description: '保留解析原文' },
+        { value: 'BASIC', label: '基础清洗', description: '去噪' },
+        { value: 'STANDARD', label: '标准清洗', description: '推荐默认' },
+        { value: 'CUSTOM', label: '自定义规则', description: '自主规则' },
+      ],
+      strategies: [
+        {
+          id: 7,
+          strategy_id: 7,
+          clean_strategy_id: 7,
+          value: 'STRATEGY',
+          name: '合同清洗',
+          label: '合同清洗',
+          description: '合同',
+          step_summary: '基础归一化 → 排除页眉',
+          revision: 3,
+          llm_failure_policy: 'FALLBACK',
+        },
+      ],
+      default: { strategy: 'STANDARD' },
+    },
+    clean_config: { strategy: 'STANDARD' },
+    defaults: {
+      mode: 'PARENT_CHILD',
+      clean_config: { strategy: 'STANDARD' },
+      clean_strategy: 'STANDARD',
+    },
+    clean_strategy_options: [
+      { value: 'NONE', label: '不清洗（后端）', description: '保留解析原文' },
+    ],
+  })
+  assert.equal(backend.defaults.cleanStrategy, 'STANDARD')
+  assert.equal(backend.cleanLibrary.length, 1)
+  assert.equal(backend.cleanLibrary[0].id, 7)
+  assert.equal(backend.cleanLibrary[0].name, '合同清洗')
+  assert.equal(backend.cleanLibrary[0].stepSummary, '基础归一化 → 排除页眉')
+  assert.equal(backend.cleanLibrary[0].status, 'ACTIVE')
+  assert.equal(backend.cleanLibrary[0].revision, 3)
+  assert.equal(backend.cleanStrategyOptions.find((o) => o.value === 'NONE')?.label, '不清洗（后端）')
+  assert.equal(backend.cleanStrategyOptions.find((o) => o.value === 'STRATEGY')?.label, '自定义策略库')
+})
+
+test('phase2 clean_config：hydrate/validate/payload/0422 字段映射（内置、CUSTOM、STRATEGY 与禁用回退）', () => {
+  const baseOptions = normalizePipelineOptions({
+    modes: [
+      { value: 'GENERAL', label: '通用分段' },
+      { value: 'PARENT_CHILD', label: '父子分段' },
+      { value: 'HEADING', label: '按标题' },
+      { value: 'SEMANTIC', label: '按语义' },
+      { value: 'QA', label: '按问答' },
+    ],
+    clean_strategies: [
+      { id: 7, name: '合同清洗', step_summary: '基础归一化 → 排除页眉', status: 'ACTIVE', revision: 3 },
+      { id: 8, name: '旧策略', step_summary: 'HTML/Markdown 清理', status: 'DISABLED', revision: 1 },
+    ],
+  })
+  const formWith = (patch = {}) => ({ ...hydratePipelineForm(null, baseOptions), name: '清洗模板', ...patch })
+
+  // 默认新模板绑定 STANDARD
+  const empty = hydratePipelineForm(null, baseOptions)
+  assert.equal(empty.cleanStrategy, 'STANDARD')
+  assert.equal(empty.cleanStrategyId, null)
+  assert.deepEqual(empty.cleanCustomRules, [])
+  assert.equal(empty.cleanExcludePatterns, '')
+  assert.equal(validatePipelineForm(formWith(), baseOptions).cleanStrategy, undefined)
+
+  // canonical policy.clean_config（camel/snake）读取与 payload 回写
+  const existing = {
+    pipelineId: 9,
+    name: '合同模板',
+    revision: 4,
+    policy: {
+      allowedModes: ['PARENT_CHILD', 'GENERAL'],
+      defaults: { mode: 'HEADING', separatorPreset: 'PARAGRAPH', separator: '\n\n', chunkSize: 128, overlap: 0, parentSize: 512 },
+      bounds: { chunkSizeMin: 32, chunkSizeMax: 4096, overlapMaxRatio: 0.5, parentSizeMin: 32, parentSizeMax: 32768, separatorMaxLength: 8 },
+      llmFailurePolicy: 'FALLBACK',
+      cleanConfig: {
+        strategy: 'STRATEGY',
+        strategyId: 7,
+        strategyName: '合同清洗',
+        stepSummary: '基础归一化 → 排除页眉',
+        steps: [{ type: 'NORMALIZE' }, { type: 'EXCLUDE_LINES' }],
+        llmFailurePolicy: 'FALLBACK',
+      },
+    },
+  }
+  const policy = normalizePipelinePolicy(extractPipelinePolicy(existing), baseOptions)
+  assert.equal(policy.cleanConfig.strategy, 'STRATEGY')
+  assert.equal(policy.cleanConfig.strategyId, 7)
+  assert.equal(policy.cleanConfig.strategyName, '合同清洗')
+  assert.equal(policy.cleanConfig.stepSummary, '基础归一化 → 排除页眉')
+  const strategyForm = hydratePipelineForm(existing, baseOptions)
+  assert.equal(strategyForm.cleanStrategy, 'STRATEGY')
+  assert.equal(strategyForm.cleanStrategyId, 7)
+  assert.equal(strategyForm.defaultMode, 'HEADING')
+  assert.deepEqual(validatePipelineForm(strategyForm, baseOptions), {})
+  const strategyPayload = buildPipelinePayload(strategyForm, baseOptions, policy, 4)
+  // 与后端 normalize_pipeline_clean_config 严格对齐：STRATEGY 只携带 strategy + strategyId
+  assert.deepEqual(strategyPayload.policy.cleanConfig, { strategy: 'STRATEGY', strategyId: 7 })
+  // 选中新 mode 且旧 allowedModes 不含该 mode 时补充，避免后端 allowed_modes 0422
+  assert.ok(strategyPayload.policy.allowedModes.includes('HEADING'))
+  assert.ok(strategyPayload.policy.allowedModes.includes('PARENT_CHILD'))
+
+  // 后端扁平 snake clean_config 亦可读取
+  const flatPolicy = normalizePipelinePolicy(
+    {
+      defaults: { mode: 'GENERAL', separatorPreset: 'PARAGRAPH', separator: '\n\n', chunkSize: 128, overlap: 0, parentSize: 512 },
+      llmFailurePolicy: 'FALLBACK',
+      clean_config: { strategy: 'CUSTOM', custom_rules: [{ pattern: '\\s+', replacement: ' ', is_regex: true }], exclude_patterns: ['^目录$'] },
+    },
+    baseOptions,
+  )
+  assert.equal(flatPolicy.cleanConfig.strategy, 'CUSTOM')
+  assert.equal(flatPolicy.cleanConfig.customRules[0].pattern, '\\s+')
+  assert.equal(flatPolicy.cleanConfig.customRules[0].isRegex, true)
+  assert.deepEqual(flatPolicy.cleanConfig.excludePatterns, ['^目录$'])
+
+  // STRATEGY 校验：未选/不存在/已停用均字段级报错
+  assert.ok(validatePipelineForm(formWith({ cleanStrategy: 'STRATEGY', cleanStrategyId: null }), baseOptions).cleanStrategyId)
+  assert.ok(validatePipelineForm(formWith({ cleanStrategy: 'STRATEGY', cleanStrategyId: 999 }), baseOptions).cleanStrategyId)
+  const disabledErr = validatePipelineForm(formWith({ cleanStrategy: 'STRATEGY', cleanStrategyId: 8 }), baseOptions).cleanStrategyId
+  assert.ok(disabledErr && disabledErr.includes('已停用'))
+  assert.ok(validatePipelineForm(formWith({ cleanStrategy: 'MAGIC' }), baseOptions).cleanStrategy)
+
+  // CUSTOM：规则与排除行序列化、非法正则字段级报错
+  const customForm = formWith({
+    cleanStrategy: 'CUSTOM',
+    cleanCustomRules: [
+      { pattern: '\\s+', replacement: ' ', isRegex: true },
+      { pattern: '广告', replacement: '', isRegex: false },
+      { pattern: '   ', replacement: '', isRegex: true },
+    ],
+    cleanExcludePatterns: '^目录$, ^附录',
+  })
+  assert.deepEqual(validatePipelineForm(customForm, baseOptions), {})
+  const customPayload = buildPipelinePayload(customForm, baseOptions, null)
+  assert.deepEqual(customPayload.policy.cleanConfig, {
+    strategy: 'CUSTOM',
+    customRules: [
+      { pattern: '\\s+', replacement: ' ', isRegex: true },
+      { pattern: '广告', replacement: '', isRegex: false },
+    ],
+    excludePatterns: ['^目录$', '^附录'],
+  })
+  // NONE/BASIC/STANDARD 只发 strategy（携带其它字段会被后端 0422 拒绝）
+  assert.deepEqual(buildPipelinePayload(formWith({ cleanStrategy: 'STANDARD' }), baseOptions, null).policy.cleanConfig, {
+    strategy: 'STANDARD',
+  })
+  assert.deepEqual(buildPipelinePayload(formWith({ cleanStrategy: 'NONE' }), baseOptions, null).policy.cleanConfig, {
+    strategy: 'NONE',
+  })
+  // 自定义规则/排除行与后端一致的边界校验
+  assert.ok(
+    validatePipelineForm(
+      formWith({
+        cleanStrategy: 'CUSTOM',
+        cleanCustomRules: [{ pattern: 'a'.repeat(513), replacement: '' }],
+      }),
+      baseOptions,
+    ).cleanCustomRules,
+  )
+  assert.ok(
+    validatePipelineForm(
+      formWith({
+        cleanStrategy: 'CUSTOM',
+        cleanCustomRules: [{ pattern: 'a', replacement: 'b'.repeat(513) }],
+      }),
+      baseOptions,
+    ).cleanCustomRules,
+  )
+  assert.ok(
+    validatePipelineForm(
+      formWith({
+        cleanStrategy: 'CUSTOM',
+        cleanExcludePatterns: Array.from({ length: 101 }, (_, i) => `行${i}`).join(','),
+      }),
+      baseOptions,
+    ).cleanExcludePatterns,
+  )
+  assert.ok(
+    validatePipelineForm(formWith({ cleanStrategy: 'CUSTOM', cleanCustomRules: [{ pattern: '[', replacement: '' }] }), baseOptions).cleanCustomRules,
+  )
+  assert.ok(
+    validatePipelineForm(formWith({ cleanStrategy: 'CUSTOM', cleanExcludePatterns: '[' }), baseOptions).cleanExcludePatterns,
+  )
+
+  // 0422 canonical 路径映射到字段
+  assert.equal(mapPipelineErrorField('policy.clean_config.strategy'), 'cleanStrategy')
+  assert.equal(mapPipelineErrorField('policy.clean_config.strategy_id'), 'cleanStrategyId')
+  assert.equal(mapPipelineErrorField('policy.clean_config.custom_rules.0.pattern'), 'cleanCustomRules')
+  assert.equal(mapPipelineErrorField('policy.clean_config.exclude_patterns.0'), 'cleanExcludePatterns')
+  assert.equal(mapPipelineErrorField('cleanConfig.strategy'), 'cleanStrategy')
+  const parsed = parseValidationDetails({
+    errors: [
+      { field: 'policy.clean_config.strategy', reason: '不支持的清洗策略' },
+      { field: 'policy.clean_config.strategy_id', reason: '策略不存在' },
+    ],
+  })
+  assert.equal(parsed.fields.cleanStrategy, '不支持的清洗策略')
+  assert.equal(parsed.fields.cleanStrategyId, '策略不存在')
+  // 直接构造 canonical clean config 归一化
+  assert.equal(normalizeCleanConfig({ strategy: 'STRATEGY', strategy_id: 7 }).strategyId, 7)
+  const existingClean = policy.cleanConfig
+  assert.equal(buildCleanConfigPayload(customForm, baseOptions, existingClean).strategy, 'CUSTOM')
+})
+
+test('phase2 run/decision：实际 mode 标签、模式回退原因、清洗策略名称/步骤与回退警告', () => {
+  const library = normalizeCleanStrategyLibrary([
+    { id: 7, name: '合同清洗', step_summary: '基础归一化 → 排除页眉', status: 'ACTIVE', revision: 3 },
+    { id: 8, name: '旧策略', step_summary: 'HTML/Markdown 清理', status: 'DISABLED', revision: 1 },
+  ])
+
+  // HEADING 无标题 → GENERAL 运行时回退
+  const headingRun = {
+    runId: 21,
+    status: 'FALLBACK',
+    decision: {
+      fallback: false,
+      requested_config: { mode: 'HEADING' },
+      applied_config: { mode: 'GENERAL', separator_preset: 'PARAGRAPH', separator: '\n\n', chunk_size: 128, overlap: 0, parent_size: 512 },
+      clean_config: { strategy: 'STRATEGY', strategy_id: 7, strategy_name: '合同清洗', step_summary: '基础归一化 → 排除页眉' },
+      evidence: { doc_type: 'MD', section_count: 3, raw_output: 'SECRET_RAW', summary: 'SECRET_BODY' },
+    },
+  }
+  const headingView = buildDecisionView(headingRun)
+  assert.equal(headingView.appliedConfig.mode, 'GENERAL')
+  assert.equal(headingView.requestedMode, 'HEADING')
+  assert.equal(headingView.modeFallback, true)
+  assert.ok(headingView.modeFallbackReason.includes('标题') || headingView.modeFallbackReason.includes('HEADING'))
+  assert.equal(headingView.cleanConfig.strategy, 'STRATEGY')
+  assert.equal(headingView.cleanConfig.strategyId, 7)
+  assert.equal(headingView.cleanConfig.strategyName, '合同清洗')
+  assert.equal(JSON.stringify(headingView).includes('SECRET'), false)
+
+  // SEMANTIC 失败 / QA 无问答 回退 GENERAL（derived 原因）
+  const semanticView = buildDecisionView({
+    status: 'SUCCEEDED',
+    decision: { requested_config: { mode: 'SEMANTIC' }, applied_config: { mode: 'GENERAL', chunk_size: 128 } },
+  })
+  assert.equal(semanticView.modeFallback, true)
+  assert.ok(semanticView.modeFallbackReason.includes('语义'))
+  const qaView = buildDecisionView({
+    status: 'SUCCEEDED',
+    decision: { requested_config: { mode: 'QA' }, applied_config: { mode: 'GENERAL', chunk_size: 128 } },
+  })
+  assert.equal(qaView.modeFallback, true)
+  assert.ok(qaView.modeFallbackReason.includes('问答'))
+  assert.ok(defaultModeFallbackReason('HEADING', 'GENERAL').includes('标题'))
+  assert.ok(defaultModeFallbackReason('SEMANTIC', 'GENERAL').includes('语义'))
+  assert.ok(defaultModeFallbackReason('QA', 'GENERAL').includes('问答'))
+  // 后端 Runtime Fallback 投影形态：requested_config 被清空，但保留 runtime_fallback_* 与 requested_mode
+  const runtimeHeading = buildDecisionView({
+    status: 'FALLBACK',
+    decision: {
+      source: 'FALLBACK',
+      fallback: true,
+      fallback_reason: 'runtime_fallback:no_headings_detected',
+      applied_config: { mode: 'GENERAL', chunk_size: 128, separator_preset: 'PARAGRAPH', separator: '\n\n', overlap: 0, parent_size: 512 },
+      requested_config: null,
+      requested_mode: null,
+      runtime_fallback: true,
+      runtime_fallback_reason: 'no_headings_detected',
+      runtime_fallback_from_mode: 'HEADING',
+      clean_config: { strategy: 'STRATEGY', strategy_id: 7, strategy_name: '合同清洗', steps: [{ type: 'NORMALIZE' }] },
+    },
+  })
+  assert.equal(runtimeHeading.modeFallback, true)
+  assert.equal(runtimeHeading.requestedMode, 'HEADING')
+  assert.equal(runtimeHeading.appliedConfig.mode, 'GENERAL')
+  assert.ok(runtimeHeading.modeFallbackReason.includes('标题'))
+  assert.ok(runtimeHeading.modeFallbackReason.includes('GENERAL'))
+  assert.equal(runtimeHeading.cleanConfig.strategyId, 7)
+  assert.equal(runtimeHeading.cleanConfig.strategyName, '合同清洗')
+  const runtimeSemantic = buildDecisionView({
+    status: 'FALLBACK',
+    decision: {
+      fallback: true,
+      applied_config: { mode: 'GENERAL' },
+      runtime_fallback: true,
+      runtime_fallback_reason: 'semantic_unavailable',
+      runtime_fallback_from_mode: 'SEMANTIC',
+    },
+  })
+  assert.ok(runtimeSemantic.modeFallbackReason.includes('语义'))
+  assert.ok(runtimeSemantic.modeFallbackReason.includes('不可用'))
+  const runtimeQa = buildDecisionView({
+    status: 'FALLBACK',
+    decision: {
+      fallback: true,
+      applied_config: { mode: 'GENERAL' },
+      runtime_fallback: true,
+      runtime_fallback_reason: 'no_qa_pairs_detected',
+      runtime_fallback_from_mode: 'QA',
+    },
+  })
+  assert.ok(runtimeQa.modeFallbackReason.includes('问答'))
+
+  // 清洗回退审计 meta（clean_config_fallback）映射为可读告警
+  const metaFallbackView = buildRunCleanView(
+    {
+      runId: 26,
+      status: 'SUCCEEDED',
+      clean_config: { strategy: 'STANDARD' },
+      clean_config_fallback: {
+        runtime_fallback: true,
+        runtime_fallback_reason: 'strategy_disabled',
+        runtime_fallback_from_strategy_id: 8,
+        applied_strategy: 'STANDARD',
+      },
+    },
+    library,
+  )
+  assert.equal(metaFallbackView.isFallback, true)
+  assert.ok(metaFallbackView.fallbackWarning.includes('停用'))
+  assert.ok(metaFallbackView.fallbackWarning.includes('STANDARD'))
+
+  // 非回退：HEADING 实际生效
+  const headingOk = buildDecisionView({
+    status: 'SUCCEEDED',
+    decision: { requested_config: { mode: 'HEADING' }, applied_config: { mode: 'HEADING', chunk_size: 128 } },
+  })
+  assert.equal(headingOk.modeFallback, false)
+  assert.equal(headingOk.appliedConfig.mode, 'HEADING')
+  assert.equal(modeLabel(headingOk.appliedConfig.mode), '按标题')
+
+  // 运行实际清洗策略：策略库名称 + 步骤摘要
+  const cleanView = buildRunCleanView(headingRun, library)
+  assert.equal(cleanView.present, true)
+  assert.equal(cleanView.strategy, 'STRATEGY')
+  assert.equal(cleanView.strategyName, '合同清洗')
+  assert.equal(cleanView.stepSummary, '基础归一化 → 排除页眉')
+  assert.ok(cleanView.displayText.includes('策略库：合同清洗'))
+  assert.ok(cleanView.displayText.includes('基础归一化 → 排除页眉'))
+  assert.equal(cleanView.isFallback, false)
+
+  // 绑定策略已禁用 → 回退警告（即使后端未给出显式告警）
+  const disabledRun = {
+    runId: 22,
+    status: 'SUCCEEDED',
+    clean_config: { strategy: 'STRATEGY', strategy_id: 8, strategy_name: '旧策略' },
+  }
+  const disabledView = buildRunCleanView(disabledRun, library)
+  assert.equal(disabledView.isFallback, true)
+  assert.ok(disabledView.fallbackWarning.includes('停用'))
+  assert.ok(disabledView.fallbackWarning.includes('STANDARD'))
+
+  // 后端显式回退告警（canonical snake）
+  const fallbackRun = {
+    runId: 23,
+    status: 'FALLBACK',
+    clean_fallback_reason: '绑定策略已停用，运行回退 STANDARD 标准清洗',
+    clean_config: { strategy: 'STANDARD' },
+  }
+  const fallbackView = buildRunCleanView(fallbackRun, library)
+  assert.equal(fallbackView.isFallback, true)
+  assert.ok(fallbackView.fallbackWarning.includes('STANDARD'))
+  assert.equal(fallbackView.strategy, 'STANDARD')
+
+  // CUSTOM 展示规则数量；无清洗记录按默认口径并标记 present=false
+  const customView = buildRunCleanView(
+    { runId: 24, clean_config: { strategy: 'CUSTOM', custom_rules: [{ pattern: 'a', replacement: '' }], exclude_patterns: ['^目录$'] } },
+    library,
+  )
+  assert.ok(customView.displayText.includes('自定义规则'))
+  assert.ok(customView.displayText.includes('替换 1 条'))
+  assert.ok(customView.displayText.includes('排除行 1 条'))
+  const legacyView = buildRunCleanView({ runId: 25, status: 'SUCCEEDED' }, library)
+  assert.equal(legacyView.present, false)
+  assert.ok(legacyView.displayText.includes('历史记录未单独记录'))
+  // 模板清洗展示复用 buildCleanView
+  const templateView = buildCleanView({ strategy: 'STRATEGY', strategyId: 8, strategyName: '旧策略' }, library)
+  assert.equal(templateView.isFallback, true)
+  assert.ok(templateView.displayText.includes('策略库：旧策略'))
+})
+
 test('静态检查：入口路由/导航/权限、上传 pipeline_id、2 秒轮询、模板抽屉与旧页面保持', () => {
   const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 
@@ -820,4 +1283,25 @@ test('静态检查：入口路由/导航/权限、上传 pipeline_id、2 秒轮�
   const knowledgeView = read('../src/views/KnowledgeView.vue')
   assert.ok(knowledgeView.includes('uploadKnowledgeDocument'))
   assert.ok(knowledgeView.includes('previewKnowledgeUpload'))
+
+  // phase2：清洗策略绑定 / 策略库 / 新模式 / 回退展示在页面与抽屉中可用
+  assert.ok(drawer.includes('清洗策略绑定'))
+  assert.ok(drawer.includes('策略库'))
+  assert.ok(drawer.includes('cleanCustomRules'))
+  assert.ok(drawer.includes('cleanExcludePatterns'))
+  assert.ok(drawer.includes('modeDescription'))
+  assert.ok(view.includes('清洗策略'))
+  assert.ok(view.includes('cleanLibrary'))
+  assert.ok(view.includes('buildRunCleanView'))
+  assert.ok(decisionPanel.includes('实际清洗策略'))
+  assert.ok(decisionPanel.includes('模式回退'))
+  assert.ok(decisionPanel.includes('策略库名称'))
+  assert.ok(decisionPanel.includes('不展示正文、提示词或模型原始输出'))
+  assert.ok(runDrawer.includes('清洗策略回退'))
+  assert.ok(runDrawer.includes('cleanView'))
+  assert.ok(runDrawer.includes('fetchDocumentCleanConfig'))
+  assert.ok(knowledgeView.includes('策略库：'))
+  assert.ok(knowledgeView.includes('fetchDocumentCleanConfig'))
+  assert.ok(knowledgeView.includes('cleanResultView'))
+  assert.ok(knowledgeView.includes('chunkModeLabel'))
 })

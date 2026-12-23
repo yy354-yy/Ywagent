@@ -10,19 +10,28 @@ import PipelineDecisionPanel from '@/components/knowledge/PipelineDecisionPanel.
 import {
   fetchDocumentChunkConfig,
   fetchDocumentChunkGroups,
+  fetchDocumentCleanConfig,
+  fetchKnowledgePipeline,
 } from '@/api/endpoints'
 import type { ChunkConfigDetailDto, KnowledgeChunkGroupPageDto } from '@/api/types'
+import type { DocumentCleanConfigDto } from '@/api/endpoints'
 import {
   buildDecisionView,
+  buildRunCleanView,
+  extractPipelinePolicy,
   formatDuration,
   formatTime,
   isRunActive,
   modeLabel,
+  normalizeCleanConfig,
+  normalizePipelinePolicy,
+  normalizePipelineOptions,
   pipelineStageItems,
   runDocumentTitle,
   runIdOf,
   runStatusText,
   runStatusTone,
+  type PipelineCleanLibraryItem,
   type PipelineStageItem,
 } from '@/utils/knowledgePipeline'
 
@@ -32,6 +41,7 @@ const props = defineProps<{
   run: Record<string, unknown> | null
   canManage?: boolean
   actionBusy?: '' | 'retry' | 'replan'
+  cleanLibrary?: PipelineCleanLibraryItem[]
 }>()
 
 const emit = defineEmits<{ retry: [run: Record<string, unknown>]; replan: [run: Record<string, unknown>]; refresh: [] }>()
@@ -56,11 +66,85 @@ const documentId = computed(() => {
   const n = Number(run.value.documentId ?? run.value.document_id ?? 0)
   return Number.isFinite(n) && n > 0 ? n : 0
 })
+const pipelineId = computed(() => {
+  const n = Number(run.value.pipelineId ?? run.value.pipeline_id ?? 0)
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
+})
 const rid = computed(() => runIdOf(run.value))
 const status = computed(() => String(run.value.status ?? '').toUpperCase())
 const active = computed(() => isRunActive(run.value))
 const stages = computed<PipelineStageItem[]>(() => pipelineStageItems(run.value))
 const decision = computed(() => buildDecisionView(run.value))
+const fetchedClean = ref<DocumentCleanConfigDto | null>(null)
+const fetchedCleanFallback = ref('')
+const cleanLoading = ref(false)
+let cleanReqVersion = 0
+const runCleanView = computed(() => buildRunCleanView(run.value, props.cleanLibrary ?? []))
+const cleanView = computed(() => {
+  const fetched = fetchedClean.value
+  const cfg = fetched?.cleanConfig
+  if (!fetched || !cfg) return runCleanView.value
+  const baseCfg = {
+    ...cfg,
+    stepSummary: cfg.stepSummary || fetched.stepSummary || '',
+  }
+  return buildRunCleanView(
+    {
+      cleanConfig: baseCfg,
+      cleanFallbackReason: fetchedCleanFallback.value || runCleanView.value.fallbackWarning || '',
+    },
+    props.cleanLibrary ?? [],
+  )
+})
+
+async function loadRunClean(): Promise<void> {
+  const version = ++cleanReqVersion
+  fetchedClean.value = null
+  fetchedCleanFallback.value = ''
+  if (!docVersionId.value) return
+  cleanLoading.value = true
+  try {
+    const [cleanRes, tplRes] = await Promise.allSettled([
+      fetchDocumentCleanConfig(docVersionId.value),
+      pipelineId.value ? fetchKnowledgePipeline(pipelineId.value) : Promise.reject(new Error('no pipeline')),
+    ])
+    if (version !== cleanReqVersion) return
+    let cleanData: DocumentCleanConfigDto | null = null
+    if (cleanRes.status === 'fulfilled' && cleanRes.value?.cleanConfig) {
+      cleanData = cleanRes.value
+      fetchedClean.value = cleanData
+      const actual = normalizeCleanConfig(cleanData.cleanConfig)
+      if (tplRes.status === 'fulfilled') {
+        try {
+          const policy = normalizePipelinePolicy(
+            extractPipelinePolicy(tplRes.value),
+            normalizePipelineOptions({}),
+          )
+          const binding = policy.cleanConfig
+          if (
+            binding.strategy === 'STRATEGY' &&
+            (actual.strategy !== 'STRATEGY' || (binding.strategyId && actual.strategyId !== binding.strategyId))
+          ) {
+            const hit = (props.cleanLibrary ?? []).find((s) => s.id === binding.strategyId)
+            const name = hit?.name || binding.strategyName || (binding.strategyId ? `策略 #${binding.strategyId}` : '')
+            fetchedCleanFallback.value = `模板绑定策略${name ? `「${name}」` : ''}已停用或不可用，运行时回退 STANDARD 标准清洗`
+          }
+        } catch {
+          /* 模板绑定读取失败时仅展示版本实际清洗配置 */
+        }
+      }
+    }
+  } catch {
+    if (version === cleanReqVersion) fetchedClean.value = null
+  } finally {
+    if (version === cleanReqVersion) cleanLoading.value = false
+  }
+}
+const appliedModeText = computed(() => {
+  const mode = decision.value.appliedConfig.mode || decision.value.mode
+  if (!mode) return '—'
+  return `${modeLabel(mode)}（${mode}）`
+})
 const title = computed(() => runDocumentTitle(run.value))
 const pipelineName = computed(() =>
   String(run.value.pipelineName ?? run.value.pipeline_name ?? (run.value.pipelineId ? `模板 #${run.value.pipelineId}` : '—')),
@@ -158,7 +242,11 @@ function triggerReplan(): void {
 watch(
   [open, () => props.run],
   ([isOpen], old) => {
-    if (!isOpen) return
+    if (!isOpen) {
+      cleanReqVersion += 1
+      cleanLoading.value = false
+      return
+    }
     if (!old || !old[0]) {
       tab.value = 'decision'
       chunkPage.value = null
@@ -166,6 +254,7 @@ watch(
       chunkKeyword.value = ''
       chunkPageNo.value = 1
     }
+    void loadRunClean()
     if (isOpen && tab.value === 'chunks') {
       void loadChunks()
     }
@@ -182,10 +271,14 @@ watch(
             <strong>{{ title }}</strong>
             <StatusTag :tone="runStatusTone(run)" :text="runStatusText(run)" />
             <StatusTag v-if="decision.fallback && status !== 'FALLBACK'" tone="warning" text="已回退机械分段" />
+            <StatusTag v-if="decision.modeFallback" tone="warning" :text="`模式回退：${modeLabel(decision.appliedConfig.mode || decision.mode)}`" />
+            <StatusTag v-if="cleanView.isFallback" tone="warning" text="清洗策略已回退" />
             <StatusTag v-if="active" tone="warning" text="处理中" />
           </div>
           <div class="meta">
             <span>模板：{{ pipelineName }}</span>
+            <span>分段方式：{{ appliedModeText }}</span>
+            <span>清洗策略：{{ cleanLoading && !cleanView.present ? '读取中…' : cleanView.displayText }}</span>
             <span>文档 #{{ documentId || '—' }}</span>
             <span>版本 #{{ docVersionId || '—' }}</span>
             <span>模型路由：{{ decision.modelRouteKey || String(run.modelRouteKey ?? run.model_route_key ?? '') || '平台默认对话路由' }}</span>
@@ -214,6 +307,11 @@ watch(
         <span>{{ errorText }}</span>
       </p>
 
+      <p v-if="cleanView.fallbackWarning" class="clean-warn" role="status">
+        <strong>清洗策略回退</strong>
+        <span>{{ cleanView.fallbackWarning }}</span>
+      </p>
+
       <nav class="tabs" role="tablist" aria-label="运行详情分区">
         <button
           type="button"
@@ -239,7 +337,7 @@ watch(
       </nav>
 
       <section v-if="tab === 'decision'" class="pane">
-        <PipelineDecisionPanel :decision="decision" />
+        <PipelineDecisionPanel :decision="decision" :clean="cleanView" />
       </section>
 
       <section v-else class="pane chunks">
@@ -380,6 +478,20 @@ watch(
   color: var(--txt-2);
 }
 .error-box strong { color: var(--sev, #e06c75); font-weight: 620; }
+.clean-warn {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn, #e3bd78) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn, #e3bd78) 9%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--txt-2);
+}
+.clean-warn strong { color: var(--warn, #e3bd78); font-weight: 620; }
 .tabs { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
 .tabs button {
   border: 1px solid var(--line);

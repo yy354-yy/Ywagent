@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { renderMarkdown } from '@/utils/markdown'
 import MoreDots from '@/components/ui/MoreDots.vue'
 /* M3-04 知识库工作台：文档管道状态 / 上传与重试 / 三类失效之一的下架 /
@@ -34,6 +34,7 @@ import {
   downloadKnowledgeAttachment,
   fetchChunkOptions,
   fetchCleanStrategies,
+  fetchDocumentCleanConfig,
   fetchDocumentCleanResult,
   fetchDocumentChunkConfig,
   fetchDocumentChunkGroups,
@@ -55,6 +56,7 @@ import {
   uploadKnowledgeDocument,
   previewKnowledgeUpload,
 } from '@/api/endpoints'
+import type { DocumentCleanConfigDto } from '@/api/endpoints'
 import type {
   ChunkConfigDetailDto,
   ChunkConfigDto,
@@ -71,6 +73,7 @@ import type {
   KnowledgeSetPolicyFieldDto,
   VectorIndexStatusDto,
 } from '@/api/types'
+import { buildCleanView, normalizeCleanStrategyLibrary } from '@/utils/knowledgePipeline'
 
 import { useActionConfirm } from '@/composables/useActionConfirm'
 
@@ -707,10 +710,16 @@ const cleanSummary = computed(() => {
     const picked = cleanLibrary.value.find(
       (s) => s.cleanStrategyId === cleanStrategyId.value,
     )
-    return picked ? `自定义策略：${picked.name}` : '自定义策略（未选择）'
+    if (!picked) return '策略库策略（未选择）'
+    return `策略库：${picked.name}${picked.stepSummary ? `（${picked.stepSummary}）` : ''}`
   }
   const s = cleanStrategies.value.find((x) => x.value === cleanStrategy.value)
   return s?.label ?? '标准清洗（推荐）'
+})
+const selectedUploadCleanDisabled = computed(() => {
+  if (cleanStrategy.value !== 'STRATEGY' || !cleanStrategyId.value) return false
+  const picked = cleanLibrary.value.find((s) => s.cleanStrategyId === cleanStrategyId.value)
+  return Boolean(picked && picked.status !== 'ACTIVE')
 })
 
 async function loadChunkOptions(): Promise<void> {
@@ -786,9 +795,16 @@ function nextUploadStep(): void {
       uploadError.value = `重叠字数不能超过每段字数的一半（≤ ${Math.floor(chunkForm.chunkSize / 2)}）`
       return
     }
-    if (cleanStrategy.value === 'STRATEGY' && !cleanStrategyId.value) {
-      uploadError.value = '请选择一个自定义清洗策略，或切换回内置清洗口径'
-      return
+    if (cleanStrategy.value === 'STRATEGY') {
+      if (!cleanStrategyId.value) {
+        uploadError.value = '请选择一个自定义清洗策略，或切换回内置清洗口径'
+        return
+      }
+      const picked = cleanLibrary.value.find((s) => s.cleanStrategyId === cleanStrategyId.value)
+      if (!picked || picked.status !== 'ACTIVE') {
+        uploadError.value = '所选清洗策略已停用或不可用，请重新选择启用策略，或切换回内置清洗口径'
+        return
+      }
     }
     onCustomSeparator()
   }
@@ -888,6 +904,7 @@ async function doUpload(): Promise<void> {
 const cleanResultOpen = ref(false)
 const cleanResultTarget = ref<KnowledgeDocumentRowDto | null>(null)
 const cleanResult = ref<CleanResultDto | null>(null)
+const cleanDetail = ref<DocumentCleanConfigDto | null>(null)
 const cleanResultBusy = ref(false)
 const cleanResultError = ref('')
 const cleanSectionIndex = ref(-1)
@@ -918,20 +935,74 @@ const CLEAN_STRATEGY_LABELS: Record<string, string> = {
 const cleanStrategyText = computed(() => {
   const result = cleanResult.value
   if (!result) return ''
+  if (result.strategy === 'STRATEGY') {
+    const hit = cleanLibrary.value.find((s) => s.cleanStrategyId === result.strategyId)
+    const name = hit?.name ?? (result as { strategyName?: string | null }).strategyName ?? ''
+    const summary = result.stepSummary || hit?.stepSummary || ''
+    if (name || summary) {
+      return `策略库：${name || '未记录名称'}${summary ? `（${summary}）` : ''}`
+    }
+    return CLEAN_STRATEGY_LABELS.STRATEGY
+  }
   if (result.stepSummary) return result.stepSummary
   const hit = cleanStrategies.value.find((s) => s.value === result.strategy)
   return hit?.label ?? CLEAN_STRATEGY_LABELS[result.strategy] ?? result.strategy ?? '—'
 })
 
+/** 文档详情/清洗回看：按版本实际 clean_config 展示（含策略库名称/步骤摘要与回退告警）。 */
+const cleanResultView = computed(() => {
+  const result = cleanResult.value
+  if (!result) return null
+  const detail = cleanDetail.value
+  const cfgRaw = detail?.cleanConfig
+  const cfg = cfgRaw
+    ? { ...cfgRaw, stepSummary: cfgRaw.stepSummary || detail?.stepSummary || result.stepSummary || '' }
+    : { strategy: result.strategy, strategyId: result.strategyId, stepSummary: result.stepSummary }
+  const fallbackMeta =
+    (detail as { cleanConfigFallback?: Record<string, unknown> } | null)?.cleanConfigFallback ??
+    (result as { cleanConfigFallback?: Record<string, unknown> }).cleanConfigFallback
+  return buildCleanView(
+    {
+      cleanConfig: cfg,
+      ...(fallbackMeta ? { cleanConfigFallback: fallbackMeta } : {}),
+    },
+    normalizeCleanStrategyLibrary(cleanLibrary.value),
+  )
+})
+
+const CHUNK_MODE_NAMES: Record<string, string> = {
+  GENERAL: '通用分段',
+  PARENT_CHILD: '父子分段',
+  HEADING: '按标题分段',
+  SEMANTIC: '按语义分段',
+  QA: '按问答分段',
+}
+
+function chunkModeLabel(mode: unknown): string {
+  const key = String(mode ?? '').toUpperCase()
+  return CHUNK_MODE_NAMES[key] ?? (key || '—')
+}
+
 async function openCleanResult(row: KnowledgeDocumentRowDto): Promise<void> {
   cleanResultTarget.value = row
   cleanResultOpen.value = true
   cleanResult.value = null
+  cleanDetail.value = null
   cleanResultError.value = ''
   cleanSectionIndex.value = -1
   cleanResultBusy.value = true
+  if (!cleanLibrary.value.length) void loadCleanLibrary()
   try {
-    cleanResult.value = await fetchDocumentCleanResult(row.docVersionId)
+    const [res, detail] = await Promise.allSettled([
+      fetchDocumentCleanResult(row.docVersionId),
+      fetchDocumentCleanConfig(row.docVersionId),
+    ])
+    if (res.status === 'fulfilled') {
+      cleanResult.value = res.value
+      if (detail.status === 'fulfilled') cleanDetail.value = detail.value
+    } else {
+      throw res.reason
+    }
   } catch (e) {
     cleanResultError.value = message(e, '读取清洗结果失败')
   } finally {
@@ -1820,7 +1891,10 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
                 还没有可用的自定义策略，先在「管理中心 → 知识加工」创建；也可以切换回内置清洗口径。
               </p>
               <p v-else class="hint">
-                步骤：{{ usableCleanLibrary.find((s) => s.cleanStrategyId === cleanStrategyId)?.stepSummary ?? '未选择' }}
+                步骤：{{ cleanLibrary.find((s) => s.cleanStrategyId === cleanStrategyId)?.stepSummary || '未选择' }}
+              </p>
+              <p v-if="selectedUploadCleanDisabled" class="clean-warn" role="status">
+                当前所选清洗策略已停用，运行时会回退 STANDARD 标准清洗；请重新选择启用策略或切换回内置清洗口径。
               </p>
             </template>
 
@@ -1910,7 +1984,7 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
           <dl class="confirm">
             <dt>文档</dt><dd>{{ cleanResultTarget?.title ?? '—' }}</dd>
             <dt>版本状态</dt><dd>{{ labelOf(DOC_STATUS_LABELS, cleanResult.status) }}</dd>
-            <dt>清洗策略</dt><dd>{{ cleanStrategyText }}</dd>
+            <dt>清洗策略</dt><dd>{{ cleanResultView?.displayText || cleanStrategyText }}</dd>
             <dt>字符变化</dt>
             <dd>
               <template v-if="cleanResult.rawChars != null">
@@ -1922,6 +1996,9 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
             <dt>章节 / 父段</dt><dd>{{ cleanResult.sectionCount }} 节 · {{ cleanResult.chunkTotal }} 个父段</dd>
             <dt>快照时间</dt><dd>{{ cleanResult.savedAt ? fmt(cleanResult.savedAt) : '—' }}</dd>
           </dl>
+          <p v-if="cleanResultView?.fallbackWarning" class="clean-warn" role="status">
+            清洗策略回退：{{ cleanResultView.fallbackWarning }}
+          </p>
           <p v-if="cleanResult.note" class="hint">{{ cleanResult.note }}</p>
           <p v-if="cleanResult.truncated" class="hint">
             正文超过快照上限（约 120 万字），此处只展示前部；检索仍使用完整分段。
@@ -1975,7 +2052,7 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
             <dt>已落库</dt><dd>{{ chunkDetail.chunkTotal }} 段（父段 {{ chunkDetail.parentChunks }} / 子段 {{ chunkDetail.childChunks }}）</dd>
             <dt>当前配置</dt>
             <dd>
-              {{ chunkDetail.chunkConfig.mode === 'PARENT_CHILD' ? '父子分段' : '通用分段' }}
+              {{ chunkModeLabel(chunkDetail.chunkConfig.mode) }}
               · 每段 ≤ {{ chunkDetail.chunkConfig.chunkSize }} 字
             </dd>
           </dl>

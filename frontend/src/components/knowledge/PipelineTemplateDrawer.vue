@@ -2,6 +2,7 @@
 /* 知识流水线模板新建/编辑弹窗：名称/描述/启用、模型路由、默认分段参数与边界、LLM 回退策略。
  * CAS 冲突 COMMON-1409 提示刷新；校验/服务端字段错误 COMMON-0422 映射到字段。 */
 import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { useToastStore } from '@/stores/toast'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -15,6 +16,7 @@ import {
   extractPipelinePolicy,
   hydratePipelineForm,
   modelRouteSelectOptions,
+  modeDescription,
   normalizePipelinePolicy,
   parseValidationDetails,
   routeOptionLabel,
@@ -34,6 +36,7 @@ const props = defineProps<{
 const emit = defineEmits<{ saved: [pipeline: Record<string, unknown>]; conflict: [] }>()
 
 const toast = useToastStore()
+const router = useRouter()
 const saving = ref(false)
 const error = ref('')
 const fieldErrors = ref<Record<string, string>>({})
@@ -93,6 +96,30 @@ function onPresetChange(syncSeparator: boolean | Event = true): void {
 
 function err(key: keyof PipelineForm): string {
   return fieldErrors.value[key] ?? ''
+}
+
+const cleanStrategyOptions = computed(() => props.options.cleanStrategyOptions)
+const cleanDesc = computed(
+  () => cleanStrategyOptions.value.find((o) => o.value === form.cleanStrategy)?.desc ?? '',
+)
+const selectedCleanLibrary = computed(
+  () => props.options.cleanLibrary.find((s) => s.id === form.cleanStrategyId) ?? null,
+)
+const selectedCleanDisabled = computed(
+  () => Boolean(selectedCleanLibrary.value && selectedCleanLibrary.value.status !== 'ACTIVE'),
+)
+
+function addCleanRule(): void {
+  form.cleanCustomRules.push({ pattern: '', replacement: '', isRegex: true })
+}
+
+function removeCleanRule(index: number): void {
+  form.cleanCustomRules.splice(index, 1)
+}
+
+function gotoCleanLibrary(): void {
+  open.value = false
+  void router.push('/knowledge-clean')
 }
 
 function message(e: unknown, fallback: string): string {
@@ -191,7 +218,7 @@ async function save(): Promise<void> {
         <h4>默认分段参数</h4>
         <p class="hint">
           LLM 仅规划 mode / separator_preset / separator / chunk_size / overlap / reason / confidence；
-          父段最大字数由模板兜底值带入最终配置。模型失败或输出非法时按回退策略处理并记录 fallback_reason。
+          父段最大字数来自模板兜底，不来自 LLM 规划。模型失败或输出非法时按回退策略处理并记录 fallback_reason。
           已知限制：父段参数当前仅校验/记录，切分仍按章节，不按 parent_size 截断。
         </p>
         <div class="grid-2">
@@ -200,6 +227,12 @@ async function save(): Promise<void> {
             <select v-model="form.defaultMode" class="select" :disabled="saving">
               <option v-for="m in options.modes" :key="m.value" :value="m.value">{{ m.label }}（{{ m.value }}）</option>
             </select>
+            <span v-if="modeDescription(form.defaultMode, options)" class="field-note">
+              {{ modeDescription(form.defaultMode, options) }}
+            </span>
+            <span class="field-note">
+              仅支持 options.modes / allowed_modes 中的分段方式；运行时按标题/按语义/按问答若无法命中结构会回退 GENERAL 并记录原因。
+            </span>
             <span v-if="err('defaultMode')" class="field-error">{{ err('defaultMode') }}</span>
           </label>
           <label class="field">
@@ -222,6 +255,84 @@ async function save(): Promise<void> {
           <BaseInput v-model="form.defaultOverlap" label="默认相邻段重叠字数" placeholder="0" :error="err('defaultOverlap')" :disabled="saving" />
           <BaseInput v-model="form.defaultParentSize" label="默认父段最大字数（模板兜底，固定参数）" placeholder="512" :error="err('defaultParentSize')" :disabled="saving" />
         </div>
+      </section>
+
+      <section class="section">
+        <h4>清洗策略绑定</h4>
+        <p class="hint">
+          模板绑定的清洗策略会在上传文档时作为实际清洗口径；选择「自定义策略库」时绑定「知识加工 → 清洗策略」中的策略，
+          运行详情会展示策略库名称/步骤摘要；绑定策略被停用或删除时运行时回退标准清洗并提示。
+        </p>
+        <label class="field">
+          <span class="label">清洗策略</span>
+          <select v-model="form.cleanStrategy" class="select" :disabled="saving">
+            <option v-for="s in cleanStrategyOptions" :key="s.value" :value="s.value">
+              {{ s.label }}（{{ s.value }}）
+            </option>
+          </select>
+          <span v-if="cleanDesc" class="field-note">{{ cleanDesc }}</span>
+          <span v-if="err('cleanStrategy')" class="field-error">{{ err('cleanStrategy') }}</span>
+        </label>
+
+        <template v-if="form.cleanStrategy === 'STRATEGY'">
+          <div class="field">
+            <span class="label">策略库策略</span>
+            <div class="inline-row">
+              <select v-model="form.cleanStrategyId" class="select" :disabled="saving || !options.cleanLibrary.length">
+                <option :value="null" disabled>请选择清洗策略</option>
+                <option
+                  v-for="s in options.cleanLibrary"
+                  :key="s.id"
+                  :value="s.id"
+                  :disabled="s.status !== 'ACTIVE' && s.id !== form.cleanStrategyId"
+                >
+                  {{ s.name }}{{ s.status === 'ACTIVE' ? '' : '（已停用）' }} · {{ s.stepSummary || '暂无步骤摘要' }}
+                </option>
+              </select>
+              <BaseButton :disabled="saving" @click="gotoCleanLibrary">前往策略库</BaseButton>
+            </div>
+            <p v-if="!options.cleanLibrary.length" class="field-note">
+              策略库暂无可选策略或加载失败；请先到「知识加工 → 清洗策略」创建/启用，或切换回内置清洗口径。
+            </p>
+            <p v-else-if="selectedCleanLibrary" class="field-note">
+              步骤摘要：{{ selectedCleanLibrary.stepSummary || '暂无步骤摘要' }}
+              <template v-if="selectedCleanLibrary.revision !== null"> · 修订 r{{ selectedCleanLibrary.revision }}</template>
+            </p>
+            <p v-if="selectedCleanDisabled" class="warn-line" role="status">
+              当前绑定的策略「{{ selectedCleanLibrary?.name }}」已停用，运行时会回退 STANDARD 标准清洗；请重新选择启用策略或切换回内置口径。
+            </p>
+            <span v-if="err('cleanStrategyId')" class="field-error">{{ err('cleanStrategyId') }}</span>
+          </div>
+        </template>
+
+        <template v-if="form.cleanStrategy === 'CUSTOM'">
+          <div class="field">
+            <span class="label">自定义替换规则（正则 → 替换为）</span>
+            <div v-for="(rule, idx) in form.cleanCustomRules" :key="idx" class="rule-row">
+              <input v-model="rule.pattern" class="input" placeholder="正则表达式，如：\\s+" :disabled="saving" />
+              <input v-model="rule.replacement" class="input" placeholder="替换为（可空）" :disabled="saving" />
+              <label class="rule-regex">
+                <input v-model="rule.isRegex" type="checkbox" :disabled="saving" /> 正则
+              </label>
+              <BaseButton :disabled="saving" @click="removeCleanRule(idx)">删除</BaseButton>
+            </div>
+            <div class="inline-row">
+              <BaseButton :disabled="saving" @click="addCleanRule">＋ 添加规则</BaseButton>
+            </div>
+            <span class="field-note">替换规则按顺序作用于清洗文本；取消勾选「正则」时按普通文本匹配。</span>
+            <span v-if="err('cleanCustomRules')" class="field-error">{{ err('cleanCustomRules') }}</span>
+          </div>
+          <label class="field">
+            <span class="label">排除行模式（逗号分隔的正则，命中行将被删除）</span>
+            <input
+              v-model="form.cleanExcludePatterns"
+              class="input"
+              placeholder="例如：^目录$,^附录"
+              :disabled="saving"
+            />
+            <span v-if="err('cleanExcludePatterns')" class="field-error">{{ err('cleanExcludePatterns') }}</span>
+          </label>
+        </template>
       </section>
 
       <section class="section">
@@ -296,9 +407,28 @@ async function save(): Promise<void> {
 .select { height: 34px; }
 .textarea { padding: 8px 11px; line-height: 1.55; resize: vertical; font-family: inherit; }
 .select:focus,
-.textarea:focus { border-color: var(--line-hi); }
+.textarea:focus,
+.input:focus { border-color: var(--line-hi); }
 .select:disabled,
-.textarea:disabled { opacity: 0.6; cursor: not-allowed; }
+.textarea:disabled,
+.input:disabled { opacity: 0.6; cursor: not-allowed; }
+.input {
+  width: 100%;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.22);
+  box-shadow: inset 1px 1px 1px rgba(0, 0, 0, 0.18);
+  color: var(--txt);
+  font-size: 12.5px;
+  padding: 0 11px;
+  outline: none;
+}
+.inline-row { display: flex; align-items: center; gap: 8px; }
+.inline-row .select { flex: 1; min-width: 0; }
+.rule-row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto auto; gap: 8px; align-items: center; }
+.rule-regex { display: flex; align-items: center; gap: 4px; color: var(--txt-2); font-size: 11.5px; white-space: nowrap; }
+.warn-line { margin: 0; color: var(--warn, #e3bd78); font-size: 11.5px; line-height: 1.55; }
 .field-note { color: var(--txt-3); font-size: 11px; line-height: 1.5; }
 .field-error { color: var(--sev); font-size: 11px; line-height: 1.45; }
 .err { margin: 0; color: var(--sev); font-size: 12px; line-height: 1.5; }
