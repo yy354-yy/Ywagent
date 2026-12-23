@@ -519,6 +519,9 @@ def test_upload_pipeline_uses_strategy_snapshot_and_falls_back(
     assert meta["clean_config"]["llm_failure_policy"] == "FALLBACK"
     assert [x["type"] for x in meta["clean_config"]["steps"]] == [
         "NORMALIZE", "HTML_MD"]
+    assert set(meta["clean_config"]) == {
+        "strategy", "strategy_id", "strategy_name", "steps",
+        "llm_failure_policy"}
     assert "clean_config_binding" not in meta
 
     # 策略停用后上传：确定性回退 STANDARD 并在 parse_meta 记审计原因
@@ -773,3 +776,58 @@ def test_semantic_llm_api_error_mapping_model_1001_vs_1003(monkeypatch):
     assert fallback["runtime_fallback_reason"] == "semantic_model_unavailable"
     assert fallback["applied_mode"] == "GENERAL"
     assert drafts
+
+
+def test_normalize_clean_config_strategy_exact_five_keys():
+    from backend.core.modules.knowledge.pipeline import normalize_clean_config
+
+    snapshot = normalize_clean_config({
+        "strategy": "STRATEGY", "strategy_id": 12,
+        "strategy_name": "测试策略",
+        "steps": [{"type": "NORMALIZE"}],
+        "llm_failure_policy": "FALLBACK",
+        # 即使输入夹带内置策略字段，STRATEGY 快照也不得输出
+        "custom_rules": [{"pattern": "x"}],
+        "exclude_patterns": ["内部"],
+    })
+    assert set(snapshot) == {
+        "strategy", "strategy_id", "strategy_name", "steps",
+        "llm_failure_policy"}
+    assert "custom_rules" not in snapshot
+    assert "exclude_patterns" not in snapshot
+
+    for strategy in ("NONE", "BASIC", "STANDARD", "CUSTOM"):
+        builtin = normalize_clean_config({
+            "strategy": strategy,
+            "custom_rules": [{"pattern": "x"}],
+            "exclude_patterns": ["内部"],
+        })
+        assert set(builtin) == {
+            "strategy", "custom_rules", "exclude_patterns"}
+        assert builtin["strategy"] == strategy
+
+    # 非法 strategy 回退 STANDARD，仍只含内置三键
+    fallback = normalize_clean_config({"strategy": "BOGUS"})
+    assert fallback["strategy"] == "STANDARD"
+    assert set(fallback) == {
+        "strategy", "custom_rules", "exclude_patterns"}
+
+
+def test_resolve_clean_config_upload_snapshot_exact_five_keys():
+    svc = _service()
+    strategy = _strategy(12)
+    s = _StrategySession(objects=[strategy])
+    snapshot = svc.resolve_clean_config(
+        s, {"strategy": "STRATEGY", "strategy_id": 12})
+    assert set(snapshot) == {
+        "strategy", "strategy_id", "strategy_name", "steps",
+        "llm_failure_policy"}
+    assert snapshot["strategy"] == "STRATEGY"
+    assert snapshot["strategy_id"] == 12
+    assert snapshot["strategy_name"] == "测试策略"
+    assert snapshot["llm_failure_policy"] == "FALLBACK"
+    assert "custom_rules" not in snapshot
+    assert "exclude_patterns" not in snapshot
+    builtin = svc.resolve_clean_config(s, {"strategy": "STANDARD"})
+    assert set(builtin) == {
+        "strategy", "custom_rules", "exclude_patterns"}

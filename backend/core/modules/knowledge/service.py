@@ -1677,8 +1677,8 @@ class KnowledgeService:
                 sections, steps, llm_failure_policy=cfg["llm_failure_policy"], doc_type=kind)
         else:
             sections = clean_sections(sections, strategy=cfg["strategy"],
-                                      custom_rules=cfg["custom_rules"],
-                                      exclude_patterns=cfg["exclude_patterns"])
+                                      custom_rules=cfg.get("custom_rules", []),
+                                      exclude_patterns=cfg.get("exclude_patterns", []))
         drafts = chunk_sections(sections, chunk_config)
         return {"total": len(drafts), "warnings": warnings, "chunks": [
             {"text": d.content[:1200], "chars": len(d.content), "section": d.section_path,

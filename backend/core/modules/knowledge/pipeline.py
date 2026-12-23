@@ -267,27 +267,31 @@ def normalize_clean_config(raw: Any) -> dict[str, Any]:
     strategy = str(cfg.get("strategy") or DEFAULT_CLEAN_STRATEGY).upper()
     if strategy not in CLEAN_STRATEGIES + (CLEAN_STRATEGY_STRATEGY,):
         strategy = DEFAULT_CLEAN_STRATEGY
+    if strategy == CLEAN_STRATEGY_STRATEGY:
+        try:
+            strategy_id = int(cfg.get("strategy_id"))
+        except (TypeError, ValueError):
+            strategy_id = None
+        policy = str(cfg.get("llm_failure_policy") or LLM_FAILURE_FALLBACK).upper()
+        # STRATEGY 快照只允许冻结契约 5 键，不输出 custom_rules/exclude_patterns
+        return {
+            "strategy": strategy,
+            "strategy_id": strategy_id,
+            "strategy_name": str(cfg.get("strategy_name") or "")[:128],
+            "steps": normalize_clean_steps(cfg.get("steps")),
+            "llm_failure_policy": (
+                policy if policy in LLM_FAILURE_POLICIES
+                else LLM_FAILURE_FALLBACK),
+        }
     rules = cfg.get("custom_rules")
     if not isinstance(rules, list):
         rules = []
     excludes = cfg.get("exclude_patterns")
     if not isinstance(excludes, list):
         excludes = []
-    out: dict[str, Any] = {
+    return {
         "strategy": strategy, "custom_rules": rules, "exclude_patterns": excludes,
     }
-    if strategy == CLEAN_STRATEGY_STRATEGY:
-        try:
-            strategy_id = int(cfg.get("strategy_id"))
-        except (TypeError, ValueError):
-            strategy_id = None
-        out["strategy_id"] = strategy_id
-        out["strategy_name"] = str(cfg.get("strategy_name") or "")[:128]
-        out["steps"] = normalize_clean_steps(cfg.get("steps"))
-        policy = str(cfg.get("llm_failure_policy") or LLM_FAILURE_FALLBACK).upper()
-        out["llm_failure_policy"] = (
-            policy if policy in LLM_FAILURE_POLICIES else LLM_FAILURE_FALLBACK)
-    return out
 
 
 def clean_options() -> dict[str, Any]:
@@ -2155,8 +2159,8 @@ def _process_document(
         else:
             sections = clean_sections(
                 sections, strategy=clean_cfg["strategy"],
-                custom_rules=clean_cfg["custom_rules"],
-                exclude_patterns=clean_cfg["exclude_patterns"])
+                custom_rules=clean_cfg.get("custom_rules", []),
+                exclude_patterns=clean_cfg.get("exclude_patterns", []))
         if not sections:
             raise ApiError(ERR_PARSE_FAILED, details={"reason": "清洗后无有效内容"})
         if isinstance(clean_fallback_meta, dict):
