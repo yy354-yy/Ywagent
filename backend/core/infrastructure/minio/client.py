@@ -79,6 +79,21 @@ class ArtifactStore:
         except S3Error:
             return False
 
+    def remove_object(self, key: str) -> None:
+        """尽力删除对象（失败仅告警，不掩盖主流程异常）。"""
+        try:
+            self._client.remove_object(self.bucket, key)
+        except Exception:  # noqa: BLE001
+            logger.warning("remove artifact object failed key=%s", key, exc_info=True)
+
+    def presigned_get_url(self, key: str, expires_seconds: int = 300) -> str:
+        """生成短时临时下载签名 URL（不公开 bucket；仅持签名可读）。"""
+        from datetime import timedelta
+
+        ttl = max(30, min(int(expires_seconds), 3600))
+        return str(self._client.presigned_get_object(
+            self.bucket, key, expires=timedelta(seconds=ttl)))
+
 
 def blob_key_for(run_public_id: str, seq: str) -> str:
     """不可变对象键（02 §6.3）：{analysis_run_public_id}/{seq}。"""

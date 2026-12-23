@@ -24,9 +24,10 @@ class ToolSpec:
     timeout_s: float
     summary_template: str                   # tool.completed 摘要，≤200 字符
     side_effect: bool = False               # 首期内置工具全部 False
+    passes_run_id: bool = False             # handler(args, run_token, run_id=...) 需 run 主键
 
 
-ToolHandler = Callable[[dict[str, Any], str], Any]  # (args, run_token) -> result
+ToolHandler = Callable[..., Any]  # (args, run_token[, run_id=...]) -> result
 
 
 class ToolRegistry:

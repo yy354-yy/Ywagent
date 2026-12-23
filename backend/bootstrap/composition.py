@@ -115,6 +115,10 @@ def _bind_agent_contracts() -> None:
     contracts_mod.bind_contract_impl("topology", TopologyContractAdapter())
     # M2-AG-06：只读 SQL 模板执行（参数化 + 行数/超时/脱敏）
     contracts_mod.bind_contract_impl("datasource", DataSourceContractAdapter())
+    # Item68：受控 Python 文件生成产物（独立沙箱子进程 + MinIO 私有桶 + DB 关联）
+    from backend.core.modules.agent_artifact.contracts import ArtifactContractAdapter
+
+    contracts_mod.bind_contract_impl("artifact", ArtifactContractAdapter())
     contracts_mod.bind_assistant_config(assistant_config_contract_impl)
     contracts_mod.bind_contract_impl("authorized_assistant", authorized_assistant)
     conversations = ConversationService()

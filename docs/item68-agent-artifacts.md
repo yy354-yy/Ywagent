@@ -1,0 +1,99 @@
+# 智能体受控 Python 文件生成（Item68）
+
+## 1. 能力与边界
+
+内置工具 `artifact.python_generate` 允许智能体生成可下载文件（`docx / pptx / xlsx / csv / pdf / png / jpg / md / txt`），
+产物保存到 MinIO 独立 bucket `agent-artifacts`，DB 表 `agent_artifact` 记录元数据与调用/消息关联。
+执行器在**独立沙箱子进程**运行模型生成的 Python，绝不在 API 主进程 `exec/eval`；每任务独立临时目录并在执行后清理。
+
+不新增容器/中间件，不改变现有 agent 循环协议：
+
+1. 决策 LLM 只输出 `action=TOOL_QUERY, tool=artifact.python_generate, params={instruction, title?}`（不输出代码）；
+2. `capability_for_decision` 路由到能力 `ARTIFACT`，图节点 `ArtifactGenerateNode` 负责写码循环；
+3. 每轮调用代码编写模型（`max_tokens=4096`，可经路由 `ARTIFACT`/`CHAT` 选择模型）输出 fenced Python；
+4. 代码经 `ToolExecutor` 调用 `artifact.python_generate`，由 `ArtifactContract` → `AgentArtifactService` 执行、收集产物、写 MinIO/DB；
+5. 失败（非 0 退出/超时/无白名单产物/收集校验失败）将 `exit_code`、`timed_out`、`error`、`stderr` 尾部回传写码模型要求修正代码重试；
+   最多 `OPS_AGENT_CODE_MAX_ROUNDS` 轮（默认 3，硬顶 5）；
+6. 成功后 `files.ready` 事件（每个文件 `status=READY`）、`ctx.state["artifacts"]`、最终消息内容 `artifacts` 与固定 Markdown 下载链接；
+   最终失败发 `file.failed` 事件（安全错误文案，不含原始代码/完整 stderr），`ComposeNode` 输出确定性失败说明；
+7. 最终消息落库后调用 `ArtifactContract.bind_message(run_id, message_public_id)` 回填 `message_id/conversation_id`；
+   工具成功时 `ToolExecutor` 调用 `link_invocation(run_id, invocation_id)` 回填 `tool_invocation_id`。
+
+工具权限沿用 `agent:chat`；`tool_enabled["artifact.python_generate"]` 显式 `false` 可关闭（旧发布快照无需重发即可默认启用）。
+
+## 2. 安全限制（执行器）
+
+- 独立子进程：`[sys.executable, "-I", sandbox_worker.py, script]`，`shell=False`，只经参数传路径；
+- 环境变量重建白名单：仅 `PATH/HOME/TEMP/TMP/MPLBACKEND/MPLCONFIGDIR/LANG/...`，不透传 `OPS_*`/DB/JWT/MinIO/云凭据等敏感变量；
+- 每任务独立目录：`OPS_AGENT_PY_WORKSPACE_ROOT`（默认系统临时目录下 `yw-agent-artifacts`）下 `task-*`，结束 `shutil.rmtree` 清理；
+- 超时：默认 `120s`，上限 `300s`，参数 `timeout_s` 可调但被钳制；超时**强杀整个进程树**：
+  Windows 优先 Job Object（`KILL_ON_JOB_CLOSE` + 内存/作业时间限制）并兜底 `psutil`/`taskkill /F /T`；
+  Linux `start_new_session` + `killpg(SIGKILL)` + `resource.setrlimit`（内存/CPU），无 Job Object 依赖；
+- 并发：信号量限制 `OPS_AGENT_PY_MAX_CONCURRENCY`（默认 1，最大 2）；
+- 产物白名单：`docx/pptx/xlsx/csv/pdf/png/jpg/md/txt`；忽略 `.runner/.tmp/__pycache__`/隐藏文件/符号链接/越界路径；
+  默认单文件 `20MB`、文件数 `20`、总大小 `50MB`（可环境变量调小，硬顶 200MB/100 个/500MB）；
+- 只落库哈希与元数据，不存代码与原始 stderr 到消息内容/事件；对象键 `agent-artifacts/{user_id}/{run_id|adhoc}/{public_id}/{filename}`。
+
+可配置环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `OPS_AGENT_ARTIFACT_BUCKET` | `agent-artifacts` | 产物 MinIO bucket（自动创建） |
+| `OPS_AGENT_ARTIFACT_SIGN_TTL_S` | `300` | 临时签名默认有效期秒（30–3600） |
+| `OPS_AGENT_ARTIFACT_MAX_FILES` | `20` | 单次产物文件数上限（硬顶 100） |
+| `OPS_AGENT_ARTIFACT_MAX_FILE_BYTES` | `20971520` | 单文件上限（硬顶 200MB） |
+| `OPS_AGENT_ARTIFACT_MAX_TOTAL_BYTES` | `52428800` | 总大小上限（硬顶 500MB） |
+| `OPS_AGENT_PY_TIMEOUT_S` | `120` | 默认执行超时秒 |
+| `OPS_AGENT_PY_MAX_TIMEOUT_S` | `300` | 申请超时的上限秒（硬顶 300） |
+| `OPS_AGENT_PY_MEMORY_MB` | `512` | 沙箱内存限制 MB（硬顶 4096） |
+| `OPS_AGENT_PY_MAX_CONCURRENCY` | `1` | 沙箱并发上限（最大 2） |
+| `OPS_AGENT_PY_WORKSPACE_ROOT` | 系统临时目录/`yw-agent-artifacts` | 任务临时目录根 |
+| `OPS_AGENT_CODE_MAX_ROUNDS` | `3` | 写码-执行-修正最大轮次（1–5） |
+
+## 3. API（权限 `agent:chat`，仅当前用户本人产物可读；未命中统一 404 `COMMON-0404`）
+
+- `GET /api/v1/agent-artifacts/{artifact_id}` → `{data: {artifact_id, name, filename, extension, content_type, size, size_bytes, sha256, status, download_url}}`
+- `GET /api/v1/agent-artifacts/{artifact_id}/download` → 文件字节；响应头 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`、RFC 5987 `Content-Disposition`
+- `POST /api/v1/agent-artifacts/{artifact_id}/signed-url`，请求体 `{"expiresS": 300}`（兼容 `expires_s`，缺省取配置 TTL，30–3600 钳制）
+  → `{data: {artifact_id, filename, url, expires_in, expires_at}}`
+- 会话历史 `GET /api/v1/conversations/{id}/messages`：assistant 消息顶层带 `artifacts` 数组（同产物视图，`status=READY`），供刷新后文件卡片/下载。
+- SSE 新增事件：`files.ready`（`{files:[...artifact, status:"READY"]}`）、`file.failed`（`{files:[{file_id, name, status:"FAILED", error}]}`）。
+
+## 4. 数据库与迁移
+
+- 新表 `agent_artifact`（`backend/core/modules/agent_artifact/models.py`）：`artifact_id` Identity 主键、`public_id` 唯一、`run_id`、`tool_invocation_id`、`conversation_id`、`message_id`、`user_id`、`filename`、`extension`、`content_type`、`size_bytes`、`sha256`、`bucket`、`object_key`、`status`、`revision`、审计列；索引 `run_id/tool_invocation_id/conversation_id/message_id/user_id`。
+- 迁移 `backend/core/migrations/versions/m4_0034_agent_artifacts.py`：`revision=m4_0034_agent_artifacts`，`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表，不修改既有表；`alembic heads` 唯一 head 为 `m4_0034_agent_artifacts`。
+- 业务库升级须按负责人/技术经理批准的窗口执行（先备份、迁移、只读核验、重启加载新代码）；本仓库开发阶段未对业务库执行迁移，业务库仍为 `m4_0033_knowledge_pipeline`。
+
+## 5. Python 依赖与中文字体部署
+
+`pyproject.toml` 依赖新增/明确：`python-docx`、`python-pptx`、`openpyxl`、`pandas`、`matplotlib`、`pillow`、`psutil`（Windows Job Object 兜底；内网安装可用 wheel 离线包）。
+部署环境安装：`python -m pip install -e .`（或使用离线 wheel 源），并确认 `python -c "import docx, pptx, openpyxl, pandas, matplotlib, PIL"` 均成功。
+
+图表/图片内中文必须依赖系统字体，**部署机器需预装中文字体**：
+
+- **Windows**：系统自带微软雅黑（`C:\Windows\Fonts\msyh.ttc`）与黑体（`simhei.ttf`），无需额外安装；验证 `dir C:\Windows\Fonts\msyh*`。
+- **Linux（Ubuntu/Debian 系）**：`apt-get install -y fonts-noto-cjk fonts-wqy-microhei`；
+  **RHEL/CentOS/openEuler/麒麟系**：`yum install -y google-noto-sans-cjk-ttc-fonts wqy-microhei-fonts`（或 `dnf` 等价包）；
+  安装后执行 `fc-cache -fv` 并确认 `fc-list :lang=zh` 有输出；容器/最小化系统同样需要在运行镜像中安装字体包。
+- **matplotlib 配置**：沙箱已强制 `MPLBACKEND=Agg`，并为每个任务隔离 `MPLCONFIGDIR` 到临时目录；代码生成提示要求设置字体回退列表
+  `['Microsoft YaHei', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'SimHei', 'DejaVu Sans']` 及 `axes.unicode_minus=False`。
+  首次安装字体后清理旧字体缓存（`rm -rf ~/.cache/matplotlib`）或依赖逐任务临时缓存。
+- **Pillow 绘制中文**：需显式加载字体文件（如 Windows `msyh.ttc`/`simhei.ttf`，Linux `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc` 或 `fc-match -f '%{file}' 'Noto Sans CJK SC'` 查询路径）。
+- 未安装中文字体时生成不会失败，但中文可能显示为方框；验收前按上文命令确认环境字体。
+
+## 6. 测试与验证命令
+
+```powershell
+C:\Python314\python.exe -m pytest tests/test_item68_agent_artifact.py -q
+C:\Python314\python.exe -m pytest tests/test_agent_decision.py tests/test_free_query.py tests/test_item66_phase2.py tests/test_conversation_delete.py tests/test_message_attachments.py tests/test_migrations.py -q
+C:\Python314\python.exe -m alembic -c alembic.ini heads
+C:\Python314\python.exe tests/check_contracts.py
+python -m ruff check --select E4,E7,E9,F backend tests/test_item68_agent_artifact.py
+lint-imports
+```
+
+单测覆盖：执行器成功/超时/强杀/进程树分支（Windows Job/psutil/taskkill 与 POSIX killpg）/环境隔离/临时目录清理/超时与并发钳制；
+收集白名单/数量大小上限/重复文件名；Service 落库/MinIO/失败与超时 stderr 回传/回滚清理/归属鉴权下载/临时签名/Content-Disposition；
+节点 stderr 回传重试/最大轮次/硬顶/缺失代码/files.ready/file.failed/最终 Markdown 链接；决策路由与提示词开关；ToolExecutor `run_id` 传递与调用关联；API 下载与签名参数（`expiresS`）；会话历史 artifacts 透传；迁移链唯一 head。
+真实端到端（登录 → 对话生成 docx/pptx/xlsx/png → 下载/签名 URL/历史卡片/清理）需在负责人协调的窗口、服务重启及迁移后执行。

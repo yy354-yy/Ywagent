@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from backend.core.api.ingest import alerts as ingest_alerts
 from backend.core.api.ingest import graph as ingest_graph
 from backend.core.api.v1 import (
+    agent_artifacts,
     alert_sources,
     analyses,
     assistant,
@@ -65,6 +66,7 @@ api_v1_router.include_router(knowledge.router)
 api_v1_router.include_router(assistant.router)
 api_v1_router.include_router(conversation.router)
 api_v1_router.include_router(message_attachments.router)
+api_v1_router.include_router(agent_artifacts.router)
 api_v1_router.include_router(conversation.audit_router)
 api_v1_router.include_router(preferences.router)
 api_v1_router.include_router(report.router)

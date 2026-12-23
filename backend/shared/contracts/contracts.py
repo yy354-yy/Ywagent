@@ -33,6 +33,7 @@ DEFAULT_TOOL_NAMES: tuple[str, ...] = (
     "datasource.list_tables",   # 自主查询：列出可查表
     "datasource.list_columns",  # 自主查询：查看字段
     "datasource.query",         # 自主查询：单条只读 SELECT
+    "artifact.python_generate",  # 受控 Python 文件生成（Item68；独立沙箱子进程）
 )
 
 
@@ -140,6 +141,23 @@ class RuleContract(Protocol):
     def list_published(self, run_token: str) -> list[dict[str, Any]]: ...
 
     def get_published(self, rule_code: str, run_token: str) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class ArtifactContract(Protocol):
+    """受控文件生成产物面（工具 artifact.python_generate）。
+
+    实现侧由 core agent_artifact 提供：独立子进程执行 Python → 产物入 MinIO/DB；
+    run_id 为 agent_run 主键（由 ToolExecutor 传入，用于关联调用/消息）。
+    """
+
+    def python_generate(
+        self, args: dict[str, Any], run_token: str, run_id: int | None = None,
+    ) -> dict[str, Any]: ...
+
+    def link_invocation(self, run_id: int | None, invocation_id: int | None) -> None: ...
+
+    def bind_message(self, run_id: int | None, message_public_id: str) -> None: ...
 
 
 @runtime_checkable

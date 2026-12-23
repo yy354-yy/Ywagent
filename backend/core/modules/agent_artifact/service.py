@@ -1,0 +1,364 @@
+"""agent_artifact 服务（Item68）：执行受控 Python、产物落 MinIO/DB、鉴权下载与临时签名。
+
+调用关系：
+- 工具循环经 shared.contracts ArtifactContractAdapter 进入 generate_python；
+- API 经 download/signed_url 做鉴权下载（仅产物归属用户可读）；
+- 结果元数据返回模型/运行时写入最终消息 artifacts 字段并生成 Markdown 链接。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from datetime import timedelta
+from typing import Any
+from urllib.parse import quote
+
+from sqlalchemy import select, text, update
+
+from backend.core.infrastructure.agent_artifact import (
+    ArtifactData,
+    SandboxError,
+    SandboxRunner,
+    get_default_runner,
+)
+from backend.core.infrastructure.minio import ArtifactStore
+from backend.shared.common.errors import ApiError
+from backend.shared.common.ids import new_public_id
+from backend.shared.common.timeutil import utcnow
+
+from .models import AgentArtifact
+
+logger = logging.getLogger(__name__)
+
+ARTIFACT_BUCKET_DEFAULT = "agent-artifacts"
+DEFAULT_SIGN_TTL_S = 300
+MAX_SIGN_TTL_S = 3600
+DEFAULT_STDERR_CHARS = 6000
+
+
+def artifact_bucket() -> str:
+    return os.environ.get("OPS_AGENT_ARTIFACT_BUCKET") or ARTIFACT_BUCKET_DEFAULT
+
+
+def sign_ttl_s() -> int:
+    raw = os.environ.get("OPS_AGENT_ARTIFACT_SIGN_TTL_S")
+    if not raw:
+        return DEFAULT_SIGN_TTL_S
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SIGN_TTL_S
+    return max(30, min(value, MAX_SIGN_TTL_S))
+
+
+class AgentArtifactService:
+    """产物执行/存储/下载服务；sessionmaker/store/runner 可注入便于单测。"""
+
+    def __init__(self, sessionmaker: Any = None, store: Any = None,
+                 runner: SandboxRunner | None = None, bucket: str | None = None) -> None:
+        self._sm = sessionmaker
+        self._store_obj = store
+        self._runner = runner
+        self._bucket = bucket
+
+    def _session(self):
+        if self._sm is not None:
+            return self._sm()
+        from backend.shared.persistence import base as pbase
+
+        return pbase._get_default_sessionmaker()()
+
+    def _store(self) -> Any:
+        if self._store_obj is not None:
+            return self._store_obj
+        return ArtifactStore(self._bucket or artifact_bucket())
+
+    def _runner_obj(self) -> SandboxRunner:
+        if self._runner is not None:
+            return self._runner
+        return get_default_runner()
+
+    @staticmethod
+    def artifact_view(row: AgentArtifact) -> dict[str, Any]:
+        download_url = f"/api/v1/agent-artifacts/{row.public_id}/download"
+        return {
+            "artifact_id": row.public_id,
+            "name": row.filename,
+            "filename": row.filename,
+            "extension": row.extension,
+            "content_type": row.content_type,
+            "size": int(row.size_bytes or 0),
+            "size_bytes": int(row.size_bytes or 0),
+            "sha256": row.sha256,
+            "status": "READY",
+            "download_url": download_url,
+        }
+
+    # ---- 工具执行入口 --------------------------------------------------------
+
+    def generate_python(self, args: dict[str, Any], *, user_id: int,
+                        run_id: int | None = None,
+                        tool_invocation_id: int | None = None) -> dict[str, Any]:
+        """在独立沙箱子进程执行模型 Python，收集白名单产物并落库/MinIO。
+
+        脚本失败/超时/无产物均返回 ok=False + stderr 尾部（供智能体循环回传模型重试），
+        不抛异常击穿 run；只有参数缺失按校验错误返回结构化结果。
+        """
+        args = args if isinstance(args, dict) else {}
+        code = args.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return self._failure(
+                "missing_code", "缺少可执行 Python 代码 code",
+                stderr="缺少非空参数 code（完整可执行 Python 代码）")
+        timeout_s = args.get("timeout_s")
+        if timeout_s is not None:
+            try:
+                timeout_s = float(timeout_s)
+            except (TypeError, ValueError):
+                timeout_s = None
+        try:
+            result = self._runner_obj().run(code, timeout_s=timeout_s)
+        except SandboxError as exc:
+            return self._failure(str(exc), "文件生成执行器不可用", stderr=str(exc))
+        except Exception as exc:  # noqa: BLE001 —— 执行器异常降级，不击穿 run
+            logger.warning("artifact runner crashed", exc_info=True)
+            return self._failure(
+                "runner_error", "文件生成执行器内部错误",
+                stderr=f"{type(exc).__name__}: {exc}")
+
+        base = {
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+            "duration_ms": result.duration_ms,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "error_reason": result.error_reason,
+        }
+        if not result.ok:
+            if result.timed_out:
+                message = "文件生成超时，已强杀进程树"
+            elif result.error_reason:
+                message = f"文件生成失败（{result.error_reason}）"
+            else:
+                message = "文件生成脚本执行失败"
+            return {
+                **base,
+                "ok": False,
+                "message": message,
+                "artifacts": [],
+                "artifact_count": 0,
+            }
+        if not result.artifacts:
+            hint = ("脚本执行成功但未在当前工作目录生成白名单产物"
+                    "（可生成 docx/pptx/xlsx/csv/pdf/png/jpg/md/txt）")
+            stderr = (result.stderr + "\n" + hint).strip() if result.stderr else hint
+            return {
+                **base,
+                "ok": False,
+                "error_reason": "no_artifacts",
+                "message": "脚本未生成可交付文件",
+                "stderr": stderr[-DEFAULT_STDERR_CHARS:],
+                "artifacts": [],
+                "artifact_count": 0,
+            }
+        try:
+            rows = self._persist(
+                user_id=user_id, run_id=run_id, artifacts=result.artifacts,
+                tool_invocation_id=tool_invocation_id)
+        except Exception as exc:  # noqa: BLE001 —— 存储失败结构化回传模型
+            logger.warning("persist agent artifacts failed", exc_info=True)
+            return {
+                **base,
+                "ok": False,
+                "error_reason": "artifact_save_failed",
+                "message": "产物保存失败",
+                "stderr": (result.stderr + f"\nartifact_save_failed: {exc}").strip()
+                [-DEFAULT_STDERR_CHARS:],
+                "artifacts": [],
+                "artifact_count": 0,
+            }
+        views = [self.artifact_view(row) for row in rows]
+        return {
+            **base,
+            "ok": True,
+            "message": f"已生成 {len(views)} 个文件",
+            "artifacts": views,
+            "artifact_count": len(views),
+        }
+
+    @staticmethod
+    def _failure(reason: str, message: str, *, stderr: str = "") -> dict[str, Any]:
+        return {
+            "ok": False,
+            "exit_code": None,
+            "timed_out": False,
+            "duration_ms": 0,
+            "stdout": "",
+            "stderr": stderr[-DEFAULT_STDERR_CHARS:],
+            "error_reason": reason,
+            "message": message,
+            "artifacts": [],
+            "artifact_count": 0,
+        }
+
+    def _persist(self, *, user_id: int, run_id: int | None,
+                 artifacts: list[ArtifactData],
+                 tool_invocation_id: int | None = None) -> list[AgentArtifact]:
+        conversation_id: int | None = None
+        if run_id is not None:
+            conversation_id = self._conversation_id_for_run(run_id)
+        store = self._store()
+        bucket = self._bucket or artifact_bucket()
+        rows: list[AgentArtifact] = []
+        uploaded_keys: list[str] = []
+        try:
+            with self._session() as session, session.begin():
+                for data in artifacts:
+                    public_id = new_public_id()
+                    key = (f"agent-artifacts/{user_id}/{run_id or 'adhoc'}/"
+                           f"{public_id}/{data.filename}")
+                    store.put_bytes(key, data.data, data.content_type)
+                    uploaded_keys.append(key)
+                    row = AgentArtifact(
+                        public_id=public_id,
+                        run_id=run_id,
+                        tool_invocation_id=tool_invocation_id,
+                        conversation_id=conversation_id,
+                        message_id=None,
+                        user_id=user_id,
+                        filename=data.filename,
+                        extension=data.extension,
+                        content_type=data.content_type,
+                        size_bytes=data.size,
+                        sha256=data.sha256,
+                        bucket=bucket,
+                        object_key=key,
+                        status="ACTIVE",
+                        revision=1,
+                        created_by=str(user_id),
+                        updated_by=str(user_id),
+                    )
+                    session.add(row)
+                    session.flush()
+                    rows.append(row)
+            return rows
+        except Exception:
+            # 回滚已上传对象，避免 DB 失败留下孤儿文件
+            remover = getattr(store, "remove_object", None)
+            if callable(remover):
+                for key in uploaded_keys:
+                    try:
+                        remover(key)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("cleanup orphan artifact failed key=%s", key)
+            raise
+
+    def _conversation_id_for_run(self, run_id: int) -> int | None:
+        try:
+            with self._session() as session:
+                row = session.execute(text(
+                    "SELECT conversation_id, session_id FROM agent_run "
+                    "WHERE run_id = :rid"), {"rid": int(run_id)}).first()
+                if row is None:
+                    return None
+                return row[0] if row[0] is not None else row[1]
+        except Exception:  # noqa: BLE001 —— 关联读取失败不阻断产物保存
+            logger.debug("resolve run conversation failed run_id=%s", run_id,
+                         exc_info=True)
+            return None
+
+    # ---- 关联回写 ------------------------------------------------------------
+
+    def link_invocation(self, run_id: int | None, invocation_id: int | None) -> None:
+        """把当前 run 尚未关联调用的产物绑定到本次 tool_invocation。"""
+        if run_id is None or invocation_id is None:
+            return
+        try:
+            with self._session() as session, session.begin():
+                session.execute(
+                    update(AgentArtifact)
+                    .where(
+                        AgentArtifact.run_id == int(run_id),
+                        AgentArtifact.tool_invocation_id.is_(None))
+                    .values(tool_invocation_id=int(invocation_id),
+                            updated_at=utcnow(), updated_by="agent"))
+        except Exception:  # noqa: BLE001 —— 关联落库失败仅告警，不阻断 tool 成功
+            logger.warning("link artifact invocation failed run_id=%s inv=%s",
+                           run_id, invocation_id, exc_info=True)
+
+    def bind_message(self, run_id: int | None, message_public_id: str) -> None:
+        """最终 assistant 消息落库后，把本 run 产物关联到 message/conversation。"""
+        if run_id is None or not message_public_id:
+            return
+        try:
+            with self._session() as session, session.begin():
+                row = session.execute(text(
+                    "SELECT message_id, session_id FROM message "
+                    "WHERE public_id = :pid"), {"pid": str(message_public_id)}).first()
+                if row is None:
+                    return
+                message_id, session_id = int(row[0]), int(row[1])
+                session.execute(
+                    update(AgentArtifact)
+                    .where(
+                        AgentArtifact.run_id == int(run_id),
+                        AgentArtifact.message_id.is_(None))
+                    .values(message_id=message_id, conversation_id=session_id,
+                            updated_at=utcnow(), updated_by="agent"))
+        except Exception:  # noqa: BLE001
+            logger.warning("bind artifacts to message failed run_id=%s msg=%s",
+                           run_id, message_public_id, exc_info=True)
+
+    # ---- 鉴权读取/下载/临时签名 ---------------------------------------------
+
+    def _get_owned(self, session: Any, artifact_id: str, user_id: int) -> AgentArtifact:
+        row = session.execute(
+            select(AgentArtifact).where(AgentArtifact.public_id == str(artifact_id))
+        ).scalar_one_or_none()
+        if row is None or row.status != "ACTIVE" or int(row.user_id) != int(user_id):
+            raise ApiError("COMMON-0404", details={
+                "resource": "agent_artifact", "artifact_id": str(artifact_id)})
+        return row
+
+    def get_artifact(self, artifact_id: str, user_id: int) -> AgentArtifact:
+        with self._session() as session:
+            return self._get_owned(session, artifact_id, user_id)
+
+    def download(self, artifact_id: str, user_id: int) -> tuple[AgentArtifact, bytes]:
+        row = self.get_artifact(artifact_id, user_id)
+        try:
+            data = self._store().get_bytes(row.object_key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("read artifact object failed key=%s", row.object_key,
+                           exc_info=True)
+            raise ApiError("COMMON-0500", details={
+                "resource": "agent_artifact", "reason": "storage_read_failed"}) from exc
+        return row, data
+
+    def signed_url(self, artifact_id: str, user_id: int,
+                   expires_s: int | None = None) -> dict[str, Any]:
+        row = self.get_artifact(artifact_id, user_id)
+        ttl = sign_ttl_s() if expires_s is None else max(30, min(int(expires_s), MAX_SIGN_TTL_S))
+        try:
+            url = self._store().presigned_get_url(row.object_key, ttl)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("presign artifact failed key=%s", row.object_key,
+                           exc_info=True)
+            raise ApiError("COMMON-0500", details={
+                "resource": "agent_artifact", "reason": "presign_failed"}) from exc
+        expires_at = utcnow() + timedelta(seconds=ttl)
+        return {
+            "artifact_id": row.public_id,
+            "filename": row.filename,
+            "url": str(url),
+            "expires_in": ttl,
+            "expires_at": expires_at.isoformat(),
+        }
+
+    @staticmethod
+    def content_disposition(filename: str) -> str:
+        """安全 Content-Disposition：ASCII 回退 + RFC 5987 UTF-8 文件名。"""
+        safe = filename.replace("\\", "_").replace("/", "_").replace('"', "_")
+        ascii_name = safe.encode("ascii", "replace").decode("ascii").replace("?", "_")
+        return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(safe)}"

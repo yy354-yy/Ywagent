@@ -879,6 +879,10 @@ def authorized_assistant(user_id: int, tool: str | None = None) -> dict:
     else:
         names.intersection_update(name for name, enabled in switches.items() if enabled is True)
     names = {name for name in names if switches.get(name, True) is True}
+    # Item68：内置受控文件生成工具随平台升级默认可用（旧发布快照无需重发即可生效；
+    # 管理员显式在 tool_enabled 中置 false 可关闭）。
+    if switches.get("artifact.python_generate", True) is True:
+        names.add("artifact.python_generate")
     if not has_knowledge:
         snapshot["retrieval_notice"] = "当前智能体未绑定知识库。"
     elif not snapshot["knowledge_set_ids"]:

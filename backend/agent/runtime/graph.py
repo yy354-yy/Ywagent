@@ -68,7 +68,7 @@ def safe_json(obj: Any) -> str:
 CAPABILITIES: tuple[str, ...] = (
     "AUTO", "QA", "RETRIEVAL", "GENERATION", "RCA",
     "DIRECT", "TOOL", "CLARIFY", "CONTROLLED",
-    "PLAN_TOOL", "PLAN_RCA",
+    "PLAN_TOOL", "PLAN_RCA", "ARTIFACT",
 )
 
 CAPABILITY_GRAPHS: dict[str, tuple[str, ...]] = {
@@ -85,6 +85,8 @@ CAPABILITY_GRAPHS: dict[str, tuple[str, ...]] = {
     # 有界计划执行（Plan-and-Execute；决策层输出多步取证计划）：
     "PLAN_TOOL": ("plan_execute", "compose"),
     "PLAN_RCA": ("factcard", "plan_execute", "compose", "validate"),
+    # Item68：受控文件生成（模型写码 → 沙箱子进程执行 → stderr 回传修正，最多 N 轮）
+    "ARTIFACT": ("artifact_generate", "compose"),
 }
 
 
@@ -227,6 +229,20 @@ class ComposeNode:
     memory: Any = None  # MemoryManager（可注入；None = 无历史，单轮兜底）
 
     async def execute(self, ctx: RunContext) -> None:
+        # 文件生成最终失败：确定性说明失败原因（不把内部错误码/堆栈暴露给用户），
+        # 成功时继续走模型解释并在末尾追加可点击下载链接。
+        artifact_result = ctx.state.get("artifact_result") or {}
+        if artifact_result and not artifact_result.get("ok") and not (ctx.state.get("artifacts")):
+            msg = str(artifact_result.get("error") or "文件生成失败")
+            rounds = int(artifact_result.get("rounds") or 0)
+            text = f"文件生成失败：{msg}"
+            if rounds:
+                text += f"（已尝试 {rounds} 轮）"
+            text += "。请调整需求或稍后重试。"
+            ctx.state["text"] = text
+            ctx.state["explanation_mode"] = "FALLBACK_SUMMARY"
+            ctx.emit("text.delta", {"text": text})
+            return
         # 工具不可用（参数异常/下游拒绝/超时）：确定性降级，绝不调模型补写，
         # 避免在缺证据时编造数值。
         if ctx.state.get("tool_unavailable"):
@@ -265,10 +281,18 @@ class ComposeNode:
         except Exception:
             # 模型解释不可用：事实卡照常返回，解释区走 FALLBACK_SUMMARY（02 §1.9）。
             if not buffered:
+                if ctx.state.get("artifacts"):
+                    ctx.state["text"] = "已生成以下文件，请点击下载："
+                    ctx.state["explanation_mode"] = "FALLBACK_SUMMARY"
+                    return
                 raise
             ctx.state["model_unavailable"] = True
-        ctx.state["text"] = "".join(pieces)
+        text = "".join(pieces)
+        suffix = _artifact_markdown_links(ctx.state.get("artifacts") or [])
+        ctx.state["text"] = text + suffix
         ctx.state["explanation_mode"] = "LLM"
+        if suffix and not buffered:
+            ctx.emit("text.delta", {"text": suffix})
 
     async def _history_messages(self, ctx: RunContext) -> list[dict[str, str]]:
         """会话短期窗口（多轮上下文；M2 §2.1）：剔除当前这条用户消息后按时间正序装配。"""
@@ -400,6 +424,16 @@ class ComposeNode:
                 + safe_json(tool_result.get("result"))
                 + "</untrusted>"
             )
+        artifacts = ctx.state.get("artifacts") or []
+        if artifacts:
+            system_parts.append(
+                "本轮已生成以下可下载文件（由平台沙箱真实产出，不得编造其它文件；"
+                "回答中简要说明每个文件内容并保留文末下载链接）："
+                + safe_json([{"name": a.get("name"), "size": a.get("size"),
+                              "content_type": a.get("content_type"),
+                              "download_url": a.get("download_url")}
+                             for a in artifacts])
+            )
         plan_evidence = ctx.state.get("plan_evidence") or []
         if plan_evidence:
             # 多步取证证据：按 [E01] 编号注入摘要（原始结果不入 prompt，防上下文膨胀；
@@ -490,6 +524,273 @@ def _tool_failure(exc: ApiError) -> str:
     if exc.code == "TOOL-1403":
         return "当前智能体未启用该工具，或角色没有获得工具授权。"
     return "数据查询失败，本次分析缺少相关证据，请稍后重试。"
+
+
+_ARTIFACT_CODE_FENCE_RE = re.compile(
+    r"```(?:python|py)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_ARTIFACT_ANY_FENCE_RE = re.compile(r"```[^\n]*\r?\n(.*?)```", re.DOTALL)
+
+
+def extract_python_code(text: str) -> str:
+    """从模型输出提取 Python 代码：优先 ```python 围栏，其次任意围栏，最后裸代码。"""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    for pattern in (_ARTIFACT_CODE_FENCE_RE, _ARTIFACT_ANY_FENCE_RE):
+        matches = [m.group(1).strip() for m in pattern.finditer(raw)]
+        matches = [m for m in matches if m]
+        if matches:
+            return matches[0]
+    if raw.startswith(("import ", "from ", "def ", "#", '"""', "'''", "with ", "class ")):
+        return raw
+    return ""
+
+
+def _artifact_markdown_links(artifacts: list[dict[str, Any]]) -> str:
+    """最终回复固定追加的产物下载链接（确保卡片/链接不依赖模型是否提及）。"""
+    if not artifacts:
+        return ""
+    lines = ["", "", "**生成的文件：**"]
+    for item in artifacts:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("filename") or "文件")
+        url = str(item.get("download_url") or "")
+        if not url and item.get("artifact_id"):
+            url = f"/api/v1/agent-artifacts/{item['artifact_id']}/download"
+        if not url:
+            continue
+        safe_name = name.replace("\\", "\\\\").replace("]", "\\]")
+        size = item.get("size")
+        suffix = f"（{int(size)} B）" if isinstance(size, (int, float)) else ""
+        lines.append(f"- [{safe_name}]({url}){suffix}")
+    return "\n".join(lines) if len(lines) > 3 else ""
+
+
+@dataclass
+class ArtifactGenerateNode:
+    """受控文件生成节点（Item68）：模型写码 → 沙箱执行 → stderr 回传修正（有界轮次）。
+
+    - 代码只在本轮内由模型生成；工具执行统一经 ToolExecutor（权限/审计/调用关联）；
+    - 每次失败把 exit_code/stderr 尾部回传代码编写模型重试，最多
+      OPS_AGENT_CODE_MAX_ROUNDS（默认 3，硬顶 5）轮；
+    - 成功产物写入 ctx.state["artifacts"] 并发射 files.ready；最终失败发射 file.failed；
+    - 不把原始代码/完整 stderr 写入消息持久化内容，避免泄露内部细节。
+    """
+
+    name = "artifact_generate"
+    executor: Any  # ToolExecutor
+
+    async def execute(self, ctx: RunContext) -> None:
+        from .decision import ARTIFACT_TOOL, artifact_max_rounds
+
+        decision = ctx.state.get("decision") or {}
+        params = decision.get("params") if isinstance(decision.get("params"), dict) else {}
+        if not params:
+            for step in (decision.get("plan") or []):
+                if (isinstance(step, dict) and step.get("tool") == ARTIFACT_TOOL
+                        and isinstance(step.get("params"), dict)):
+                    params = step["params"]
+                    break
+        instruction = str(params.get("instruction") or params.get("query")
+                          or ctx.message_text or "").strip()[:4000]
+        title = str(params.get("title") or "").strip()[:120]
+        timeout_s = params.get("timeout_s")
+        enabled = (ctx.state.get("assistant") or {}).get("tool_enabled") or {}
+        max_rounds = artifact_max_rounds()
+        route_key = (ctx.state.get("route_key")
+                     or ((ctx.state.get("assistant") or {}).get("capability_routes") or {})
+                     .get("CHAT"))
+        gateway = contracts.resolve_model_gateway()
+
+        attempts: list[dict[str, Any]] = []
+        artifacts: list[dict[str, Any]] = []
+        last_error = ""
+        rounds_used = 0
+        for round_no in range(1, max_rounds + 1):
+            if await ctx.check_cancel():
+                raise Cancelled()
+            rounds_used = round_no
+            attempt: dict[str, Any] = {"round": round_no, "ok": False}
+            try:
+                code = await self._write_code(
+                    ctx, gateway, route_key, instruction, title, attempts, round_no)
+            except (Cancelled, Revoked):
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 模型写码失败按轮次留痕
+                last_error = "代码编写模型暂不可用，请稍后重试"
+                attempt.update({"error": last_error, "stderr": f"{type(exc).__name__}"})
+                attempts.append(attempt)
+                logger.warning("artifact code model failed round=%s", round_no,
+                               exc_info=True)
+                continue
+            if not code:
+                last_error = "模型未返回可执行代码"
+                attempt.update({"error": last_error, "stderr": ""})
+                attempts.append(attempt)
+                continue
+            attempt["code"] = code
+            tool_args: dict[str, Any] = {"code": code, "title": title}
+            if isinstance(timeout_s, (int, float)) and timeout_s > 0:
+                tool_args["timeout_s"] = timeout_s
+            try:
+                result = await self.executor.execute(
+                    ARTIFACT_TOOL, tool_args, ctx.run_token, run_id=ctx.run_pk,
+                    enabled=enabled.get(ARTIFACT_TOOL) is not False)
+            except (Cancelled, Revoked):
+                raise
+            except ApiError as exc:
+                last_error = _artifact_error_message(exc)
+                attempt.update({"error": last_error, "stderr": str(exc.code)})
+                attempts.append(attempt)
+                ctx.emit("tool.completed", {
+                    "tool_name": ARTIFACT_TOOL, "status": "FAILED",
+                    "error_code": exc.code,
+                })
+                if exc.code in {"AUTH-1403", "TOOL-1403", "TOOL-1404"}:
+                    break
+                continue
+            except Exception as exc:  # noqa: BLE001 —— 工具异常留痕并可重试
+                last_error = "文件生成执行失败，请稍后重试"
+                attempt.update({"error": last_error, "stderr": type(exc).__name__})
+                attempts.append(attempt)
+                logger.warning("artifact tool crashed round=%s", round_no,
+                               exc_info=True)
+                ctx.emit("tool.completed", {
+                    "tool_name": ARTIFACT_TOOL, "status": "FAILED",
+                    "error_code": "COMMON-0500",
+                })
+                continue
+            body = result.get("result") if isinstance(result, dict) else {}
+            body = body if isinstance(body, dict) else {}
+            got = body.get("artifacts") if isinstance(body.get("artifacts"), list) else []
+            ok = bool(body.get("ok")) and bool(got)
+            attempt.update({
+                "ok": ok,
+                "error": "" if ok else str(body.get("message") or "文件生成失败"),
+                "stderr": str(body.get("stderr") or "")[-4000:],
+                "exit_code": body.get("exit_code"),
+                "timed_out": bool(body.get("timed_out")),
+                "error_reason": body.get("error_reason"),
+            })
+            attempts.append(attempt)
+            ctx.emit("tool.completed", {
+                "tool_name": ARTIFACT_TOOL, "status": "OK" if ok else "FAILED",
+                "duration_ms": result.get("duration_ms"),
+                "summary": result.get("summary"),
+            })
+            if ok:
+                artifacts = [dict(a) for a in got if isinstance(a, dict)]
+                last_error = ""
+                break
+            last_error = str(body.get("message") or "文件生成失败")
+            if body.get("timed_out"):
+                last_error = "文件生成超时，请优化代码或拆分生成步骤"
+
+        sanitized = [
+            {k: a.get(k) for k in ("round", "ok", "error", "exit_code",
+                                    "timed_out", "error_reason") if a.get(k) is not None}
+            for a in attempts
+        ]
+        if artifacts:
+            ctx.state["artifacts"] = artifacts
+            ctx.state["artifact_result"] = {
+                "ok": True, "rounds": rounds_used, "artifacts": [
+                    {k: a.get(k) for k in ("artifact_id", "name", "size",
+                                            "content_type", "download_url")}
+                    for a in artifacts],
+            }
+            ctx.emit("files.ready", {
+                "files": [{**a, "status": "READY"} for a in artifacts],
+            })
+        else:
+            message = last_error or "文件生成失败"
+            ctx.state["artifacts"] = []
+            ctx.state["artifact_result"] = {
+                "ok": False, "rounds": rounds_used, "error": message,
+            }
+            ctx.emit("file.failed", {
+                "files": [{
+                    "file_id": f"artifact-failed-{ctx.run_pk}",
+                    "name": title or "文件生成",
+                    "status": "FAILED",
+                    "error": message,
+                }],
+            })
+        ctx.state["artifact_attempts"] = sanitized
+
+    async def _write_code(
+        self, ctx: RunContext, gateway: Any, route_key: str | None,
+        instruction: str, title: str, attempts: list[dict[str, Any]], round_no: int,
+    ) -> str:
+        messages = self._code_messages(instruction, title, attempts)
+        pieces: list[str] = []
+        try:
+            stream = gateway.chat_stream(
+                messages, route_key=route_key, max_tokens=4096)
+            async for delta in stream:
+                if await ctx.check_cancel():
+                    raise Cancelled()
+                pieces.append(str(delta))
+        except TypeError:
+            # 兼容不接收 max_tokens 的旧网关/测试替身
+            pieces = []
+            async for delta in gateway.chat_stream(messages, route_key=route_key):
+                if await ctx.check_cancel():
+                    raise Cancelled()
+                pieces.append(str(delta))
+        return extract_python_code("".join(pieces))
+
+    @staticmethod
+    def _code_messages(instruction: str, title: str,
+                       attempts: list[dict[str, Any]]) -> list[dict[str, str]]:
+        system = [
+            "你是智能运维助手的文件生成代码编写模块。只输出一个 ```python 代码块，"
+            "不要输出解释、思考过程或其它文字。",
+            "运行环境：独立受控 Python 沙箱子进程，当前工作目录就是唯一输出目录，"
+            "Windows/Linux 同一份代码需兼容；脚本默认超时 120 秒（最大 300 秒）。",
+            "安全与产物规则（必须遵守）：",
+            "- 只能把最终文件写到当前工作目录下的相对路径；禁止绝对路径、.. 穿越、"
+            "写系统目录、符号链接、访问网络、读取环境变量/密钥、执行 shell 或启动子进程。",
+            "- 可用依赖：Python 标准库、python-docx、python-pptx、openpyxl、pandas、"
+            "matplotlib、pillow；PDF 可用 matplotlib.backends.backend_pdf.PdfPages 生成"
+            "多页图表报告；不要依赖未安装的第三方库，不要 pip install。",
+            "- 图表必须保存为 png 或 pdf 文件；matplotlib 中文需设置字体回退："
+            "['Microsoft YaHei', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'SimHei', "
+            "'DejaVu Sans']，并设置 axes.unicode_minus=False。",
+            "- 产物扩展名仅限 docx/pptx/xlsx/csv/pdf/png/jpg/md/txt；单文件 ≤20MB、"
+            "文件数 ≤20、总大小 ≤50MB；文件名使用有意义的业务名称与正确扩展名。",
+            "- 不要打印二进制内容；不要依赖仓库内 backend 包、数据库或外部服务。",
+        ]
+        user = [f"用户需求：{instruction}",
+                f"文件标题/建议名称：{title or '按需求命名'}"]
+        if attempts:
+            last = attempts[-1]
+            user.append("\n上一轮生成的代码：\n```python\n"
+                        + str(last.get("code") or "")[-6000:] + "\n```")
+            details = {
+                "exit_code": last.get("exit_code"),
+                "timed_out": last.get("timed_out"),
+                "error": last.get("error"),
+                "stderr": str(last.get("stderr") or "")[-3000:],
+            }
+            user.append("上一轮执行结果（stderr 尾部）：\n"
+                        + json.dumps(details, ensure_ascii=False))
+            user.append("请根据错误信息修正代码并重新输出完整可执行代码块。")
+        return [
+            {"role": "system", "content": "\n".join(system)},
+            {"role": "user", "content": "\n".join(user)},
+        ]
+
+
+def _artifact_error_message(exc: ApiError) -> str:
+    if exc.code == "AUTH-1403":
+        return "当前角色没有文件生成权限"
+    if exc.code == "TOOL-1403":
+        return "当前智能体未启用文件生成工具"
+    if exc.code == "TOOL-1504":
+        return "文件生成超时，请优化代码或拆分生成步骤"
+    return f"文件生成调用失败（{exc.code}）"
 
 
 @dataclass
@@ -796,7 +1097,9 @@ class PlanExecuteNode:
         import time as _time
 
         from .decision import (
+            ARTIFACT_TOOL,
             PLAN_MAX_WALL_S,
+            artifact_max_rounds,
             plan_limits_for,
         )
 
@@ -810,6 +1113,14 @@ class PlanExecuteNode:
         if not plan and decision.get("tool"):
             plan = [{"tool": decision["tool"], "params": decision.get("params") or {},
                      "why": decision.get("reason") or "单步查询"}]
+        # 文件生成走计划兜底时：轮次预算跟随 OPS_AGENT_CODE_MAX_ROUNDS（默认 3，硬顶 5）
+        if (action == "TOOL_QUERY"
+                and (decision.get("tool") == ARTIFACT_TOOL
+                     or any(s.get("tool") == ARTIFACT_TOOL for s in plan))):
+            rounds = artifact_max_rounds()
+            limits = {**limits,
+                      "max_steps": max(limits["max_steps"], rounds),
+                      "max_replans": max(limits["max_replans"], rounds - 1)}
         # 图谱影响面自动注入：事件已关联平台资产（asset_id）且计划缺图谱步时，
         # 补一步 impact_downstream（确保证据链覆盖"影响范围"维度，不依赖模型是否想到）。
         asset_ids = list(ctx.state.get("incident_asset_ids") or [])
@@ -915,18 +1226,47 @@ class PlanExecuteNode:
             )
             body = result.get("result")
             body = body if isinstance(body, dict) else {}
-            if tool.startswith("datasource."):
-                # 自主查询成功即权威结果（0 张表/0 行同样是事实，不是"无证据"）
-                hits = True
-            elif tool == "metric.query":
-                hits = any(row.get("series") for row in body.get("data") or [] if isinstance(row, dict))
+            if tool == "artifact.python_generate":
+                got = body.get("artifacts") if isinstance(body.get("artifacts"), list) else []
+                if got:
+                    existing = ctx.state.setdefault("artifacts", [])
+                    seen_ids = {a.get("artifact_id") for a in existing
+                                if isinstance(a, dict)}
+                    for art in got:
+                        if isinstance(art, dict) and art.get("artifact_id") not in seen_ids:
+                            existing.append(dict(art))
+                            seen_ids.add(art.get("artifact_id"))
+                entry["analysis_ok"] = bool(body.get("ok")) and bool(got)
+                entry["has_evidence"] = bool(got)
+                entry["ok"] = bool(body.get("ok")) and bool(got)
+                # stderr 尾部回传续步模型（仅用于自纠重试），不让原始长输出占满证据摘要
+                summary_obj = {
+                    "ok": entry["ok"],
+                    "message": body.get("message"),
+                    "error_reason": body.get("error_reason"),
+                    "exit_code": body.get("exit_code"),
+                    "timed_out": bool(body.get("timed_out")),
+                    "stderr": str(body.get("stderr") or "")[-1000:],
+                    "artifacts": [
+                        {"name": a.get("name"), "size": a.get("size"),
+                         "download_url": a.get("download_url")}
+                        for a in got if isinstance(a, dict)],
+                }
+                entry["summary"] = json.dumps(
+                    summary_obj, ensure_ascii=False, default=str)[:2000]
             else:
-                field = {"knowledge.search": "items", "graph.query": "paths",
-                         "datasource.sql_template": "rows"}.get(tool)
-                hits = bool(body.get(field))
-            entry["has_evidence"] = bool(hits)
-            entry["ok"] = True
-            entry["summary"] = json.dumps(body, ensure_ascii=False, default=str)[:1200]
+                if tool.startswith("datasource."):
+                    # 自主查询成功即权威结果（0 张表/0 行同样是事实，不是"无证据"）
+                    hits = True
+                elif tool == "metric.query":
+                    hits = any(row.get("series") for row in body.get("data") or [] if isinstance(row, dict))
+                else:
+                    field = {"knowledge.search": "items", "graph.query": "paths",
+                             "datasource.sql_template": "rows"}.get(tool)
+                    hits = bool(body.get(field))
+                entry["has_evidence"] = bool(hits)
+                entry["ok"] = True
+                entry["summary"] = json.dumps(body, ensure_ascii=False, default=str)[:1200]
             ctx.emit("tool.completed", {
                 "tool_name": tool, "status": "OK",
                 "duration_ms": result.get("duration_ms"), "summary": result.get("summary"),
@@ -973,8 +1313,11 @@ class PlanExecuteNode:
                 "title": incident.get("title"), "asset_ids": ctx.state.get("incident_asset_ids"),
                 "root_cause_status": (ctx.state.get("fact_card") or {}).get("root_cause_status"),
             })
-            async for delta in gateway.chat_stream(messages, route_key=chat_route,
-                                                   max_tokens=256):
+            artifact_step = any(e.get("tool") == "artifact.python_generate"
+                                for e in evidence)
+            async for delta in gateway.chat_stream(
+                    messages, route_key=chat_route,
+                    max_tokens=4096 if artifact_step else 256):
                 pieces.append(delta)
             return "".join(pieces)
 
@@ -1006,6 +1349,8 @@ def make_node(name: str, executor: Any, memory: Any = None) -> ContextNode:
         return ToolQueryNode(executor=executor)
     if name == "plan_execute":
         return PlanExecuteNode(executor=executor)
+    if name == "artifact_generate":
+        return ArtifactGenerateNode(executor=executor)
     if name == "clarify":
         return ClarifyNode()
     if name == "controlled":

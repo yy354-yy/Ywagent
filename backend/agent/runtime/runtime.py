@@ -590,7 +590,25 @@ class AgentRuntime:
         if violations:
             # 只记规则与命中项（可判定、无原始模型文本重放）
             content["validation_violations"] = violations
+        artifacts = [a for a in (ctx.state.get("artifacts") or []) if isinstance(a, dict)]
+        if artifacts:
+            # 最终消息携带文件卡片元数据（历史接口/前端卡片消费；不存原始字节）
+            content["artifacts"] = artifacts
+        artifact_result = ctx.state.get("artifact_result")
+        if isinstance(artifact_result, dict) and artifact_result:
+            content["artifact_result"] = {
+                k: artifact_result.get(k) for k in ("ok", "rounds", "error")
+                if artifact_result.get(k) is not None
+            }
         message_public_id = self._append_assistant_message(session_public_id, run_public_id, content)
+        if artifacts and message_public_id:
+            # 产物 <-> 最终消息关联（DB 记录 message_id/conversation_id）
+            try:
+                contracts.contract_impl("artifact").bind_message(
+                    ctx.run_pk, message_public_id)
+            except Exception:  # noqa: BLE001 —— 关联失败不阻断终态
+                logger.debug("bind artifacts to message failed run=%s", run_public_id,
+                             exc_info=True)
         # 上下文管理：记录本轮决策与证据摘要（失败仅日志）；放在终态标记**之前**，
         # 避免拉大「终态可见 → 会话锁释放」的窗口（e2e 复用锁语义依赖）。
         try:

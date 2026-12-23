@@ -511,6 +511,7 @@ class ConversationService:
             "SELECT public_id, role, content, created_at FROM message WHERE session_id = :id "
             "ORDER BY message_id DESC LIMIT :limit"
         ), {"id": conversation.session_id, "limit": limit}).all()
+        # Item68：assistant 消息若含生成文件产物，DTO 顶层携带 artifacts（文件卡片/下载）
         messages: list[dict[str, Any]] = []
         for row in rows:
             metadata = {"message_id": row.public_id, "created_at": row.created_at, "role": row.role}
@@ -522,6 +523,10 @@ class ConversationService:
             except ValueError:
                 continue
             if isinstance(saved, dict) and saved.get("perm_version") == perm_version:
-                messages.append({**metadata, "content": saved.get("text", ""),
-                                 "citations": saved.get("citations", [])})
+                view = {**metadata, "content": saved.get("text", ""),
+                        "citations": saved.get("citations", [])}
+                artifacts = saved.get("artifacts")
+                if isinstance(artifacts, list) and artifacts:
+                    view["artifacts"] = artifacts
+                messages.append(view)
         return messages

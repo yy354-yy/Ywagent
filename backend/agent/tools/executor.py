@@ -12,6 +12,7 @@ TOOL-1422）→ 摘要（≤200）→ 写 tool_invocation。
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -26,14 +27,16 @@ from backend.shared.common.timeutil import utcnow
 from ..models import ToolInvocation
 from .registry import ToolRegistry, ToolSpec
 
+logger = logging.getLogger(__name__)
+
 
 def _write_invocation(
     sessionmaker: Any, run_id: int, spec: ToolSpec, args_digest: str,
     status: str, latency_ms: int | None, summary: str | None, error_code: str | None,
-) -> None:
-    """tool_invocation 审计行（只存摘要不存原始结果，06 §12.13）。"""
+) -> int | None:
+    """tool_invocation 审计行（只存摘要不存原始结果，06 §12.13）；返回主键。"""
     with sessionmaker() as session, session.begin():
-        session.add(ToolInvocation(
+        row = ToolInvocation(
             run_id=run_id,
             tool_name=spec.name,
             tool_version=spec.version,
@@ -47,7 +50,10 @@ def _write_invocation(
             error_code=error_code,
             started_at=utcnow(),
             created_by="agent",
-        ))
+        )
+        session.add(row)
+        session.flush()
+        return getattr(row, "invocation_id", None)
 
 
 def _digest(args: dict[str, Any]) -> str:
@@ -112,6 +118,8 @@ class ToolExecutor:
             raise ApiError("COMMON-0422", details={"tool": name, "missing": missing_keys})
 
         def invoke():
+            if spec.passes_run_id:
+                return handler(args, run_token, run_id=run_id)
             if name != 'graph.query':
                 return handler(args, run_token)
             with observe_channel('graph') as progress:
@@ -137,7 +145,15 @@ class ToolExecutor:
 
         latency_ms = int((time.monotonic() - started) * 1000)
         summary = self._summary(spec, args, result)
-        self._audit(run_id, spec, args_digest, "OK", latency_ms, summary, None)
+        invocation_id = self._audit(
+            run_id, spec, args_digest, "OK", latency_ms, summary, None)
+        if spec.passes_run_id and run_id is not None and invocation_id is not None:
+            # 产物 <-> tool_invocation 关联（失败仅告警，不改变工具成功语义）
+            try:
+                contracts.contract_impl("artifact").link_invocation(run_id, invocation_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("link artifact invocation failed tool=%s run_id=%s",
+                               name, run_id, exc_info=True)
         return {
             "status": "OK",
             "result": result,
@@ -149,10 +165,11 @@ class ToolExecutor:
     def _audit(
         self, run_id: int | None, spec: ToolSpec, args_digest: str,
         status: str, latency_ms: int | None, summary: str | None, error_code: str | None,
-    ) -> None:
+    ) -> int | None:
         if run_id is None:
-            return
-        _write_invocation(self._session(), run_id, spec, args_digest, status, latency_ms, summary, error_code)
+            return None
+        return _write_invocation(
+            self._session(), run_id, spec, args_digest, status, latency_ms, summary, error_code)
 
     @staticmethod
     def _summary(spec: ToolSpec, args: dict[str, Any], result: dict[str, Any]) -> str:
@@ -315,6 +332,31 @@ def declare_default_tools(registry: ToolRegistry) -> None:
         mcp_server="sql_mcp", timeout_s=65.0,
         summary_template="只读查询返回 {result[row_count]} 行",
     ))
+    registry.declare(ToolSpec(
+        name="artifact.python_generate", version="1",
+        description=(
+            "受控 Python 文件生成：在独立沙箱子进程执行 code，产物写到当前工作目录，"
+            "自动收集 docx/pptx/xlsx/csv/pdf/png/jpg/md/txt 到私有产物库并返回下载链接；"
+            "若脚本失败/超时/无产物，按返回的 stderr 修正 code 后重试（有最大轮次）"
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "code": {"type": "string",
+                         "description": "完整可执行 Python 代码；用当前工作目录相对路径写最终文件"},
+                "title": {"type": "string", "description": "产物主题（可选）"},
+                "timeout_s": {"type": "number",
+                              "description": "执行秒数（默认120，最大300）"},
+            },
+            "required": ["code"],
+        },
+        output_schema={"type": "object"},
+        required_permissions=("agent:chat",),
+        contract_method="ArtifactContract.python_generate",
+        mcp_server=None, timeout_s=315.0,
+        summary_template="文件生成：{result[message]}",
+        passes_run_id=True,
+    ))
 
 
 def default_tool_names() -> list[str]:
@@ -366,6 +408,9 @@ def bind_default_tools(registry: ToolRegistry) -> None:
         str(args.get("table") or ""), run_token))
     registry.bind("datasource.query", lambda args, run_token: contracts.contract_impl("datasource").run_query(
         _optional_id(args.get("datasource_id")), str(args.get("sql") or ""), run_token))
+    registry.bind("artifact.python_generate", lambda args, run_token, run_id=None:
+                  contracts.contract_impl("artifact").python_generate(
+                      args, run_token, run_id))
 
 
 def _optional_id(value: Any) -> int | None:

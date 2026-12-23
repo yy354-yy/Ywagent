@@ -1,6 +1,7 @@
 """王国间契约层（shared/contracts）：进程内实现，拆服务时换 HTTP（01 §2.1、02 §3.3）。"""
 
 from backend.shared.contracts.contracts import (
+    ArtifactContract,
     AuthContext,
     AuthorizationContract,
     ConversationContract,
@@ -25,6 +26,7 @@ from backend.shared.contracts.contracts import (
 )
 
 __all__ = [
+    "ArtifactContract",
     "AuthContext",
     "AuthorizationContract",
     "ConversationContract",
