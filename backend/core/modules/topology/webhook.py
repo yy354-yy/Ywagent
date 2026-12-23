@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import secrets
 from typing import Any
@@ -121,10 +120,7 @@ class GraphWebhookService:
         """LLM 分析样例载荷 → 建议字段映射（人工确认后才应用）。"""
         import json as _json
 
-        from backend.core.engines.model_gateway.engine import (
-            CAPABILITY_CHAT,
-            ModelGateway,
-        )
+        from backend.core.engines.model_gateway.engine import ModelGateway
         from backend.core.infrastructure.neo4j.adapter import (
             NODE_LABELS,
             RELATION_TYPES,

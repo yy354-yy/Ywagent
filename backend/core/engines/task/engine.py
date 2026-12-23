@@ -746,9 +746,10 @@ class TaskEngine:
     def delete_job(self, job_id: int, operator: str = "operator") -> dict:
         """删除单条任务记录（仅 PENDING/终态；RUNNING/UNKNOWN → JOB-1411）。
 
-        M4-63：改为**软删除**（写 deleted_at/deleted_by，不物理删），并写一条
-        `job_deleted` 审计；列表默认过滤已删除，可在「已删除」视图恢复。
-        这样误删可追溯、可回滚，也不会再出现「任务中心数据凭空消失」。
+        M4-63：改为**软删除**（写 deleted_at/deleted_by，不物理删）；`job_deleted`
+        审计由 TaskService 负责（保持引擎不依赖 modules）。列表默认过滤已删除，
+        可在「已删除」视图恢复。这样误删可追溯、可回滚，也不会再出现「任务中心
+        数据凭空消失」。
 
         - job_attempt 执行尝试记录保留（软删后仍可查历史）；
         - 存在关联 analysis_run（诊断运行，证据链载体）→ JOB-1411 拒绝删除。
@@ -780,11 +781,10 @@ class TaskEngine:
             ),
             {"i": job_id, "op": operator},
         )
-        self._audit_job("job_deleted", job, operator)
         return {"job_id": job_id, "deleted": True, "deleted_by": operator}
 
     def restore_job(self, job_id: int, operator: str = "operator") -> dict:
-        """恢复软删除的任务（M4-63）：清 deleted_at，写 `job_restored` 审计。"""
+        """恢复软删除的任务（M4-63）：清 deleted_at；`job_restored` 审计由 TaskService 负责。"""
         job = self._load_job(job_id)
         if job.get("deleted_at") is None:
             raise TaskStateError("JOB-1411", details={
@@ -797,29 +797,7 @@ class TaskEngine:
             ),
             {"i": job_id, "op": operator},
         )
-        self._audit_job("job_restored", job, operator)
         return {"job_id": job_id, "restored": True, "restored_by": operator}
-
-    def _audit_job(self, event_code: str, job: dict, operator: str) -> None:
-        """任务删除/恢复留痕（M4-63）：同事务写 audit_log，业务回滚则审计回滚。"""
-        from backend.core.modules.audit.recorder import record
-
-        record(
-            self.session,
-            event_code=event_code,
-            subject_type="USER",
-            subject_id=operator,
-            object_type="job",
-            object_id=str(job["job_id"]),
-            detail={
-                "public_id": job.get("public_id"),
-                "type": job.get("type"),
-                "status": job.get("status"),
-                "business_key": job.get("business_key"),
-                "queue": job.get("queue"),
-            },
-            created_by=operator,
-        )
 
     def delete_jobs(self, job_ids: list[int], operator: str = "operator") -> dict:
         """批量删除：逐条校验状态，可删的删（软删），不可删的收集原因返回。"""

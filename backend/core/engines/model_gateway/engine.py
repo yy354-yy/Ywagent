@@ -1545,7 +1545,7 @@ class AsyncModelGateway(ModelGateway):
                     data = line[len("data:"):].strip()
                     if data == "[DONE]":
                         break
-                    delta = ((chunk_d := json.loads(data)).get("choices") or [{}])[0].get("delta") or {}
+                    delta = (json.loads(data).get("choices") or [{}])[0].get("delta") or {}
                     reasoning = delta.get("reasoning_content") or ""
                     if reasoning:
                         completion_chars += len(reasoning)

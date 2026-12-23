@@ -127,6 +127,6 @@ def test_missing_both_artifacts_hints_two_build_commands(fake_dist):
         bundle_mod.resolve_artifact("aarch64")
     details = exc.value.details
     assert details["reason"] == "probe_binary_missing"
-    assert "build_probe.sh" in details["hint"]
-    assert "build_probe_runtime.py" in details["hint"]
+    assert "packaging/build.sh" in details["hint"]
+    assert "packaging/build_runtime.py" in details["hint"]
     assert "aarch64" in details["hint"]

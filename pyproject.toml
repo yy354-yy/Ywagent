@@ -113,8 +113,6 @@ ignore_imports = [
     "backend.core.modules.datasource.service -> backend.core.modules.identity.service",
     # M1-WO：诊断编排候选落库后调 disposition.execute_intent（03 §21 同事务口径）
     "backend.core.modules.diagnosis.orchestrator -> backend.core.modules.disposition.service",
-    "backend.core.modules.disposition.service -> backend.core.modules.ticket.service",
-    "backend.core.modules.ticket.service -> backend.core.modules.audit.service",
     # M1-PRB：probe 注册下发身份凭证密文（复用 identity AESGCM）、ALERT/RECOVERY 经
     # AlertService 公开接口转标准告警（进程内）、探针操作审计（03 §10.3/§19）
     "backend.core.modules.probe.service -> backend.core.modules.identity.service",
@@ -122,7 +120,6 @@ ignore_imports = [
     "backend.core.modules.probe.service -> backend.core.modules.audit.service",
     # M1-AS/RL：topology 导入经 asset.service 登记资产、release.service 发布激活、
     # topology/release 状态变更记审计（方案 §4.2/§4.3、03 §19）
-    "backend.core.modules.topology.service -> backend.core.modules.asset.service",
     "backend.core.modules.topology.service -> backend.core.modules.release.service",
     "backend.core.modules.topology.service -> backend.core.modules.audit.service",
     "backend.core.modules.release.service -> backend.core.modules.audit.service",
@@ -134,9 +131,6 @@ ignore_imports = [
     "backend.core.modules.openapi.service -> backend.core.modules.assistant.service",
     "backend.core.modules.openapi.service -> backend.core.modules.release.service",
     "backend.core.modules.openapi.service -> backend.core.modules.model.service",
-    # M4-06 外部工单 HTTP 适配器：运行时解密凭据 + 回写审计
-    "backend.core.modules.ticket.http_adapter -> backend.core.modules.identity.service",
-    "backend.core.modules.ticket.http_adapter -> backend.core.modules.audit.service",
     # M4-14 Neo4j 连接：密码存密钥库（identity）+ 连接变更审计
     "backend.core.modules.topology.connection -> backend.core.modules.identity.service",
     "backend.core.modules.topology.connection -> backend.core.modules.audit.service",
