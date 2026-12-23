@@ -92,7 +92,7 @@ def test_default_policy_and_fallback_config():
     policy = normalize_pipeline_policy(None)
     assert policy == DEFAULT_PIPELINE_POLICY
     assert policy["allowed_modes"] == [
-        "GENERAL", "PARENT_CHILD", "HEADING", "SEMANTIC", "QA"]
+        "GENERAL", "PARENT_CHILD", "HEADING", "QA", "SEMANTIC"]
     assert policy["clean_config"] == {"strategy": "STANDARD"}
     assert policy["defaults"]["parent_size"] == 512
     assert policy["llm_failure_policy"] == "FALLBACK"

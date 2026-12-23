@@ -29,7 +29,7 @@ from backend.core.modules.knowledge.planner import (
     normalize_pipeline_policy,
 )
 
-_ALL_FIVE = ["GENERAL", "PARENT_CHILD", "HEADING", "SEMANTIC", "QA"]
+_ALL_FIVE = ["GENERAL", "PARENT_CHILD", "HEADING", "QA", "SEMANTIC"]
 
 
 def _cfg(mode: str) -> dict:
@@ -83,15 +83,16 @@ def test_effective_policy_legacy_default_seed_expands_five_modes_only():
     assert effective_pipeline_policy(v2_custom)["allowed_modes"] == [
         "GENERAL", "PARENT_CHILD"]
 
-    # is_default 且缺 version 且缺 clean_config 的旧行按默认模板兼容
+    # v3：仅 public_id 默认 seed 缺 version 时扩为 5 项；其他旧模板保持显式
     old_default_row = {
         "public_id": "kp_other_legacy", "is_default": True,
         "policy_json": {
             "allowed_modes": ["GENERAL", "HEADING"],
-            "defaults": old_policy["defaults"],
+            "defaults": {**old_policy["defaults"], "mode": "HEADING"},
         },
     }
-    assert effective_pipeline_policy(old_default_row)["allowed_modes"] == _ALL_FIVE
+    assert effective_pipeline_policy(old_default_row)["allowed_modes"] == [
+        "GENERAL", "HEADING"]
 
 
 def test_semantic_frozen_budget_constants():
@@ -135,7 +136,7 @@ def test_semantic_missing_marker_or_ratio_out_of_range_falls_back_general(monkey
             "finish_reason": "stop"})
     with pytest.raises(SemanticChunkFallback) as short_out:
         semantic_llm_chunk_fn([section], cfg)
-    assert short_out.value.reason == "semantic_invalid_output"
+    assert short_out.value.reason == "semantic_output_too_short"
 
     # 模型输出保留比例 > 1.05
     monkeypatch.setattr(
@@ -145,7 +146,7 @@ def test_semantic_missing_marker_or_ratio_out_of_range_falls_back_general(monkey
             "finish_reason": "stop"})
     with pytest.raises(SemanticChunkFallback) as long_out:
         semantic_llm_chunk_fn([section], cfg)
-    assert long_out.value.reason == "semantic_invalid_output"
+    assert long_out.value.reason == "semantic_output_expanded"
 
     # 单章节 > 12000 字符：不调用模型，直接回退 semantic_input_too_long
     called = {"n": 0}

@@ -288,13 +288,54 @@ class KnowledgeService:
         title = title or filename.rsplit(".", 1)[0]
         clean_binding: dict[str, Any] | None = None
         if pipeline is not None:
+            policy_invalid = False
+            raw_policy_obj = getattr(pipeline, "policy_json", None)
+            if isinstance(raw_policy_obj, dict):
+                raw_policy = raw_policy_obj
+            elif isinstance(raw_policy_obj, str):
+                try:
+                    parsed_policy = json.loads(raw_policy_obj or "{}")
+                except ValueError:
+                    parsed_policy = None
+                if isinstance(parsed_policy, dict):
+                    raw_policy = parsed_policy
+                else:
+                    policy_invalid = True
+                    raw_policy = {}
+            elif raw_policy_obj is None:
+                raw_policy = {}
+            else:
+                policy_invalid = True
+                raw_policy = {}
+            raw_clean = raw_policy.get(
+                "clean_config", raw_policy.get("cleanConfig"))
             try:
                 pol = effective_pipeline_policy(pipeline)
             except ApiError:
+                policy_invalid = True
                 pol = normalize_pipeline_policy({})
-            chunk_cfg = normalize_chunk_config(pol["defaults"])
-            clean_cfg, clean_binding = self._resolve_pipeline_clean_config(
-                session, pol.get("clean_config"))
+            if policy_invalid:
+                pol = normalize_pipeline_policy({})
+            if policy_invalid:
+                chunk_cfg = normalize_chunk_config(pol["defaults"])
+                clean_cfg = normalize_clean_config({"strategy": "STANDARD"})
+                raw_binding = raw_clean if isinstance(raw_clean, dict) else {}
+                clean_binding = {
+                    "source": "PIPELINE",
+                    "pipeline_id": int(pipeline.pipeline_id),
+                    "requested_strategy": raw_binding.get("strategy") or (
+                        "STRATEGY" if raw_binding.get("strategy_id") else None),
+                    "strategy_id": raw_binding.get("strategy_id"),
+                    "effective_strategy": "STANDARD",
+                    "fallback": True,
+                    "reason": "policy_invalid",
+                    "resolved_at": utcnow().isoformat(),
+                }
+            else:
+                chunk_cfg = normalize_chunk_config(pol["defaults"])
+                clean_cfg, clean_binding = self._resolve_pipeline_clean_config(
+                    session, pol.get("clean_config"),
+                    pipeline_id=int(pipeline.pipeline_id))
         else:
             chunk_cfg = normalize_chunk_config(chunk_config)
             clean_cfg = self.resolve_clean_config(session, clean_config)
@@ -580,47 +621,54 @@ class KnowledgeService:
 
     @staticmethod
     def _resolve_pipeline_clean_config(
-        session: Any, binding: Any,
+        session: Any, binding: Any, *, pipeline_id: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        """按模板绑定解析版本 clean_config；STRATEGY 缺失/停用时确定性回退 STANDARD。
+        """按模板绑定解析版本 clean_config；STRATEGY 缺失/禁用/损坏回退 STANDARD。
 
-        返回 (effective_clean_config, clean_config_binding)，绑定结构按冻结契约 v2：
-        requested/effective/fallback/reason。
+        返回 (effective_clean_config, clean_config_binding)；clean_config_binding 仅在
+        回退时返回，结构按冻结契约 v3：
+        {source:PIPELINE,pipeline_id,requested_strategy,strategy_id,
+         effective_strategy:STANDARD,fallback:true,reason,resolved_at}。
         """
-        base = normalize_clean_config(DEFAULT_PIPELINE_CLEAN_CONFIG)
-        base_binding = normalize_pipeline_clean_config(
-            DEFAULT_PIPELINE_CLEAN_CONFIG)
+        fallback = normalize_clean_config({"strategy": "STANDARD"})
 
-        def _binding(requested: dict[str, Any], effective: dict[str, Any],
-                     fallback: bool = False, reason: str | None = None) -> dict[str, Any]:
+        def _binding(requested_strategy: Any, strategy_id: Any,
+                     reason: str) -> dict[str, Any]:
             return {
-                "requested": requested,
-                "effective": effective,
-                "fallback": bool(fallback),
+                "source": "PIPELINE",
+                "pipeline_id": int(pipeline_id) if pipeline_id is not None else None,
+                "requested_strategy": requested_strategy,
+                "strategy_id": strategy_id,
+                "effective_strategy": "STANDARD",
+                "fallback": True,
                 "reason": reason,
+                "resolved_at": utcnow().isoformat(),
             }
 
         try:
             cfg = normalize_pipeline_clean_config(binding)
         except ApiError:
-            return base, _binding(
-                binding if isinstance(binding, dict) else {},
-                base_binding, True, "invalid_binding")
+            raw = binding if isinstance(binding, dict) else {}
+            return fallback, _binding(
+                raw.get("strategy") or (
+                    "STRATEGY" if raw.get("strategy_id") else None),
+                raw.get("strategy_id"), "policy_invalid")
         if cfg.get("strategy") != CLEAN_STRATEGY_STRATEGY:
-            return normalize_clean_config(cfg), _binding(cfg, cfg)
+            return normalize_clean_config(cfg), None
+        requested_strategy = cfg.get("strategy")
+        strategy_id = cfg.get("strategy_id")
         try:
-            return (KnowledgeService().resolve_clean_config(session, cfg),
-                    _binding(cfg, cfg))
+            return KnowledgeService().resolve_clean_config(session, cfg), None
         except ApiError as exc:
             details = exc.details if isinstance(exc.details, dict) else {}
             if exc.code == "COMMON-0404":
-                reason = "strategy_not_found"
+                reason = "strategy_missing"
             elif details.get("reason") == "disabled":
                 reason = "strategy_disabled"
             else:
-                reason = "strategy_unresolvable"
-            fallback = normalize_clean_config({"strategy": "STANDARD"})
-            return fallback, _binding(cfg, base_binding, True, reason)
+                reason = "policy_invalid"
+            return fallback, _binding(
+                requested_strategy, int(strategy_id) if strategy_id else None, reason)
 
     @staticmethod
     def _pipeline_clean_strategy_options(session: Any) -> dict[str, Any]:
@@ -955,6 +1003,7 @@ class KnowledgeService:
                 "label": "回退默认机械分段",
                 "desc": "模型失败/超时/输出非法时回退模板默认配置，不阻断入库",
             }],
+            "policy_schema_version": default_policy["policy_schema_version"],
             "policy_defaults": default_policy,
             "policy_bounds": PIPELINE_POLICY_BOUNDS,
             "limits": {

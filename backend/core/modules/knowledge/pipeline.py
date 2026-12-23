@@ -62,7 +62,7 @@ CHUNK_MODE_SEMANTIC = "SEMANTIC"
 CHUNK_MODE_QA = "QA"
 CHUNK_MODES: tuple[str, ...] = (
     CHUNK_MODE_GENERAL, CHUNK_MODE_PARENT_CHILD, CHUNK_MODE_HEADING,
-    CHUNK_MODE_SEMANTIC, CHUNK_MODE_QA,
+    CHUNK_MODE_QA, CHUNK_MODE_SEMANTIC,
 )
 
 SEPARATOR_PRESETS: tuple[dict[str, str], ...] = (
@@ -522,13 +522,15 @@ SEMANTIC_TARGET_MIN_CHARS = 400
 SEMANTIC_TARGET_MAX_CHARS = 4000
 SEMANTIC_FALLBACK_REASONS = (
     "semantic_model_unavailable",
-    "semantic_budget_exceeded",
-    "semantic_timeout",
     "semantic_input_too_short",
     "semantic_input_too_long",
+    "semantic_budget_exceeded",
+    "semantic_timeout",
     "semantic_no_boundary",
-    "semantic_model_error",
+    "semantic_output_too_short",
+    "semantic_output_expanded",
     "semantic_invalid_output",
+    "semantic_model_error",
 )
 
 
@@ -1006,10 +1008,12 @@ def semantic_llm_chunk_fn(
         src_norm = "".join(text.split())
         out_norm = "".join("".join(parts).split())
         if not out_norm:
-            raise SemanticChunkFallback("semantic_invalid_output")
+            raise SemanticChunkFallback("semantic_output_too_short")
         ratio = len(out_norm) / max(1, len(src_norm))
-        if ratio < SEMANTIC_KEEP_RATIO_MIN or ratio > SEMANTIC_KEEP_RATIO_MAX:
-            raise SemanticChunkFallback("semantic_invalid_output")
+        if ratio < SEMANTIC_KEEP_RATIO_MIN:
+            raise SemanticChunkFallback("semantic_output_too_short")
+        if ratio > SEMANTIC_KEEP_RATIO_MAX:
+            raise SemanticChunkFallback("semantic_output_expanded")
         pieces: list[str] = []
         for part in parts:
             if len(part) > target:
@@ -1916,10 +1920,12 @@ def chunk_sections_with_meta(
         joined_out = "".join(
             "".join(content.split()) for content, _p, _pg in parsed)
         if not joined_out:
-            return _fallback("semantic_invalid_output")
+            return _fallback("semantic_output_too_short")
         ratio = len(joined_out) / max(1, len(joined_src))
-        if ratio < SEMANTIC_KEEP_RATIO_MIN or ratio > SEMANTIC_KEEP_RATIO_MAX:
-            return _fallback("semantic_invalid_output")
+        if ratio < SEMANTIC_KEEP_RATIO_MIN:
+            return _fallback("semantic_output_too_short")
+        if ratio > SEMANTIC_KEEP_RATIO_MAX:
+            return _fallback("semantic_output_expanded")
         drafts: list[ChunkDraft] = []
         for content, path, page_no in parsed:
             base_path = str(path or "SEMANTIC")[:255]

@@ -139,7 +139,7 @@ _PLANNER_SYSTEM_PROMPT = """你是知识文档分段策略规划器。
 请只输出一个 JSON 对象，不要输出 Markdown 代码围栏或任何解释文字。
 JSON 必须且只能包含以下恰好 7 个字段（不得增加 parent_size、chunk_strategy 等任何其他字段）：
 {
-  "mode": 必须取自用户消息 policy.allowed_modes 之一（可选 GENERAL/PARENT_CHILD/HEADING/SEMANTIC/QA）,
+  "mode": 必须取自用户消息 policy.allowed_modes 之一（可选 GENERAL/PARENT_CHILD/HEADING/QA/SEMANTIC）,
   "separator_preset": "PARAGRAPH" | "LINE" | "SENTENCE" | "CUSTOM",
   "separator": "与 preset 对应的分隔符字符串",
   "chunk_size": 整数,
@@ -557,26 +557,22 @@ def effective_pipeline_policy(pipeline: Any) -> dict[str, Any]:
     - 旧默认 seed（public_id=kp_default_000000000000001）且 policy_json 无
       policy_schema_version：读时补全 allowed_modes=5 项，其余 defaults/bounds
       保持原值（默认回退仍 PARENT_CHILD/PARAGRAPH/128/0/512）；
-    - is_default 且缺 version 且缺 clean_config 的旧默认行同样按默认模板兼容；
-    - 旧自定义模板缺 version：保留其显式 allowed_modes；
+    - 旧自定义/其他模板缺 version：保留其显式 allowed_modes；
     - 新/改模板写 policy_schema_version=2 + 显式 allowed_modes：读时不再扩回。
     """
     raw_policy: Any = None
     public_id = ""
-    is_default = False
     if isinstance(pipeline, dict):
         if any(key in pipeline for key in (
                 "policy_json", "policy", "public_id", "is_default")):
             raw_policy = pipeline.get(
                 "policy_json", pipeline.get("policy"))
             public_id = str(pipeline.get("public_id") or "")
-            is_default = bool(pipeline.get("is_default"))
         else:
             raw_policy = pipeline
     elif pipeline is not None:
         raw_policy = getattr(pipeline, "policy_json", None)
         public_id = str(getattr(pipeline, "public_id", "") or "")
-        is_default = bool(getattr(pipeline, "is_default", False))
     if isinstance(raw_policy, str):
         try:
             raw_policy = json.loads(raw_policy or "{}")
@@ -585,11 +581,9 @@ def effective_pipeline_policy(pipeline: Any) -> dict[str, Any]:
     payload = dict(raw_policy) if isinstance(raw_policy, dict) else {}
     normalized_keys = _snake_keys(payload) if payload else {}
     has_version = "policy_schema_version" in normalized_keys
-    has_clean = "clean_config" in normalized_keys
     is_legacy_seed = (
         not has_version
-        and (public_id == DEFAULT_PIPELINE_PUBLIC_ID
-             or (is_default and not has_clean)))
+        and public_id == DEFAULT_PIPELINE_PUBLIC_ID)
     if is_legacy_seed:
         payload["allowed_modes"] = list(_ALLOWED_MODES)
     return normalize_pipeline_policy(payload)

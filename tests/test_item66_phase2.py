@@ -221,7 +221,7 @@ def test_semantic_mode_pluggable_and_fallback():
 
     _, mismatch = chunk_sections_with_meta(
         sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=bad_fn)
-    assert mismatch["runtime_fallback_reason"] == "semantic_invalid_output"
+    assert mismatch["runtime_fallback_reason"] == "semantic_output_too_short"
 
     def boom(secs, cfg):
         raise RuntimeError("gateway down")
@@ -439,14 +439,10 @@ def test_upload_pipeline_uses_strategy_snapshot_and_falls_back(
     assert meta["clean_config"]["strategy"] == "STRATEGY"
     assert meta["clean_config"]["strategy_id"] == 12
     assert meta["clean_config"]["strategy_name"] == "测试策略"
+    assert meta["clean_config"]["llm_failure_policy"] == "FALLBACK"
     assert [x["type"] for x in meta["clean_config"]["steps"]] == [
         "NORMALIZE", "HTML_MD"]
-    assert meta["clean_config_binding"] == {
-        "requested": {"strategy": "STRATEGY", "strategy_id": 12},
-        "effective": {"strategy": "STRATEGY", "strategy_id": 12},
-        "fallback": False,
-        "reason": None,
-    }
+    assert "clean_config_binding" not in meta
 
     # 策略停用后上传：确定性回退 STANDARD 并在 parse_meta 记审计原因
     s2 = _StrategySession(objects=[
@@ -456,14 +452,45 @@ def test_upload_pipeline_uses_strategy_snapshot_and_falls_back(
         created_by="tester")
     meta2 = _clean_meta(s2, result2["doc_version_id"])
     assert meta2["clean_config"]["strategy"] == "STANDARD"
-    assert meta2["clean_config_binding"] == {
-        "requested": {"strategy": "STRATEGY", "strategy_id": 12},
-        "effective": {"strategy": "STANDARD"},
-        "fallback": True,
-        "reason": "strategy_disabled",
-    }
+    binding = meta2["clean_config_binding"]
+    assert binding["source"] == "PIPELINE"
+    assert binding["pipeline_id"] == 1
+    assert binding["requested_strategy"] == "STRATEGY"
+    assert binding["strategy_id"] == 12
+    assert binding["effective_strategy"] == "STANDARD"
+    assert binding["fallback"] is True
+    assert binding["reason"] == "strategy_disabled"
+    assert binding["resolved_at"]
     assert "clean_config_fallback" not in meta2
     assert submissions
+
+    # 引用策略缺失 → reason=strategy_missing
+    pipeline_missing = _pipeline(1, policy_json={
+        "clean_config": {"strategy": "STRATEGY", "strategy_id": 99}})
+    s3 = _StrategySession(objects=[pipeline_missing])
+    result3 = svc.upload_document(
+        s3, filename="c.md", data=b"# c\n\nbody", pipeline_id=1,
+        created_by="tester")
+    meta3 = _clean_meta(s3, result3["doc_version_id"])
+    assert meta3["clean_config"]["strategy"] == "STANDARD"
+    assert meta3["clean_config_binding"]["reason"] == "strategy_missing"
+    assert meta3["clean_config_binding"]["strategy_id"] == 99
+    assert meta3["clean_config_binding"]["effective_strategy"] == "STANDARD"
+
+    # policy 损坏 → reason=policy_invalid，直接回退 STANDARD
+    pipeline_bad = _pipeline(1, policy_json={
+        "clean_config": {"strategy": "BOGUS"}})
+    s4 = _StrategySession(objects=[pipeline_bad])
+    result4 = svc.upload_document(
+        s4, filename="d.md", data=b"# d\n\nbody", pipeline_id=1,
+        created_by="tester")
+    meta4 = _clean_meta(s4, result4["doc_version_id"])
+    assert meta4["clean_config"]["strategy"] == "STANDARD"
+    bind4 = meta4["clean_config_binding"]
+    assert bind4["reason"] == "policy_invalid"
+    assert bind4["source"] == "PIPELINE"
+    assert bind4["fallback"] is True
+    assert bind4["effective_strategy"] == "STANDARD"
 
 
 def test_delete_clean_strategy_rejects_pipeline_reference():

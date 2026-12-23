@@ -438,7 +438,9 @@ def test_pipeline_options_contains_routes_defaults_fallback_and_limits(
     assert opts["limits"]["parent_size_max"] == 32768
     assert "policy" in opts["limits"]
     assert opts["policy_defaults"]["allowed_modes"] == [
-        "GENERAL", "PARENT_CHILD", "HEADING", "SEMANTIC", "QA"]
+        "GENERAL", "PARENT_CHILD", "HEADING", "QA", "SEMANTIC"]
+    assert opts["policy_schema_version"] == 2
+    assert opts["clean_config_default"] == {"strategy": "STANDARD"}
     assert opts["policy_defaults"]["clean_config"] == {"strategy": "STANDARD"}
     assert opts["clean_config"] == {"strategy": "STANDARD"}
     assert opts["clean_strategies"]["default"] == {"strategy": "STANDARD"}
