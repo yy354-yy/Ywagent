@@ -50,6 +50,24 @@ class AssistantConfig(AssistantBase):
     updated_by: Mapped[str] = mapped_column(default="system")
 
 
+class AssistantGlobalConfig(AssistantBase):
+    """assistant_global_config（m4_0032）：助手域全局单行配置。
+
+    config_key 主键，目前使用 'free_query' 存智能体自主查询全局策略；
+    value_json 保存策略 JSON，revision 用于乐观锁（CAS）。
+    """
+
+    __tablename__ = "assistant_global_config"
+
+    config_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    revision: Mapped[int] = mapped_column(BigInteger, default=1)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(128), default="system")
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(128), default="system")
+
+
 class ToolSet(AssistantBase):
     """tool_set（M3-05；智能体可用工具清单配置对象）。"""
 

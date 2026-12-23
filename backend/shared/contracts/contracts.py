@@ -112,7 +112,9 @@ class DataSourceContract(Protocol):
     """数据源只读查询（工具 datasource.*）；出网经 EgressGuard。
 
     - run_template：管理员预置的参数化模板（兼容保留）；
-    - list_tables/list_columns/run_query：智能体自主查询（数据源开关默认关闭）。
+    - list_tables/list_columns/run_query：智能体自主查询（全局开关默认开启，
+      由「智能体配置」全局策略控制；旧数据源 free_query.enabled 运行期忽略，
+      旧 blocked_tables 与全局取并集、行数/超时取较小值）。
     """
 
     def run_template(self, template_code: str, params: dict[str, Any], run_token: str) -> dict[str, Any]: ...

@@ -12,10 +12,16 @@ from backend.core.modules.datasource.service import (
 )
 from backend.core.modules.datasource.sql_templates import validate_free_sql
 from backend.shared.common.errors import ApiError
-
-pytestmark = pytest.mark.usefixtures("kingbase_engine")
+from backend.shared.free_query_policy import DEFAULT_GLOBAL_FREE_QUERY
 
 OPERATOR = "pytest-fq"
+
+
+def _patch_global_enabled(monkeypatch, **overrides):
+    policy = {**DEFAULT_GLOBAL_FREE_QUERY, **overrides}
+    monkeypatch.setattr(
+        DataSourceService, "_global_free_query_policy",
+        staticmethod(lambda session: dict(policy)))
 
 
 def _uid() -> str:
@@ -60,24 +66,30 @@ def test_sql_guard_rejects_system_and_blocked_tables():
         "table_blocked"
 
 
-def test_policy_defaults_off_and_caps_values():
+def test_policy_defaults_on_and_caps_values():
     class _DS:
         params_json = {}
 
     policy = free_query_policy(_DS())
-    assert policy["enabled"] is False
+    assert policy["enabled"] is True
     assert policy["max_rows"] == 200 and policy["timeout_s"] == 10
+    assert policy["blocked_tables"] == []
 
     class _Wide:
         params_json = {"free_query": {
-            "enabled": True, "blocked_tables": ["users"],
+            "enabled": False, "blocked_tables": ["users", "Users"],
             "max_rows": 9999, "timeout_s": 999,
         }}
 
-    capped = free_query_policy(_Wide())
-    assert capped["enabled"] is True
+    capped = free_query_policy(
+        _Wide(), global_policy={**DEFAULT_GLOBAL_FREE_QUERY,
+                                "max_rows": 500, "timeout_s": 30})
+    assert capped["enabled"] is True  # 旧 enabled=false 运行期忽略
     assert capped["max_rows"] == 500 and capped["timeout_s"] == 30
     assert capped["blocked_tables"] == ["users"]
+
+    default_capped = free_query_policy(_Wide())
+    assert default_capped["max_rows"] == 200 and default_capped["timeout_s"] == 10
 
 
 def test_tool_catalog_contains_free_query_tools():
@@ -111,7 +123,9 @@ def _mk_datasource(db, *, enabled: bool, blocked: list[str] | None = None) -> in
     return int(ds.datasource_id)
 
 
-def test_disabled_datasource_rejects_query(sessionmaker_):
+@pytest.mark.usefixtures("kingbase_engine")
+def test_global_off_rejects_query(sessionmaker_, monkeypatch):
+    _patch_global_enabled(monkeypatch, enabled=False)
     with sessionmaker_() as db:
         ds_id = _mk_datasource(db, enabled=False)
         db.commit()
@@ -120,9 +134,13 @@ def test_disabled_datasource_rejects_query(sessionmaker_):
                 db, ds_id, "SELECT id FROM orders", actor=OPERATOR)
         assert exc.value.code == "DS-1001"
         assert exc.value.details["reason"] == "free_query_not_enabled"
+        assert "智能体配置" in exc.value.details["hint"]
+        assert "允许智能体自主查询（只读）" in exc.value.details["hint"]
 
 
+@pytest.mark.usefixtures("kingbase_engine")
 def test_free_query_executes_readonly_masks_and_limits(sessionmaker_, monkeypatch):
+    _patch_global_enabled(monkeypatch)
     calls: dict[str, object] = {}
 
     def fake_execute(ds, sql_text, params, timeout_s, max_rows):  # noqa: ANN001
@@ -150,7 +168,9 @@ def test_free_query_executes_readonly_masks_and_limits(sessionmaker_, monkeypatc
     assert result["datasource_id"] == ds_id
 
 
-def test_free_query_requires_explicit_source_when_multiple(sessionmaker_):
+@pytest.mark.usefixtures("kingbase_engine")
+def test_free_query_requires_explicit_source_when_multiple(sessionmaker_, monkeypatch):
+    _patch_global_enabled(monkeypatch)
     with sessionmaker_() as db:
         _mk_datasource(db, enabled=True)
         _mk_datasource(db, enabled=True)

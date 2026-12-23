@@ -12,8 +12,9 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
+from backend.shared.common.errors import ApiError
 from backend.shared.persistence.base import transactional
 from backend.shared.security.deps import AuthContext, require_permission
 
@@ -65,6 +66,55 @@ class ToolSetPatch(BaseModel):
 
 class RollbackIn(BaseModel):
     release_id: int
+
+
+class FreeQueryPolicyIn(BaseModel):
+    """智能体自主查询全局策略（m4_0032；默认开启）。"""
+
+    enabled: bool
+    blocked_tables: list[str] = Field(default_factory=list)
+    max_rows: int
+    timeout_s: int
+    expected_revision: int | None = None
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _strict_enabled(cls, value: Any) -> bool:
+        # 显式拒绝 0/1/"true" 等宽松转换，错误信封与 Service 校验保持一致。
+        if not isinstance(value, bool):
+            raise ApiError("COMMON-0422", message="自主查询全局策略校验失败", details={
+                "field": "enabled", "reason": "must_be_bool",
+                "allowed": [True, False]})
+        return value
+
+    @field_validator("blocked_tables", mode="before")
+    @classmethod
+    def _strict_blocked(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            raise ApiError("COMMON-0422", message="自主查询全局策略校验失败", details={
+                "field": "blocked_tables", "reason": "must_be_list",
+                "allowed": "list"})
+        for index, item in enumerate(value):
+            if not isinstance(item, str):
+                raise ApiError("COMMON-0422", message="自主查询全局策略校验失败",
+                               details={
+                                   "field": "blocked_tables",
+                                   "reason": "item_must_be_string",
+                                   "index": index,
+                                   "allowed": r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$",
+                               })
+        return value
+
+    @field_validator("max_rows", "timeout_s", mode="before")
+    @classmethod
+    def _strict_integer(cls, value: Any, info: ValidationInfo) -> int:
+        # Pydantic 会把 bool 当 int；这里严格拒绝 bool/字符串/浮点数。
+        if isinstance(value, bool) or not isinstance(value, int):
+            field = info.field_name
+            allowed = [1, 500] if field == "max_rows" else [1, 30]
+            raise ApiError("COMMON-0422", message="自主查询全局策略校验失败", details={
+                "field": field, "reason": "must_be_integer", "allowed": allowed})
+        return value
 
 
 def _operator(user: AuthContext) -> str:
@@ -133,6 +183,38 @@ def conversation_policy_schema(
     from backend.shared.conversation_policy import policy_schema
 
     return {"data": policy_schema()}
+
+
+# ---- 全局自主查询策略（m4_0032；默认开启，旧数据源 enabled 运行期忽略） --------
+@router.get("/free-query-policy")
+def get_free_query_policy(
+    user: AuthContext = Depends(require_permission("assistant:manage")),
+) -> dict:
+    """读取全局自主查询策略（缺行返回默认开启策略，revision=0）。"""
+
+    @transactional()
+    def _run() -> dict:
+        return _svc().free_query_policy_view()
+
+    return {"data": _run()}
+
+
+@router.put("/free-query-policy")
+def update_free_query_policy(
+    body: FreeQueryPolicyIn,
+    user: AuthContext = Depends(require_permission("assistant:manage")),
+) -> dict:
+    """更新全局自主查询策略（严格校验 + CAS + 同事务审计）。"""
+    payload = body.model_dump(exclude={"expected_revision"})
+
+    @transactional()
+    def _run() -> dict:
+        return _svc().update_free_query_policy(
+            payload, operator=_operator(user),
+            expected_revision=body.expected_revision,
+        )
+
+    return {"data": _run()}
 
 
 # ---- M3-05 六类配置对象 -------------------------------------------------------

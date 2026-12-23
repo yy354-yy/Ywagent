@@ -2,7 +2,9 @@
 
 - 只接收 run_token；函数权限 `tool:datasource:query`。
 - 数据范围（AC-02）：无授权拒绝，仅显式通配可访问所有数据源。
-- 只读：仅执行已启用模板（管理员预置参数化 SELECT），不接受自由 SQL。
+- 只读：模板工具仅执行已启用模板（管理员预置参数化 SELECT）；
+  自主查询工具 datasource.list_tables/list_columns/query 受全局开关
+  （默认开启；旧数据源 free_query.enabled 运行期已废弃/忽略）与 SQL 防线约束。
 """
 
 from __future__ import annotations

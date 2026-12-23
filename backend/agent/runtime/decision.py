@@ -62,12 +62,14 @@ TOOL_PARAM_HINTS: dict[str, str] = {
                     '"params": {"asset_id": 123}}（asset_id 为对象标识数字 ID，由外部键哈希得到）；'
                     "template_id ∈ deps_reverse(谁依赖我)/impact_downstream(我挂了影响谁)/"
                     "path_between(两点路径)/neighbors(邻居)"),
-    "datasource.list_tables": ('{"datasource_id"?: 数字，可省略}——列出管理员已开放自主查询的'
-                               "数据源中有哪些表（表名+注释）；只有一个可用源时可省略 datasource_id"),
+    "datasource.list_tables": ('{"datasource_id"?: 数字，可省略}——列出可自主查询的'
+                               "数据源中有哪些表（表名+注释；全局开关默认开启，旧数据源开关已忽略，"
+                               "阻断表已过滤）；只有一个可用源时可省略 datasource_id"),
     "datasource.list_columns": ('{"table": "表名", "datasource_id"?: 数字, "schema"?: "模式名"}'
-                                "——查看某张表的字段名/类型/注释，写查询前先看字段"),
+                                "——查看某张表的字段名/类型/注释（受全局开关与阻断表并集约束），"
+                                "写查询前先看字段"),
     "datasource.query": ('{"sql": "单条 SELECT 语句", "datasource_id"?: 数字}——执行只读查询，'
-                         "禁止写操作/多语句/系统表；结果有行数与超时上限"),
+                         "受全局开关/阻断表/行数/超时约束；禁止写操作/多语句/系统表"),
     "knowledge.search": "query: 检索词字符串",}
 
 # 决策动作 → 运行期能力落点（runtime._decide_phase 消费；回归测试断言依据）

@@ -21,10 +21,17 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from backend.shared.common.errors import ApiError
+from backend.shared.free_query_policy import (
+    DEFAULT_GLOBAL_FREE_QUERY,
+    FREE_QUERY_MAX_ROWS_CAP as FREE_QUERY_MAX_ROWS_CAP,
+    FREE_QUERY_TIMEOUT_CAP as FREE_QUERY_TIMEOUT_CAP,
+    is_blocked_table,
+)
 
-DEFAULT_MAX_ROWS = 200
+# 兼容既有导入名：默认值/上限统一收口到 shared/free_query_policy.py。
+DEFAULT_MAX_ROWS = DEFAULT_GLOBAL_FREE_QUERY["max_rows"]
+DEFAULT_TIMEOUT_S = DEFAULT_GLOBAL_FREE_QUERY["timeout_s"]
 MAX_ROWS_LIMIT = 1000
-DEFAULT_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 60
 MASK = "******"
 PLACEHOLDER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -33,8 +40,6 @@ COMMENT_MARKERS = ("--", "/*", "*/")
 SYSTEM_SCHEMAS = frozenset({
     "pg_catalog", "information_schema", "mysql", "performance_schema", "sys",
 })
-FREE_QUERY_MAX_ROWS_CAP = 500
-FREE_QUERY_TIMEOUT_CAP = 30
 
 _FORBIDDEN_NODES = tuple(
     node for node in (
@@ -94,13 +99,16 @@ def validate_template_sql(sql_text: str) -> list[str]:
     return template_placeholders(sql_text)
 
 
-def _blocked_sets(blocked_tables: list[str] | tuple[str, ...] | None) -> tuple[set[str], set[str]]:
-    blocked = {
-        str(item).strip().lower() for item in (blocked_tables or [])
-        if str(item).strip()
-    }
-    blocked_bare = {item.rsplit(".", 1)[-1] for item in blocked if "." in item}
-    return blocked, blocked_bare
+def is_table_allowed(
+    schema: str | None, table: str | None,
+    blocked_tables: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """纯函数：表是否允许智能体访问（系统表/系统模式 + 阻断清单一律拦截）。"""
+    schema_l = str(schema or "").strip().lower()
+    name_l = str(table or "").strip().lower()
+    if schema_l in SYSTEM_SCHEMAS or name_l in SYSTEM_SCHEMAS:
+        return False
+    return not is_blocked_table(schema, table, blocked_tables)
 
 
 def assert_table_allowed(
@@ -112,10 +120,7 @@ def assert_table_allowed(
     name_l = str(name or "").strip().lower()
     if schema_l in SYSTEM_SCHEMAS or name_l in SYSTEM_SCHEMAS:
         raise _invalid("table", "system_table_not_allowed")
-    blocked, blocked_bare = _blocked_sets(blocked_tables)
-    if schema_l and name_l and f"{schema_l}.{name_l}" in blocked:
-        raise _invalid("table", "table_blocked")
-    if name_l in blocked or (not schema_l and name_l in blocked_bare):
+    if is_blocked_table(schema, name, blocked_tables):
         raise _invalid("table", "table_blocked")
 
 

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -25,6 +26,7 @@ from urllib.parse import urlparse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from backend.core.modules.assistant.service import AssistantService
 from backend.core.modules.audit.service import AuditRecorder
 from backend.core.modules.datasource.models import (
     Datasource,
@@ -40,6 +42,7 @@ from backend.core.modules.datasource.sql_templates import (
     MAX_TIMEOUT_S,
     assert_table_allowed,
     bind_params,
+    is_table_allowed,
     mask_result_row,
     validate_free_sql,
     validate_template_definition,
@@ -48,6 +51,11 @@ from backend.settings import get_settings
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
+from backend.shared.free_query_policy import (
+    DEFAULT_GLOBAL_FREE_QUERY,
+    MAX_BLOCKED_TABLES,
+    merge_effective_policy,
+)
 from backend.shared.persistence.base import guarded_update
 from backend.shared.security.egress import EgressDenied, EgressGuard, guard_from_settings
 
@@ -93,30 +101,24 @@ def mask_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def free_query_policy(ds: Datasource) -> dict[str, Any]:
-    """智能体自主查询策略（存于 params_json.free_query；缺省关闭）。
+FREE_QUERY_GLOBAL_HINT = (
+    "请前往「智能体配置」→「允许智能体自主查询（只读）」开启全局开关"
+)
 
-    `enabled` 是硬开关；行数/超时在保存时已校验，这里再做一次上限收敛，
-    防止历史数据或直接改库绕过限制。
+
+def free_query_policy(
+    ds: Datasource, *, global_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """有效自主查询策略 = 全局策略 + 旧数据源 `params_json.free_query` 兼容合并。
+
+    - enabled 仅取全局（旧 enabled 运行期忽略；缺省用全局默认开启值）；
+    - 旧 blocked_tables 与全局取并集（忽略旧无效项、大小写不敏感去重）；
+    - max_rows/timeout_s 取全局与旧有效值的较小值并收敛到上限。
     """
-    cfg = (ds.params_json or {}).get("free_query")
-    if not isinstance(cfg, dict):
-        cfg = {}
-    try:
-        max_rows = int(cfg.get("max_rows") or DEFAULT_MAX_ROWS)
-    except (TypeError, ValueError):
-        max_rows = DEFAULT_MAX_ROWS
-    try:
-        timeout_s = int(cfg.get("timeout_s") or DEFAULT_TIMEOUT_S)
-    except (TypeError, ValueError):
-        timeout_s = DEFAULT_TIMEOUT_S
-    blocked = cfg.get("blocked_tables")
-    return {
-        "enabled": cfg.get("enabled") is True,
-        "blocked_tables": [str(x) for x in blocked] if isinstance(blocked, list) else [],
-        "max_rows": max(1, min(max_rows, FREE_QUERY_MAX_ROWS_CAP)),
-        "timeout_s": max(1, min(timeout_s, FREE_QUERY_TIMEOUT_CAP)),
-    }
+    global_cfg = global_policy if global_policy is not None else DEFAULT_GLOBAL_FREE_QUERY
+    legacy = (ds.params_json or {}).get("free_query")
+    return merge_effective_policy(
+        global_cfg, legacy if isinstance(legacy, dict) else None)
 
 
 def _check_alert_pull_params(cfg: Any) -> None:
@@ -167,7 +169,11 @@ def _check_alert_pull_params(cfg: Any) -> None:
 
 
 def _check_free_query_params(cfg: Any) -> None:
-    """校验 params_json.free_query 形状（TABLE 数据源创建/更新共用）。"""
+    """校验 params_json.free_query 旧结构（TABLE 数据源创建/更新共用）。
+
+    兼容旧客户端：仍校验旧字段形状，但 `enabled` 在运行期已被忽略，
+    实际总闸只看全局策略（assistant_global_config.free_query）。
+    """
     if cfg is None:
         return
     if not isinstance(cfg, dict):
@@ -178,7 +184,7 @@ def _check_free_query_params(cfg: Any) -> None:
         raise ApiError("COMMON-0422", details={
             "field": "params_json.free_query.enabled", "reason": "must_be_bool"})
     blocked = cfg.get("blocked_tables", [])
-    if not isinstance(blocked, list) or len(blocked) > 200:
+    if not isinstance(blocked, list) or len(blocked) > MAX_BLOCKED_TABLES:
         raise ApiError("COMMON-0422", details={
             "field": "params_json.free_query.blocked_tables", "reason": "must_be_list"})
     for item in blocked:
@@ -190,8 +196,13 @@ def _check_free_query_params(cfg: Any) -> None:
                      ("timeout_s", FREE_QUERY_TIMEOUT_CAP)):
         if key not in cfg:
             continue
+        raw_value = cfg[key]
+        if isinstance(raw_value, bool):
+            raise ApiError("COMMON-0422", details={
+                "field": f"params_json.free_query.{key}",
+                "reason": "not_integer"})
         try:
-            value = int(cfg[key])
+            value = int(raw_value)
         except (TypeError, ValueError) as exc:
             raise ApiError("COMMON-0422", details={
                 "field": f"params_json.free_query.{key}",
@@ -327,6 +338,18 @@ class DataSourceService:
     def update(cls, session: Any, datasource_id: int, *, values: dict,
                expected_revision: int, updated_by: str = "api") -> Datasource:
         ds = cls.get(session, datasource_id)
+        raw_params = values.get("params_json")
+        if ("params_json" in values
+                and isinstance(raw_params, dict)
+                and isinstance(ds.params_json, dict)
+                and "free_query" not in raw_params
+                and "free_query" in ds.params_json):
+            # 旧客户端编辑 TABLE 数据源时可能不回传 free_query：原样保留旧值，
+            # 避免一次普通编辑把历史阻断表/上限兼容配置丢掉；显式传入则按传入值保存。
+            preserved = dict(raw_params)
+            preserved["free_query"] = copy.deepcopy(ds.params_json.get("free_query"))
+            values = {**values, "params_json": preserved}
+            raw_params = preserved
         recheck = values.get("params_json") is not None or "egress_purpose" in values
         params = values.get("params_json", ds.params_json)
         if recheck and ds.type == "HTTP":
@@ -454,7 +477,10 @@ class DataSourceService:
     @classmethod
     def preview(cls, session: Any, datasource_id: int, *, row_path: str | None = None,
                 actor: str = "api") -> dict:
-        """HTTP JSON 取样 ≤20 行 + 脱敏；TABLE 连接器 M1-DS-02。"""
+        """HTTP JSON 取样 ≤20 行 + 脱敏；TABLE 连接器 M1-DS-02。
+
+        连接器预览不经过智能体自主查询全局开关，不受其影响。
+        """
         ds = cls.get(session, datasource_id)
         if ds.type != "HTTP":
             raise ApiError("COMMON-0501", details={"resource": "datasource.preview(TABLE)"})
@@ -876,7 +902,10 @@ class DataSourceService:
         cls, session: Any, template_code: str, params: dict[str, Any] | None,
         *, actor: str = "agent",
     ) -> dict:
-        """执行已启用模板：参数 Schema → 只读连接 → 超时/行数限制 → 脱敏。"""
+        """执行已启用模板：参数 Schema → 只读连接 → 超时/行数限制 → 脱敏。
+
+        模板工具由管理员预置，不受智能体自主查询全局开关/旧数据源开关影响。
+        """
         template = cls.get_template(session, template_code, require_enabled=True)
         ds = cls.get(session, template.datasource_id)
         if ds.type != "TABLE" or ds.status != "ACTIVE":
@@ -918,12 +947,41 @@ class DataSourceService:
         )
         return result
 
-    # ── 智能体自主查询（只读；params_json.free_query.enabled 默认关闭）────────
+    # ── 智能体自主查询（只读；全局总闸默认开启，旧数据源 enabled 运行期忽略）────
+    @staticmethod
+    def _global_free_query_policy(session: Any) -> dict[str, Any]:
+        """同事务读取全局策略；缺表/DB 异常直接抛出，不静默吞掉。"""
+        return AssistantService().get_free_query_policy(session)
+
+    @classmethod
+    def _effective_global_free_query(
+        cls, session: Any, global_policy: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        raw = global_policy if global_policy is not None else cls._global_free_query_policy(session)
+        return merge_effective_policy(raw, None)
+
+    @staticmethod
+    def _assert_global_free_query_enabled(
+        global_policy: dict[str, Any], datasource_id: int | None = None,
+    ) -> None:
+        if not global_policy.get("enabled", False):
+            details: dict[str, Any] = {
+                "reason": "free_query_not_enabled",
+                "hint": FREE_QUERY_GLOBAL_HINT,
+            }
+            if datasource_id is not None:
+                details["datasource_id"] = int(datasource_id)
+            raise ApiError("DS-1001", details=details)
+
     @classmethod
     def agent_datasources(
         cls, session: Any, *, allowed_ids: set[int] | None = None,
+        global_policy: dict[str, Any] | None = None,
     ) -> list[dict]:
-        """列出已开启自主查询的 TABLE 数据源（供模型选择 datasource_id）。"""
+        """列出可自主查询的 TABLE 数据源（全局关闭时返回 []；旧 enabled 忽略）。"""
+        gp = cls._effective_global_free_query(session, global_policy)
+        if not gp["enabled"]:
+            return []
         rows = session.execute(
             select(Datasource).where(
                 Datasource.type == "TABLE", Datasource.status == "ACTIVE",
@@ -933,9 +991,7 @@ class DataSourceService:
         for ds in rows:
             if allowed_ids is not None and int(ds.datasource_id) not in allowed_ids:
                 continue
-            policy = free_query_policy(ds)
-            if not policy["enabled"]:
-                continue
+            policy = free_query_policy(ds, global_policy=gp)
             params = ds.params_json or {}
             items.append({
                 "datasource_id": int(ds.datasource_id),
@@ -951,13 +1007,21 @@ class DataSourceService:
     def _agent_resolve(
         cls, session: Any, datasource_id: int | None, *,
         allowed_ids: set[int] | None = None,
+        global_policy: dict[str, Any] | None = None,
     ) -> Datasource:
+        gp = cls._effective_global_free_query(session, global_policy)
+        # 全局总闸先于参数/范围检查：关闭时任何入口一律 DS-1001 并指向智能体配置。
+        cls._assert_global_free_query_enabled(gp, datasource_id)
         if datasource_id is None:
-            candidates = cls.agent_datasources(session, allowed_ids=allowed_ids)
+            candidates = cls.agent_datasources(
+                session, allowed_ids=allowed_ids, global_policy=gp)
             if not candidates:
                 raise ApiError("DS-1001", details={
-                    "reason": "free_query_not_enabled",
-                    "hint": "请先在数据源上开启「允许智能体自主查询（只读）」",
+                    "reason": "no_queryable_datasource",
+                    "hint": (
+                        "当前没有可查询的 TABLE 数据源，请检查数据源状态、授权范围以及"
+                        "「智能体配置」→「允许智能体自主查询（只读）」"
+                    ),
                 })
             if len(candidates) == 1:
                 return cls.get(session, candidates[0]["datasource_id"])
@@ -970,11 +1034,6 @@ class DataSourceService:
             raise ApiError("DS-1001", details={"reason": "datasource_not_queryable"})
         if allowed_ids is not None and int(ds.datasource_id) not in allowed_ids:
             raise ApiError("AUTH-1403", details={"reason": "datasource_scope"})
-        if not free_query_policy(ds)["enabled"]:
-            raise ApiError("DS-1001", details={
-                "reason": "free_query_not_enabled",
-                "datasource_id": int(ds.datasource_id),
-            })
         return ds
 
     @classmethod
@@ -982,8 +1041,12 @@ class DataSourceService:
         cls, session: Any, datasource_id: int | None = None,
         *, schema: str | None = None, allowed_ids: set[int] | None = None,
     ) -> dict:
+        gp = cls._effective_global_free_query(session)
+        # 无 datasource_id 的入口也必须先检查总闸，避免全局关闭时静默返回空列表。
+        cls._assert_global_free_query_enabled(gp, datasource_id)
         if datasource_id is None:
-            candidates = cls.agent_datasources(session, allowed_ids=allowed_ids)
+            candidates = cls.agent_datasources(
+                session, allowed_ids=allowed_ids, global_policy=gp)
             if len(candidates) != 1:
                 return {
                     "datasources": candidates,
@@ -992,13 +1055,22 @@ class DataSourceService:
                     "hint": "请选择一个 datasource_id 后重新查询表清单",
                 }
             datasource_id = candidates[0]["datasource_id"]
-        ds = cls._agent_resolve(session, datasource_id, allowed_ids=allowed_ids)
+        ds = cls._agent_resolve(
+            session, datasource_id, allowed_ids=allowed_ids, global_policy=gp)
         from backend.core.modules.datasource.schema import list_tables
 
         payload = list_tables(ds, schema=schema, limit=200)
+        policy = free_query_policy(ds, global_policy=gp)
+        blocked = policy["blocked_tables"]
+        tables = [
+            item for item in (payload.get("tables") or [])
+            if isinstance(item, dict)
+            and is_table_allowed(item.get("schema"), item.get("name"), blocked)
+        ]
         payload["datasource_id"] = int(ds.datasource_id)
         payload["datasource_name"] = ds.name
-        payload["table_count"] = len(payload.get("tables") or [])
+        payload["tables"] = tables
+        payload["table_count"] = len(tables)
         return payload
 
     @classmethod
@@ -1006,8 +1078,11 @@ class DataSourceService:
         cls, session: Any, datasource_id: int | None, schema: str | None, table: str,
         *, allowed_ids: set[int] | None = None,
     ) -> dict:
+        gp = cls._effective_global_free_query(session)
+        cls._assert_global_free_query_enabled(gp, datasource_id)
         if datasource_id is None:
-            candidates = cls.agent_datasources(session, allowed_ids=allowed_ids)
+            candidates = cls.agent_datasources(
+                session, allowed_ids=allowed_ids, global_policy=gp)
             if len(candidates) != 1:
                 return {
                     "datasources": candidates,
@@ -1016,15 +1091,17 @@ class DataSourceService:
                     "hint": "请选择一个 datasource_id 后重新查询字段",
                 }
             datasource_id = candidates[0]["datasource_id"]
-        ds = cls._agent_resolve(session, datasource_id, allowed_ids=allowed_ids)
+        ds = cls._agent_resolve(
+            session, datasource_id, allowed_ids=allowed_ids, global_policy=gp)
         table = str(table or "").strip()
         if not table:
             raise ApiError("COMMON-0422", details={"field": "table", "reason": "required"})
         schema = (schema or "").strip() or cls._default_schema(ds)
         if not schema:
             raise ApiError("COMMON-0422", details={"field": "schema", "reason": "required"})
-        # 系统表/黑名单表的字段结构同样不返回（与自由查询防线一致）
-        assert_table_allowed(schema, table, free_query_policy(ds)["blocked_tables"])
+        # 系统表/黑名单表（全局+旧有效并集）的字段结构同样不返回
+        policy = free_query_policy(ds, global_policy=gp)
+        assert_table_allowed(schema, table, policy["blocked_tables"])
         from backend.core.modules.datasource.schema import list_columns
 
         payload = list_columns(ds, schema=schema, table=table)
@@ -1050,9 +1127,12 @@ class DataSourceService:
         cls, session: Any, datasource_id: int | None, sql_text: str,
         *, actor: str = "agent", allowed_ids: set[int] | None = None,
     ) -> dict:
-        """执行智能体生成的只读 SELECT：SQL 防线 → 只读会话 → 行数/超时 → 脱敏。"""
-        ds = cls._agent_resolve(session, datasource_id, allowed_ids=allowed_ids)
-        policy = free_query_policy(ds)
+        """执行智能体生成的只读 SELECT：全局总闸 → SQL 防线 → 只读 → 行数/超时 → 脱敏。"""
+        gp = cls._effective_global_free_query(session)
+        cls._assert_global_free_query_enabled(gp, datasource_id)
+        ds = cls._agent_resolve(
+            session, datasource_id, allowed_ids=allowed_ids, global_policy=gp)
+        policy = free_query_policy(ds, global_policy=gp)
         driver = str((ds.params_json or {}).get("driver") or "postgresql").lower()
         dialect = {"kingbase": "postgres", "dameng": "oracle"}.get(driver, driver)
         sql = validate_free_sql(
@@ -1097,8 +1177,9 @@ class DataSourceService:
     ) -> dict:
         """定时拉取告警用的只读 SQL（M1-DS-02）。
 
-        与智能体自由查询的区别：不要求 `free_query.enabled`，但仍强制单条 SELECT、
-        只读会话、行数/超时上限；SQL 来源是管理员在数据源上配置的 `alert_pull.sql`。
+        与智能体自由查询的区别：不受全局自主查询开关/旧 `free_query.enabled` 影响，
+        但仍强制单条 SELECT、只读会话、行数/超时上限；SQL 来源是管理员在数据源上
+        配置的 `alert_pull.sql`。
         """
         ds = cls.get(session, int(datasource_id))
         if ds.type != "TABLE" or ds.status != "ACTIVE":

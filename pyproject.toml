@@ -111,6 +111,8 @@ ignore_imports = [
     "backend.core.modules.datasource.service -> backend.core.modules.audit.service",
     # M2-AG-06：SQL 模板执行按 credential_ref 解密只读账号（03 §12 运行时注入）
     "backend.core.modules.datasource.service -> backend.core.modules.identity.service",
+    # M4-32 全局自主查询开关：数据源服务同事务读取 assistant_global_config 全局策略
+    "backend.core.modules.datasource.service -> backend.core.modules.assistant.service",
     # M1-WO：诊断编排候选落库后调 disposition.execute_intent（03 §21 同事务口径）
     "backend.core.modules.diagnosis.orchestrator -> backend.core.modules.disposition.service",
     # M1-PRB：probe 注册下发身份凭证密文（复用 identity AESGCM）、ALERT/RECOVERY 经

@@ -27,9 +27,15 @@ from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
 from backend.shared.conversation_policy import normalize_policy
+from backend.shared.free_query_policy import (
+    DEFAULT_GLOBAL_FREE_QUERY,
+    normalize_global_policy,
+    validate_global_policy,
+)
 from backend.shared.persistence.base import current_session, transactional
 
 OBJECT_TYPE_ASSISTANT = "ASSISTANT"
+FREE_QUERY_CONFIG_KEY = "free_query"
 
 logger = logging.getLogger(__name__)
 
@@ -428,6 +434,113 @@ class AssistantService:
             "prompt_overrides": dict(cfg.prompt_overrides_json or {}),
             "conversation_policy": normalize_policy(cfg.conversation_policy_json or {}),
             "status": cfg.status, "revision": int(cfg.revision),
+        }
+
+    # ---- 全局自主查询策略（m4_0032；assistant_global_config） -------------------
+    @staticmethod
+    def _free_query_session(session: Any = None) -> Any:
+        db = session if session is not None else current_session()
+        assert db is not None
+        return db
+
+    def get_free_query_policy(self, session: Any = None) -> dict[str, Any]:
+        """读取全局自主查询策略（单行读取；缺行返回默认开启策略）。
+
+        对缺表等数据库异常不静默吞掉，由调用方/启动链路暴露问题。
+        """
+        from backend.core.modules.assistant.models import AssistantGlobalConfig
+
+        db = self._free_query_session(session)
+        row = db.get(AssistantGlobalConfig, FREE_QUERY_CONFIG_KEY)
+        if row is None:
+            return normalize_global_policy(DEFAULT_GLOBAL_FREE_QUERY)
+        return normalize_global_policy(row.value_json)
+
+    def free_query_policy_view(self, session: Any = None) -> dict[str, Any]:
+        """策略视图（含 revision/updated_at/updated_by；缺行 revision=0）。"""
+        from backend.core.modules.assistant.models import AssistantGlobalConfig
+
+        db = self._free_query_session(session)
+        row = db.get(AssistantGlobalConfig, FREE_QUERY_CONFIG_KEY)
+        if row is None:
+            return {
+                **normalize_global_policy(DEFAULT_GLOBAL_FREE_QUERY),
+                "revision": 0,
+                "updated_at": None,
+                "updated_by": None,
+            }
+        return {
+            **normalize_global_policy(row.value_json),
+            "revision": int(row.revision),
+            "updated_at": row.updated_at,
+            "updated_by": row.updated_by,
+        }
+
+    def update_free_query_policy(
+        self, payload: dict[str, Any], *, operator: str = "api",
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """更新全局策略（CAS + 同事务审计）；缺行时 expected_revision 必须 None/0。"""
+        from backend.core.modules.assistant.models import AssistantGlobalConfig
+
+        policy = validate_global_policy(payload)
+        session = current_session()
+        assert session is not None
+        row = session.get(AssistantGlobalConfig, FREE_QUERY_CONFIG_KEY)
+        now = utcnow()
+        if row is None:
+            if expected_revision not in (None, 0):
+                raise ApiError("COMMON-1409", details={
+                    "resource": "assistant_global_config",
+                    "config_key": FREE_QUERY_CONFIG_KEY,
+                    "expected_revision": int(expected_revision),
+                    "current_revision": 0,
+                    "expected": int(expected_revision),
+                    "actual": 0,
+                })
+            before: dict[str, Any] | None = None
+            row = AssistantGlobalConfig(
+                config_key=FREE_QUERY_CONFIG_KEY,
+                value_json=policy,
+                revision=1,
+                created_at=now,
+                created_by=operator,
+                updated_at=now,
+                updated_by=operator,
+            )
+            session.add(row)
+            session.flush()
+        else:
+            current_revision = int(row.revision)
+            if expected_revision is not None and int(expected_revision) != current_revision:
+                raise ApiError("COMMON-1409", details={
+                    "resource": "assistant_global_config",
+                    "config_key": FREE_QUERY_CONFIG_KEY,
+                    "expected_revision": int(expected_revision),
+                    "current_revision": current_revision,
+                    "expected": int(expected_revision),
+                    "actual": current_revision,
+                })
+            before = normalize_global_policy(row.value_json)
+            row.value_json = policy
+            row.revision = current_revision + 1
+            row.updated_by = operator
+            row.updated_at = now
+            session.flush()
+        record(
+            session,
+            event_code="assistant_free_query_policy_updated",
+            object_type="assistant_config",
+            object_id=FREE_QUERY_CONFIG_KEY,
+            detail={"before": before, "after": policy, "revision": int(row.revision)},
+            created_by=operator,
+        )
+        session.flush()
+        return {
+            **policy,
+            "revision": int(row.revision),
+            "updated_at": row.updated_at,
+            "updated_by": row.updated_by,
         }
 
     # ---- 六类对象：配置列表 / 资产范围 / 工具集 / 发布回滚（M3-05） ---------------

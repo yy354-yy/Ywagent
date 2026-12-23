@@ -23,7 +23,8 @@
 - **后端**：Python >= 3.11；CI 使用 `python:3.11-slim`。本机开发机目前为 Python 3.14.6（无 3.11 环境，详见「已知未验证项」）。
 - **前端**：Node.js 22（CI 使用 Node 22）或更高版本；`frontend/tests` 的 `node --test` 用例要求 Node 22.15+（本机为 v24.16.0）；包管理使用 pnpm。
 - **依赖安装**：后端 `pip install -e ".[dev]"`；前端 `cd frontend && pnpm install`。
-- **数据库**：金仓 KingbaseES（兼容 PostgreSQL 协议；迁移位于 `backend/core/migrations/versions/`，当前 head 为 `m4_0031_builtin_roles`）。主库与 Redis 为生产必需组件：未配置 `OPS_DB_DSN` / `OPS_REDIS_URL` 时按 `degraded` 启动；已配置但连接失败时启动抛 `FatalBootstrapError` 并非零退出。
+- **数据库**：金仓 KingbaseES（兼容 PostgreSQL 协议；迁移位于 `backend/core/migrations/versions/`，当前迁移链 head 为 `m4_0032_free_query_global_policy`）。主库与 Redis 为生产必需组件：未配置 `OPS_DB_DSN` / `OPS_REDIS_URL` 时按 `degraded` 启动；已配置但连接失败时启动抛 `FatalBootstrapError` 并非零退出。
+- **自主查询全局开关**：智能体自主查询默认开启（全局策略 `assistant_global_config.config_key='free_query'`，默认 `max_rows=200`、`timeout_s=10`，上限 500/30）；旧数据源 `params_json.free_query.enabled` 运行期忽略，旧 `blocked_tables` 与全局取并集、旧行数/超时仅取较小值。当前业务库仍为 `m4_0031_builtin_roles`，`m4_0032` 迁移脚本已创建但**尚未执行**，需先完成备份并经架构师/审计只读确认、负责人批准后再执行。
 - **外部组件**：Redis、MinIO、Neo4j、Milvus、LLM/Embedding/Rerank 模型路由按 `.env` 与页面配置接入；MinIO/Milvus/Neo4j/LLM 不可用时平台可启动并在 `/healthz` 标记 `degraded`，相关能力降级（如向量通道 `vector:milvus_unavailable`、关键词通道回落 `chunk_term`，精确通道不受影响）。
 
 ## 配置说明
@@ -47,7 +48,7 @@
   - 状态：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stack_ctl.ps1 -Action status`
   - 停止：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stack_ctl.ps1 -Action stop`
   - 服务：api（`http://127.0.0.1:8000`，健康检查 `/healthz`）、web（`http://127.0.0.1:5173`）、worker、beat；日志默认在仓库根 `_api.log` / `_web.log` / `_worker.log` / `_beat.log`（`YW_LOG_DIR` 可覆盖日志目录）。
-- **数据库初始化/迁移**：`python scripts/init_db.py --help`；迁移链查看 `python -m alembic -c alembic.ini heads`（当前应为 `m4_0031_builtin_roles (head)`）。
+- **数据库初始化/迁移**：`python scripts/init_db.py --help`；迁移链查看 `python -m alembic -c alembic.ini heads`（当前应为 `m4_0032_free_query_global_policy (head)`；当前业务库尚未升级到该版本）。
 - **Linux 安装**：`deploy/install.sh`（详见脚本 `--help`）；探针构建：`bash probe/packaging/build.sh` 或 `python probe/packaging/build_runtime.py`。
 - **前端开发/构建**：`cd frontend && pnpm run dev`、`pnpm run typecheck`、`pnpm run build`。
 
@@ -83,4 +84,5 @@ pnpm run build
 - 本机仅有 Python 3.14.6，Python 3.11 下的测试未在本地实测（CI 使用 3.11-slim）；本机无可用本地金仓测试库，DB 集成用例需在隔离测试库上验证。
 - 本机无 bash/WSL 发行版，`deploy/install.sh` 的 `bash -n` 未在本地执行。
 - 当前库 `alembic_version` 已为 `m4_0031_builtin_roles`，无需且禁止重放/upgrade/stamp；当前角色/授权为管理员后续扩展状态。
+- `m4_0032_free_query_global_policy` 脚本已创建但**尚未执行**（未写远程库、未 upgrade/stamp）；须先按备份方案备份并由架构师/审计只读确认迁移与回滚脚本、负责人批准后，再执行备份→迁移→只读核验→重启端到端验证。
 - 发布范围、密钥治理与外部依赖降级记录见 [docs/5.0-release-notes.md](docs/5.0-release-notes.md)。
