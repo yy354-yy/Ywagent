@@ -201,18 +201,20 @@ def test_qa_mode_chunks_pairs_and_falls_back_without_qa():
 
 def test_semantic_mode_pluggable_and_fallback():
     sections = [Section(
-        section_path="ROOT", text="语义分段测试正文内容足够长，用于验证可插拔语义函数成功返回。")]
+        section_path="ROOT",
+        text=("语义分段测试正文内容足够长，用于验证可插拔语义函数成功返回。") * 8)]
     _, unavailable = chunk_sections_with_meta(
         sections, _cfg(CHUNK_MODE_SEMANTIC))
-    assert unavailable["runtime_fallback_reason"] == "semantic_unavailable"
+    assert unavailable["runtime_fallback_reason"] == "semantic_model_unavailable"
 
     def ok_fn(secs, cfg):
         return [s.text for s in secs]
 
     drafts, fb_none = chunk_sections_with_meta(
         sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=ok_fn)
-    assert fb_none is None and len(drafts) == 1
-    assert drafts[0].section_path == "ROOT"
+    assert fb_none is None and len(drafts) >= 1
+    assert all(d.parent is None for d in drafts)
+    assert all("ROOT" in d.section_path for d in drafts)
 
     def bad_fn(secs, cfg):
         return ["完全不同的内容，长度足够长，但不是原文。"]
@@ -226,7 +228,7 @@ def test_semantic_mode_pluggable_and_fallback():
 
     _, failed = chunk_sections_with_meta(
         sections, _cfg(CHUNK_MODE_SEMANTIC), semantic_fn=boom)
-    assert failed["runtime_fallback_reason"] == "semantic_call_failed"
+    assert failed["runtime_fallback_reason"] == "semantic_model_error"
 
     def budget(secs, cfg):
         raise SemanticChunkFallback("semantic_budget_exceeded")
@@ -246,7 +248,7 @@ def test_semantic_mode_pluggable_and_fallback():
 def test_semantic_llm_chunk_fn_uses_split_marker_and_guards(monkeypatch):
     from backend.core.engines.model_gateway.engine import ModelGateway
 
-    text_body = "语义分段调用协议验证正文：保持原文内容不变，仅在主题切换处插入标记。"
+    text_body = ("语义分段调用协议验证正文：保持原文内容不变，仅在主题切换处插入标记。") * 6
     section = Section(section_path="章节A", text=text_body)
     cfg = {**_cfg(CHUNK_MODE_SEMANTIC), "chunk_size": 32, "separator": "\n\n"}
     seen: list[list[dict[str, str]]] = []
@@ -268,18 +270,19 @@ def test_semantic_llm_chunk_fn_uses_split_marker_and_guards(monkeypatch):
         [section], cfg, route_key="semantic-route", doc_id=1,
         doc_version_id=2, run_id=3)
     assert len(chunks) == 2
-    assert "".join(c["content"] for c in chunks).replace("\n", "") == text_body
-    assert all(len(c["content"]) <= 32 for c in chunks)
+    assert "".join("".join(c["content"].split()) for c in chunks) == (
+        "".join(text_body.split()))
+    assert all(len(c["content"]) <= 400 for c in chunks)
     assert "章节A" in chunks[0]["section_path"]
     assert seen and LLM_SPLIT_MARKER in seen[0][0]["content"]
     assert text_body in seen[0][1]["content"]
 
-    # 无标记/改写原文 → 确定性回退信号（上层转 GENERAL）
+    # 无标记/单段 → 确定性回退信号（上层转 GENERAL）
     monkeypatch.setattr(ModelGateway, "chat", lambda self, messages, **kw: {
         "content": "完全改写后的内容，长度足够但原文不一致。", "finish_reason": "stop"})
     with pytest.raises(SemanticChunkFallback) as exc:
         semantic_llm_chunk_fn([section], cfg, route_key="semantic-route")
-    assert exc.value.reason == "semantic_invalid_output"
+    assert exc.value.reason == "semantic_no_boundary"
 
     # 输入超预算：不调用模型，确定性回退
     called = {"n": 0}
@@ -438,7 +441,12 @@ def test_upload_pipeline_uses_strategy_snapshot_and_falls_back(
     assert meta["clean_config"]["strategy_name"] == "测试策略"
     assert [x["type"] for x in meta["clean_config"]["steps"]] == [
         "NORMALIZE", "HTML_MD"]
-    assert "clean_config_fallback" not in meta
+    assert meta["clean_config_binding"] == {
+        "requested": {"strategy": "STRATEGY", "strategy_id": 12},
+        "effective": {"strategy": "STRATEGY", "strategy_id": 12},
+        "fallback": False,
+        "reason": None,
+    }
 
     # 策略停用后上传：确定性回退 STANDARD 并在 parse_meta 记审计原因
     s2 = _StrategySession(objects=[
@@ -448,12 +456,13 @@ def test_upload_pipeline_uses_strategy_snapshot_and_falls_back(
         created_by="tester")
     meta2 = _clean_meta(s2, result2["doc_version_id"])
     assert meta2["clean_config"]["strategy"] == "STANDARD"
-    assert meta2["clean_config_fallback"] == {
-        "runtime_fallback": True,
-        "runtime_fallback_reason": "strategy_disabled",
-        "runtime_fallback_from_strategy_id": 12,
-        "applied_strategy": "STANDARD",
+    assert meta2["clean_config_binding"] == {
+        "requested": {"strategy": "STRATEGY", "strategy_id": 12},
+        "effective": {"strategy": "STANDARD"},
+        "fallback": True,
+        "reason": "strategy_disabled",
     }
+    assert "clean_config_fallback" not in meta2
     assert submissions
 
 

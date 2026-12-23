@@ -286,24 +286,23 @@ class KnowledgeService:
             pipeline = self._default_upload_pipeline(session)
         doc_type = doc_type_for(filename)
         title = title or filename.rsplit(".", 1)[0]
-        clean_fallback: dict[str, Any] | None = None
+        clean_binding: dict[str, Any] | None = None
         if pipeline is not None:
             try:
                 pol = effective_pipeline_policy(pipeline)
             except ApiError:
                 pol = normalize_pipeline_policy({})
             chunk_cfg = normalize_chunk_config(pol["defaults"])
-            clean_cfg, clean_fallback = self._resolve_pipeline_clean_config(
+            clean_cfg, clean_binding = self._resolve_pipeline_clean_config(
                 session, pol.get("clean_config"))
         else:
             chunk_cfg = normalize_chunk_config(chunk_config)
             clean_cfg = self.resolve_clean_config(session, clean_config)
-        if clean_fallback is not None:
+        if clean_binding is not None and clean_binding.get("fallback"):
             logger.warning(
-                "knowledge.upload clean_config fallback pipeline=%s strategy_id=%s reason=%s",
+                "knowledge.upload clean_config fallback pipeline=%s reason=%s",
                 int(pipeline.pipeline_id) if pipeline is not None else None,
-                clean_fallback.get("runtime_fallback_from_strategy_id"),
-                clean_fallback.get("runtime_fallback_reason"))
+                clean_binding.get("reason"))
         # 知识集必须存在/ACTIVE 且调用者具备资源权限；owner_org 服务端按认证用户
         # 的 sys_user.org_id → sys_org 推导，不信任客户端表单传入值，无组织时置空。
         clean_ks_ids: list[int] = []
@@ -339,8 +338,8 @@ class KnowledgeService:
         session.flush()
         parse_meta: dict[str, Any] = {
             "chunk_config": chunk_cfg, "clean_config": clean_cfg}
-        if clean_fallback is not None:
-            parse_meta["clean_config_fallback"] = clean_fallback
+        if clean_binding is not None:
+            parse_meta["clean_config_binding"] = clean_binding
         version = DocumentVersion(
             public_id=new_public_id(), document_id=doc.doc_id, version=1,
             minio_key=f"knowledge/{doc.public_id}/v1", file_hash=upload_payload_hash(data),
@@ -583,21 +582,35 @@ class KnowledgeService:
     def _resolve_pipeline_clean_config(
         session: Any, binding: Any,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        """按模板绑定解析版本 clean_config；STRATEGY 缺失/停用时确定性回退 STANDARD。"""
+        """按模板绑定解析版本 clean_config；STRATEGY 缺失/停用时确定性回退 STANDARD。
+
+        返回 (effective_clean_config, clean_config_binding)，绑定结构按冻结契约 v2：
+        requested/effective/fallback/reason。
+        """
+        base = normalize_clean_config(DEFAULT_PIPELINE_CLEAN_CONFIG)
+        base_binding = normalize_pipeline_clean_config(
+            DEFAULT_PIPELINE_CLEAN_CONFIG)
+
+        def _binding(requested: dict[str, Any], effective: dict[str, Any],
+                     fallback: bool = False, reason: str | None = None) -> dict[str, Any]:
+            return {
+                "requested": requested,
+                "effective": effective,
+                "fallback": bool(fallback),
+                "reason": reason,
+            }
+
         try:
             cfg = normalize_pipeline_clean_config(binding)
         except ApiError:
-            return normalize_clean_config(DEFAULT_PIPELINE_CLEAN_CONFIG), {
-                "runtime_fallback": True,
-                "runtime_fallback_reason": "invalid_binding",
-                "runtime_fallback_from_strategy_id": None,
-                "applied_strategy": "STANDARD",
-            }
+            return base, _binding(
+                binding if isinstance(binding, dict) else {},
+                base_binding, True, "invalid_binding")
         if cfg.get("strategy") != CLEAN_STRATEGY_STRATEGY:
-            return normalize_clean_config(cfg), None
-        strategy_id = int(cfg["strategy_id"])
+            return normalize_clean_config(cfg), _binding(cfg, cfg)
         try:
-            return KnowledgeService().resolve_clean_config(session, cfg), None
+            return (KnowledgeService().resolve_clean_config(session, cfg),
+                    _binding(cfg, cfg))
         except ApiError as exc:
             details = exc.details if isinstance(exc.details, dict) else {}
             if exc.code == "COMMON-0404":
@@ -607,12 +620,7 @@ class KnowledgeService:
             else:
                 reason = "strategy_unresolvable"
             fallback = normalize_clean_config({"strategy": "STANDARD"})
-            return fallback, {
-                "runtime_fallback": True,
-                "runtime_fallback_reason": reason,
-                "runtime_fallback_from_strategy_id": strategy_id,
-                "applied_strategy": "STANDARD",
-            }
+            return fallback, _binding(cfg, base_binding, True, reason)
 
     @staticmethod
     def _pipeline_clean_strategy_options(session: Any) -> dict[str, Any]:
@@ -927,6 +935,7 @@ class KnowledgeService:
             "separator_presets": chunk_opts["separator_presets"],
             "clean_strategies": self._pipeline_clean_strategy_options(session),
             "clean_config": default_policy["clean_config"],
+            "clean_config_default": default_policy["clean_config"],
             "clean_strategy_options": self._pipeline_clean_strategy_builtin(),
             "default_clean_strategy": DEFAULT_PIPELINE_CLEAN_CONFIG["strategy"],
             # 前端对齐：defaults 为扁平默认分段参数（含 llm_failure_policy），

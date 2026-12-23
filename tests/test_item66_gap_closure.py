@@ -13,11 +13,13 @@ from backend.core.modules.knowledge.pipeline import (
     SEMANTIC_CALL_TIMEOUT_S,
     SEMANTIC_MAX_CALLS,
     SEMANTIC_MAX_TOTAL_CHARS,
+    SEMANTIC_TOTAL_TIMEOUT_S,
     Section,
     SemanticChunkFallback,
     chunk_sections_with_meta,
     semantic_layout_chunk_fn,
     semantic_llm_chunk_fn,
+    semantic_target_chars,
 )
 from backend.core.modules.knowledge.planner import (
     DEFAULT_PIPELINE_POLICY,
@@ -96,24 +98,36 @@ def test_semantic_frozen_budget_constants():
     assert SEMANTIC_MAX_CALLS == 20
     assert SEMANTIC_MAX_TOTAL_CHARS == 60000
     assert SEMANTIC_CALL_TIMEOUT_S == 30.0
+    assert SEMANTIC_TOTAL_TIMEOUT_S == 90.0
     assert pipeline_mod._LLM_SPLIT_MAX_CHARS == 12000
     assert pipeline_mod._LLM_SPLIT_KEEP_RATIO == 0.4
+    assert pipeline_mod.SEMANTIC_MAX_SECTION_CHARS == 12000
+    assert pipeline_mod.SEMANTIC_MIN_TOTAL_CHARS == 200
+    assert pipeline_mod.SEMANTIC_KEEP_RATIO_MIN == 0.4
+    assert pipeline_mod.SEMANTIC_KEEP_RATIO_MAX == 1.05
+    assert semantic_target_chars(32) == 400
+    assert semantic_target_chars(128) == 512
+    assert semantic_target_chars(500) == 2000
+    assert semantic_target_chars(5000) == 4000
 
 
-def test_semantic_missing_marker_or_low_keep_ratio_falls_back_general(monkeypatch):
+def test_semantic_missing_marker_or_ratio_out_of_range_falls_back_general(monkeypatch):
     from backend.core.engines.model_gateway.engine import ModelGateway
 
-    body = "语义分段预算与标记协议测试正文，(1) 保持原文不变；(2) 内容足够长。"
+    body = ("语义分段预算与标记协议测试正文，保持原文不变，内容足够长用于校验。") * 8
+    assert len(body) >= 200
     section = Section(section_path="章节A", text=body)
     cfg = {**_cfg(CHUNK_MODE_SEMANTIC), "chunk_size": 32}
 
+    # 无标记 / 单段：semantic_no_boundary
     monkeypatch.setattr(
         ModelGateway, "chat",
         lambda self, messages, **kw: {"content": body, "finish_reason": "stop"})
     with pytest.raises(SemanticChunkFallback) as no_marker:
         semantic_llm_chunk_fn([section], cfg)
-    assert no_marker.value.reason == "semantic_invalid_output"
+    assert no_marker.value.reason == "semantic_no_boundary"
 
+    # 模型输出保留比例 < 0.4
     monkeypatch.setattr(
         ModelGateway, "chat",
         lambda self, messages, **kw: {
@@ -123,17 +137,75 @@ def test_semantic_missing_marker_or_low_keep_ratio_falls_back_general(monkeypatc
         semantic_llm_chunk_fn([section], cfg)
     assert short_out.value.reason == "semantic_invalid_output"
 
-    # 单章节 > 12000 字符：不调用模型，直接预算回退
+    # 模型输出保留比例 > 1.05
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        lambda self, messages, **kw: {
+            "content": body + "\n@@YWSPLIT@@\n" + body[:30],
+            "finish_reason": "stop"})
+    with pytest.raises(SemanticChunkFallback) as long_out:
+        semantic_llm_chunk_fn([section], cfg)
+    assert long_out.value.reason == "semantic_invalid_output"
+
+    # 单章节 > 12000 字符：不调用模型，直接回退 semantic_input_too_long
     called = {"n": 0}
     monkeypatch.setattr(
         ModelGateway, "chat",
         lambda self, messages, **kw: (called.__setitem__("n", called["n"] + 1),
                                       {"content": body, "finish_reason": "stop"})[1])
     huge = Section(section_path="超长章节", text="字" * 12001)
-    with pytest.raises(SemanticChunkFallback) as budget:
+    with pytest.raises(SemanticChunkFallback) as too_long:
         semantic_llm_chunk_fn([huge], cfg)
-    assert budget.value.reason == "semantic_budget_exceeded"
+    assert too_long.value.reason == "semantic_input_too_long"
     assert called["n"] == 0
+
+    # 总字符 < 200：不调用模型，直接回退 semantic_input_too_short
+    short = Section(section_path="短章节", text="短文本内容不足二百字。")
+    with pytest.raises(SemanticChunkFallback) as too_short:
+        semantic_llm_chunk_fn([short], cfg)
+    assert too_short.value.reason == "semantic_input_too_short"
+    assert called["n"] == 0
+
+
+def test_semantic_reasons_model_unavailable_error_and_flat_constraints(monkeypatch):
+    from backend.core.engines.model_gateway.engine import ModelGateway
+
+    body = ("语义分段路由与平铺约束测试正文，保持内容完整并验证按配置切块。") * 8
+    sections = [Section(section_path="章节A", text=body)]
+    cfg = {**_cfg(CHUNK_MODE_SEMANTIC), "chunk_size": 32,
+           "separator": "\n\n", "overlap": 0}
+
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        lambda self, messages, **kw: (_ for _ in ()).throw(
+            RuntimeError("route unavailable")))
+    with pytest.raises(SemanticChunkFallback) as unavailable:
+        semantic_llm_chunk_fn(sections, cfg)
+    assert unavailable.value.reason == "semantic_model_unavailable"
+
+    monkeypatch.setattr(
+        ModelGateway, "chat",
+        lambda self, messages, **kw: (_ for _ in ()).throw(
+            RuntimeError("gateway down")))
+    with pytest.raises(SemanticChunkFallback) as model_err:
+        semantic_llm_chunk_fn(sections, cfg)
+    assert model_err.value.reason == "semantic_model_error"
+
+    # 语义边界经 chunk_sections_with_meta 后平铺，并受 chunk_size/overlap/separator 约束
+    def fake_semantic(secs, c):
+        text = secs[0].text
+        mid = len(text) // 2
+        return [
+            {"content": text[:mid], "section_path": "章节A · 片段1", "page_no": 1},
+            {"content": text[mid:], "section_path": "章节A · 片段2", "page_no": 1},
+        ]
+
+    drafts, fallback = chunk_sections_with_meta(
+        sections, cfg, semantic_fn=fake_semantic)
+    assert fallback is None
+    assert len(drafts) >= 2
+    assert all(d.parent is None for d in drafts)
+    assert all(len(d.content) <= 32 for d in drafts)
 
 
 def test_semantic_layout_build_and_replay_without_llm():
@@ -174,7 +246,7 @@ def test_semantic_layout_build_and_replay_without_llm():
 
 
 def test_semantic_layout_missing_decision_falls_back_general_with_reason():
-    body = "语义决策已存在但布局快照缺失的正文内容足够长，用于验证回退 GENERAL。"
+    body = "语义决策已存在但布局快照缺失的正文内容足够长，用于验证回退 GENERAL。" * 6
     sections = [Section(section_path="ROOT", text=body)]
 
     def missing_fn(secs, cfg):
@@ -188,3 +260,50 @@ def test_semantic_layout_missing_decision_falls_back_general_with_reason():
     assert fallback["runtime_fallback_from_mode"] == CHUNK_MODE_SEMANTIC
     assert fallback["applied_mode"] == CHUNK_MODE_GENERAL
     assert drafts, "回退 GENERAL 后仍应产出确定性的普通分段"
+
+
+def test_runtime_fallback_v2_keeps_llm_decision_and_appends_adjustment(monkeypatch):
+    from backend.core.modules.knowledge.planner import project_decision
+
+    cfg = {**_cfg(CHUNK_MODE_SEMANTIC), "chunk_size": 128}
+    decision = {
+        "source": "LLM", "fallback": False,
+        "fallback_reason": None,
+        "requested_config": dict(cfg),
+        "applied_config": dict(cfg),
+        "adjustments": [],
+        "reason": "模型选择语义分段",
+    }
+    captured: dict = {}
+
+    def fake_save_plan(doc_version_id, run_id, chunk_config, dec, **kw):
+        captured.update(doc_version_id=doc_version_id, run_id=run_id,
+                        chunk_config=chunk_config, decision=dec, kw=kw)
+
+    monkeypatch.setattr(pipeline_mod, "_save_plan", fake_save_plan)
+    updated, effective = pipeline_mod._apply_runtime_fallback(
+        11, 22, cfg, decision, {
+            "runtime_fallback_reason": "semantic_no_boundary",
+            "runtime_fallback_from_mode": CHUNK_MODE_SEMANTIC,
+        })
+    assert updated is not None
+    assert captured["decision"]["source"] == "LLM"
+    assert captured["decision"]["fallback"] is False
+    assert captured["decision"]["requested_config"] == cfg
+    assert captured["decision"]["applied_config"]["mode"] == CHUNK_MODE_GENERAL
+    assert captured["decision"]["adjustments"][-1] == {
+        "type": "mode_runtime_fallback",
+        "from_mode": CHUNK_MODE_SEMANTIC,
+        "to_mode": CHUNK_MODE_GENERAL,
+        "reason": "semantic_no_boundary",
+    }
+    assert captured["chunk_config"]["mode"] == CHUNK_MODE_GENERAL
+    assert captured["kw"].get("stage") is None
+    assert effective["mode"] == CHUNK_MODE_GENERAL
+
+    projected = project_decision(updated)
+    assert projected["source"] == "LLM"
+    assert projected["fallback"] is False
+    assert projected["requested_config"] == cfg
+    assert projected["applied_config"]["mode"] == CHUNK_MODE_GENERAL
+    assert projected["adjustments"][-1]["type"] == "mode_runtime_fallback"

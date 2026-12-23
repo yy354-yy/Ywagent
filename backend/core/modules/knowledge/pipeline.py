@@ -507,19 +507,65 @@ _LLM_PIECE_MIN_CHARS = 20
 _LLM_SPLIT_MAX_CHARS = 12000      # 单章节超长时不再交给 LLM（成本/上下文护栏）
 _LLM_SPLIT_KEEP_RATIO = 0.4       # LLM 输出比原文短于该比例视为改写，回退机械切分
 
-# SEMANTIC 分段受控调用预算（按现有 LLM_SPLIT 标记协议；超预算/超时/非法输出
+# SEMANTIC 分段冻结契约 v2 硬上限（按现有 LLM_SPLIT 标记协议；超预算/超时/非法输出
 # 由 chunk_sections_with_meta 确定性回退 GENERAL，不置 FAILED）。
 SEMANTIC_MAX_TOTAL_CHARS = 60000  # 单文档交给语义分段 LLM 的总字符预算
 SEMANTIC_MAX_CALLS = 20           # 单文档语义分段 LLM 最大调用次数
 SEMANTIC_CALL_TIMEOUT_S = 30.0    # 单次调用超时（秒）
-SEMANTIC_TOTAL_TIMEOUT_S = 600.0  # 整次运行语义分段总时长预算（秒，上限=20*30s）
+SEMANTIC_TOTAL_TIMEOUT_S = 90.0   # 整次运行语义分段总墙钟预算（秒）
+SEMANTIC_MIN_TOTAL_CHARS = 200    # 文档总字符低于该值不调用模型，直接回退 GENERAL
+SEMANTIC_MAX_SECTION_CHARS = 12000  # 单章节超过该值不调用模型，直接回退 GENERAL
+SEMANTIC_KEEP_RATIO_MIN = 0.4     # 模型输出保留比例下限（含）
+SEMANTIC_KEEP_RATIO_MAX = 1.05    # 模型输出保留比例上限（含）
+SEMANTIC_TARGET_MULTIPLIER = 4
+SEMANTIC_TARGET_MIN_CHARS = 400
+SEMANTIC_TARGET_MAX_CHARS = 4000
+SEMANTIC_FALLBACK_REASONS = (
+    "semantic_model_unavailable",
+    "semantic_budget_exceeded",
+    "semantic_timeout",
+    "semantic_input_too_short",
+    "semantic_input_too_long",
+    "semantic_no_boundary",
+    "semantic_model_error",
+    "semantic_invalid_output",
+)
+
+
+def semantic_target_chars(chunk_size: Any) -> int:
+    """SEMANTIC target_chars=min(max(chunk_size*4,400),4000)。"""
+    try:
+        size = int(chunk_size)
+    except (TypeError, ValueError):
+        size = 0
+    return min(max(size * SEMANTIC_TARGET_MULTIPLIER, SEMANTIC_TARGET_MIN_CHARS),
+               SEMANTIC_TARGET_MAX_CHARS)
+
+
+def _semantic_precheck(
+    sections: list[Section], *,
+    max_total_chars: int = SEMANTIC_MAX_TOTAL_CHARS,
+    max_calls: int = SEMANTIC_MAX_CALLS,
+) -> None:
+    """v2 调用前护栏：总字符过短/过长、单章节过长、调用数超限均不调用模型。"""
+    texts = [sec.text or "" for sec in sections]
+    nonempty = [t for t in texts if t.strip()]
+    total = sum(len(t) for t in nonempty)
+    if total < SEMANTIC_MIN_TOTAL_CHARS:
+        raise SemanticChunkFallback("semantic_input_too_short")
+    if any(len(t) > SEMANTIC_MAX_SECTION_CHARS for t in nonempty):
+        raise SemanticChunkFallback("semantic_input_too_long")
+    if total > int(max_total_chars):
+        raise SemanticChunkFallback("semantic_budget_exceeded")
+    if len(nonempty) > int(max_calls):
+        raise SemanticChunkFallback("semantic_budget_exceeded")
 
 
 class SemanticChunkFallback(Exception):
     """SEMANTIC 语义分段的确定性回退信号；reason 进入运行期回退审计。"""
 
     def __init__(self, reason: str) -> None:
-        self.reason = str(reason or "semantic_call_failed")[:128]
+        self.reason = str(reason or "semantic_model_error")[:128]
         super().__init__(self.reason)
 
 
@@ -858,9 +904,27 @@ def _semantic_llm_complete(
     _llm_calls.set(_llm_calls.get() + 1)
     from backend.core.engines.model_gateway.engine import ModelGateway
 
-    result = ModelGateway().chat(
-        messages, route_key=route_key, usage_ctx=usage_ctx,
-        max_tokens=max_tokens, temperature=0.1)
+    try:
+        result = ModelGateway().chat(
+            messages, route_key=route_key, usage_ctx=usage_ctx,
+            max_tokens=max_tokens, temperature=0.1)
+    except SemanticChunkFallback:
+        raise
+    except ApiError as exc:
+        code = str(getattr(exc, "code", "") or "").upper()
+        msg = f"{getattr(exc, 'message', '')} {exc}".lower()
+        if (code in ("MODEL-1001", "MODEL-1003")
+                or any(token in msg for token in (
+                    "route", "not configured", "unavailable", "不可用",
+                    "未配置", "无可用", "no model"))):
+            raise SemanticChunkFallback("semantic_model_unavailable") from None
+        raise SemanticChunkFallback("semantic_model_error") from None
+    except Exception as exc:  # noqa: BLE001 — 网关/网络异常按 v2 原因收敛
+        msg = str(exc).lower()
+        if any(token in msg for token in (
+                "route", "unavailable", "不可用", "no model")):
+            raise SemanticChunkFallback("semantic_model_unavailable") from None
+        raise SemanticChunkFallback("semantic_model_error") from None
     if not isinstance(result, dict):
         raise SemanticChunkFallback("semantic_invalid_output")
     if str(result.get("finish_reason") or "").lower() == "length":
@@ -887,19 +951,17 @@ def semantic_llm_chunk_fn(
     max_total_chars: int = SEMANTIC_MAX_TOTAL_CHARS,
     total_timeout_s: float = SEMANTIC_TOTAL_TIMEOUT_S,
 ) -> list[dict[str, Any]]:
-    """SEMANTIC 分段默认调用器：复用 LLM_SPLIT 标记协议并加预算/超时护栏。
+    """SEMANTIC 分段默认调用器（冻结契约 v2）：复用 LLM_SPLIT 标记协议。
 
-    仅对长度 > chunk_size 的章节调用对话模型，要求模型只插入
-    `LLM_SPLIT_MARKER` 且不修改原文；任一超预算/超时/改写/无标记均抛出
-    SemanticChunkFallback/TimeoutError/异常，由上层统一切回 GENERAL。
+    调用前护栏：总字符 <200 / 单章节 >12000 不调用模型直接回退；预算为单文档
+    ≤20 次调用、总输入 ≤60000 字、单次超时 30s、总墙钟 90s；target_chars =
+    min(max(chunk_size*4,400),4000)。模型输出必须至少 2 段、保留比例 [0.4,1.05]，
+    否则整篇回退 GENERAL（已调用部分不采用）。
     """
     started = time.monotonic()
-    target = max(32, int(cfg.get("chunk_size") or CHILD_MAX_TOKENS))
-    total_chars = sum(len(sec.text or "") for sec in sections)
-    if total_chars > int(max_total_chars):
-        raise SemanticChunkFallback("semantic_budget_exceeded")
-    if any(len(sec.text or "") > _LLM_SPLIT_MAX_CHARS for sec in sections):
-        raise SemanticChunkFallback("semantic_budget_exceeded")
+    target = semantic_target_chars(cfg.get("chunk_size") or CHILD_MAX_TOKENS)
+    _semantic_precheck(
+        sections, max_total_chars=max_total_chars, max_calls=max_calls)
     calls = 0
     out: list[dict[str, Any]] = []
     usage_ctx = {
@@ -912,16 +974,12 @@ def semantic_llm_chunk_fn(
         text = sec.text or ""
         if not text.strip():
             continue
-        if len(text) <= target:
-            out.append({
-                "content": text, "section_path": sec.section_path[:255],
-                "page_no": sec.page_no,
-            })
-            continue
         if calls >= int(max_calls):
             raise SemanticChunkFallback("semantic_budget_exceeded")
-        if time.monotonic() - started > float(total_timeout_s):
-            raise TimeoutError("semantic_total_timeout")
+        elapsed = time.monotonic() - started
+        remaining = float(total_timeout_s) - elapsed
+        if remaining <= 0:
+            raise TimeoutError("semantic_timeout")
         calls += 1
         instruction = (
             "保持原文内容、顺序与标点完全不变，仅在主题切换处插入独占一行的标记；"
@@ -940,19 +998,17 @@ def semantic_llm_chunk_fn(
         content = _strip_code_fence(_semantic_call_with_timeout(
             lambda _messages=messages: _semantic_llm_complete(
                 route_key, _messages, usage_ctx=usage_ctx),
-            timeout_s,
+            min(float(timeout_s), remaining),
         ))
         parts = [p.strip() for p in content.split(LLM_SPLIT_MARKER) if p.strip()]
-        if len(parts) <= 1:
-            # 缺失标记：确定性回退 GENERAL
-            raise SemanticChunkFallback("semantic_invalid_output")
+        if len(parts) < 2:
+            raise SemanticChunkFallback("semantic_no_boundary")
         src_norm = "".join(text.split())
         out_norm = "".join("".join(parts).split())
         if not out_norm:
             raise SemanticChunkFallback("semantic_invalid_output")
-        if len(out_norm) / max(1, len(src_norm)) < _LLM_SPLIT_KEEP_RATIO:
-            raise SemanticChunkFallback("semantic_invalid_output")
-        if out_norm != src_norm:
+        ratio = len(out_norm) / max(1, len(src_norm))
+        if ratio < SEMANTIC_KEEP_RATIO_MIN or ratio > SEMANTIC_KEEP_RATIO_MAX:
             raise SemanticChunkFallback("semantic_invalid_output")
         pieces: list[str] = []
         for part in parts:
@@ -1825,18 +1881,19 @@ def chunk_sections_with_meta(
 
     if mode == CHUNK_MODE_SEMANTIC:
         if semantic_fn is None:
-            return _fallback("semantic_unavailable")
+            return _fallback("semantic_model_unavailable")
         try:
+            _semantic_precheck(sections)
             raw_chunks = semantic_fn(sections, dict(cfg))
         except SemanticChunkFallback as exc:
             return _fallback(exc.reason)
         except TimeoutError:
             return _fallback("semantic_timeout")
         except Exception:  # noqa: BLE001 — 语义调用失败一律确定性回退
-            return _fallback("semantic_call_failed")
+            return _fallback("semantic_model_error")
         if not isinstance(raw_chunks, list) or not raw_chunks:
             return _fallback("semantic_invalid_output")
-        drafts = []
+        parsed: list[tuple[str, str | None, int | None]] = []
         for item in raw_chunks:
             if isinstance(item, str):
                 content = item
@@ -1853,15 +1910,21 @@ def chunk_sections_with_meta(
                 return _fallback("semantic_invalid_output")
             if not isinstance(content, str) or not content.strip():
                 return _fallback("semantic_invalid_output")
-            sec = Section(section_path=str(path or "SEMANTIC")[:255],
-                          text=content, page_no=page_no if isinstance(page_no, int) else None)
-            drafts.append(_draft(content.strip(), sec, path=str(path or sec.section_path)))
+            parsed.append((content, str(path) if path else None,
+                           page_no if isinstance(page_no, int) else None))
         joined_src = "".join("".join((s.text or "").split()) for s in sections)
-        joined_out = "".join("".join(d.content.split()) for d in drafts)
-        if not joined_out or len(joined_out) < 20:
-            return _fallback("semantic_too_short")
-        if joined_src != joined_out:
+        joined_out = "".join(
+            "".join(content.split()) for content, _p, _pg in parsed)
+        if not joined_out:
             return _fallback("semantic_invalid_output")
+        ratio = len(joined_out) / max(1, len(joined_src))
+        if ratio < SEMANTIC_KEEP_RATIO_MIN or ratio > SEMANTIC_KEEP_RATIO_MAX:
+            return _fallback("semantic_invalid_output")
+        drafts: list[ChunkDraft] = []
+        for content, path, page_no in parsed:
+            base_path = str(path or "SEMANTIC")[:255]
+            sec = Section(section_path=base_path, text=content, page_no=page_no)
+            drafts.extend(_emit_flat(sec, content.strip(), path))
         return drafts, None
 
     raise ApiError("COMMON-0422", details={
@@ -1975,9 +2038,16 @@ def _process_document(
         parse_meta = _load_parse_meta(doc_version_id)
         clean_cfg = parse_meta.get("clean_config") if isinstance(parse_meta, dict) else None
         clean_cfg = normalize_clean_config(clean_cfg)
-        clean_fallback_meta = (
-            parse_meta.get("clean_config_fallback")
+        clean_binding_meta = (
+            parse_meta.get("clean_config_binding")
             if isinstance(parse_meta, dict) else None)
+        if isinstance(clean_binding_meta, dict) and clean_binding_meta.get("fallback"):
+            clean_fallback_meta: Any = {
+                "reason": clean_binding_meta.get("reason")}
+        else:
+            clean_fallback_meta = (
+                parse_meta.get("clean_config_fallback")
+                if isinstance(parse_meta, dict) else None)
         ocr_cfg = None
         if clean_cfg["strategy"] == CLEAN_STRATEGY_STRATEGY:
             ocr_cfg = ocr_request_from_steps(clean_cfg.get("steps"))
@@ -2005,7 +2075,8 @@ def _process_document(
             raise ApiError(ERR_PARSE_FAILED, details={"reason": "清洗后无有效内容"})
         if isinstance(clean_fallback_meta, dict):
             fallback_reason = (
-                clean_fallback_meta.get("runtime_fallback_reason")
+                clean_fallback_meta.get("reason")
+                or clean_fallback_meta.get("runtime_fallback_reason")
                 or "strategy_unavailable")
             clean_warnings.insert(
                 0,
@@ -2433,7 +2504,11 @@ def _save_plan(
         meta["chunk_config"] = chunk_config
         meta["pipeline_decision"] = safe_decision
         meta.pop("pipeline_manual_override", None)
-        if safe_decision.get("runtime_fallback"):
+        adjustments = safe_decision.get("adjustments")
+        has_runtime_adjustment = isinstance(adjustments, list) and any(
+            isinstance(a, dict) and a.get("type") == "mode_runtime_fallback"
+            for a in adjustments)
+        if safe_decision.get("runtime_fallback") or has_runtime_adjustment:
             meta.pop("semantic_layout", None)
             meta.pop("semantic_layout_required", None)
         if run is not None:
@@ -2465,13 +2540,13 @@ def _apply_runtime_fallback(
     original_config: dict[str, Any], decision: dict[str, Any] | None,
     fallback_meta: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """CHUNK 运行期回退 GENERAL：更新决策/运行快照与 parse_meta（白名单审计字段）。
+    """CHUNK 运行期回退 GENERAL（冻结契约 v2）。
 
-    - 流水线：保持 decision.source/原 fallback_reason 语义基础上标 fallback=True，
-      写入 runtime_fallback/runtime_fallback_reason/runtime_fallback_from_mode，
-      applied_config 改为实际 GENERAL 配置；run 阶段保持 CHUNK（stage=None），
-      _publish 会按 fallback=True 将 run 置 FALLBACK。
-    - 手动上传：没有 pipeline_decision，记录 parse_meta_json.chunk_runtime_fallback，
+    - 流水线：保留 decision.source（如 LLM）/fallback=false/requested_config，仅把
+      applied_config.mode 改为 GENERAL，并在 adjustments 追加
+      mode_runtime_fallback{from_mode,to_mode,reason}；run 阶段保持 CHUNK，
+      run.status 仍为 SUCCEEDED（不置 FALLBACK）。
+    - 手动上传：没有 pipeline_decision，记录 parse_meta_json.chunk_adjustment，
       并把 chunk_config 更新为实际应用的 GENERAL 配置。
     """
     from backend.shared.persistence.base import transactional
@@ -2481,16 +2556,19 @@ def _apply_runtime_fallback(
     reason = str(fallback_meta.get("runtime_fallback_reason") or "runtime_fallback")[:128]
     from_mode = str(fallback_meta.get("runtime_fallback_from_mode")
                     or original.get("mode") or "")[:32]
+    adjustment = {
+        "type": "mode_runtime_fallback",
+        "from_mode": from_mode,
+        "to_mode": CHUNK_MODE_GENERAL,
+        "reason": reason,
+    }
     if decision is not None:
         updated = dict(decision)
-        updated["fallback"] = True
-        updated["fallback_reason"] = f"runtime_fallback:{reason}"[:300]
-        updated["runtime_fallback"] = True
-        updated["runtime_fallback_reason"] = reason
-        updated["runtime_fallback_from_mode"] = from_mode
-        updated["requested_mode"] = from_mode
-        updated["mode_fallback"] = True
-        updated["mode_fallback_reason"] = reason
+        adjustments = updated.get("adjustments")
+        clean_adjustments = ([a for a in adjustments if isinstance(a, dict)]
+                             if isinstance(adjustments, list) else [])
+        clean_adjustments.append(adjustment)
+        updated["adjustments"] = clean_adjustments[:20]
         updated["applied_config"] = fallback_cfg
         _save_plan(doc_version_id, run_id, fallback_cfg, updated, stage=None)
         return updated, fallback_cfg
@@ -2506,12 +2584,7 @@ def _apply_runtime_fallback(
             return
         meta = dict(version.parse_meta_json or {})
         meta["chunk_config"] = fallback_cfg
-        meta["chunk_runtime_fallback"] = {
-            "runtime_fallback": True,
-            "runtime_fallback_reason": reason,
-            "runtime_fallback_from_mode": from_mode,
-            "applied_mode": CHUNK_MODE_GENERAL,
-        }
+        meta["chunk_adjustment"] = adjustment
         meta.pop("semantic_layout", None)
         meta.pop("semantic_layout_required", None)
         version.parse_meta_json = meta
