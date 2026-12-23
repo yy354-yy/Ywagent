@@ -26,6 +26,7 @@ import StatusTag from '@/components/ui/StatusTag.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import UserPreferencePanel from '@/components/assistant/UserPreferencePanel.vue'
+import FreeQueryPolicyPanel from '@/components/assistant/FreeQueryPolicyPanel.vue'
 import {
   COMMON_STATUS_LABELS,
   RELEASE_STATUS_LABELS,
@@ -73,7 +74,7 @@ const active = ref<Record<string, unknown> | null>(null)
 const loading = ref(false)
 const error = ref('')
 
-const tab = ref<'agents' | 'toolsets' | 'prefs'>('agents')
+const tab = ref<'agents' | 'toolsets' | 'global' | 'prefs'>('agents')
 
 const mainPane = ref<HTMLElement>()
 const section = ref('basic')
@@ -958,6 +959,15 @@ async function toggleToolSet(row: ToolSetDto, nextStatus?: 'ACTIVE' | 'DISABLED'
       <button
         type="button"
         role="tab"
+        :aria-selected="tab === 'global'"
+        :class="{ 'is-active': tab === 'global' }"
+        @click="tab = 'global'"
+      >
+        全局配置
+      </button>
+      <button
+        type="button"
+        role="tab"
         :aria-selected="tab === 'prefs'"
         :class="{ 'is-active': tab === 'prefs' }"
         @click="tab = 'prefs'"
@@ -1388,6 +1398,16 @@ async function toggleToolSet(row: ToolSetDto, nextStatus?: 'ACTIVE' | 'DISABLED'
           </template>
         </BaseTable>
       </section>
+    </section>
+
+    <section v-else-if="tab === 'global'" class="aw-tabbody">
+      <header class="aw-tabhead">
+        <div>
+          <h3>全局配置</h3>
+          <p class="aw-note">全局生效，保存后立即生效，无需发布；关闭后所有数据源拒绝智能体自主查询</p>
+        </div>
+      </header>
+      <FreeQueryPolicyPanel />
     </section>
 
     <section v-else class="aw-tabbody">

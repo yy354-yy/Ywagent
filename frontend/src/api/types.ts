@@ -1402,6 +1402,25 @@ export interface AssistantPublishResultDto extends AssistantConfigDto {
   release: { release_id: number; public_id: string; version: number; status: string }
 }
 
+/* ---- 全局智能体自主查询策略（GET/PUT /assistant/free-query-policy，raw snake_case） ---- */
+export interface FreeQueryPolicyDto {
+  enabled: boolean
+  blocked_tables: string[]
+  max_rows: number
+  timeout_s: number
+  revision: number
+  updated_at: string | null
+  updated_by: string | null
+}
+
+export interface FreeQueryPolicySaveBody {
+  enabled: boolean
+  blocked_tables: string[]
+  max_rows: number
+  timeout_s: number
+  expected_revision: number
+}
+
 export interface ToolSetDto {
   tool_set_id: number
   public_id: string

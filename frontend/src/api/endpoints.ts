@@ -31,6 +31,8 @@ import type {
   DatasourceTestBody,
   DatasourceTestResult,
   EgressOption,
+  FreeQueryPolicyDto,
+  FreeQueryPolicySaveBody,
   IncidentListItem,
   IncidentListRowDto,
   IncidentMergeBody,
@@ -922,6 +924,20 @@ export function publishAssistantConfig(configId: number): Promise<AssistantPubli
   return request<AssistantPublishResultDto>(`/api/v1/assistant/publish`, {
     method: 'POST',
     body: { config_id: configId },
+    raw: true,
+    rawBody: true,
+  })
+}
+
+/** 全局智能体自主查询策略（raw snake_case，统一 data 信封由 request 解包）。 */
+export function fetchFreeQueryPolicy(): Promise<FreeQueryPolicyDto> {
+  return request<FreeQueryPolicyDto>(`/api/v1/assistant/free-query-policy`, { raw: true })
+}
+
+export function saveFreeQueryPolicy(body: FreeQueryPolicySaveBody): Promise<FreeQueryPolicyDto> {
+  return request<FreeQueryPolicyDto>(`/api/v1/assistant/free-query-policy`, {
+    method: 'PUT',
+    body,
     raw: true,
     rawBody: true,
   })

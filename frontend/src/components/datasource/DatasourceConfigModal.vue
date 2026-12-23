@@ -47,7 +47,6 @@ const form = reactive({
   objectEndpoint: '', objectBucket: '', objectAccessKey: '',
   status: 'ACTIVE' as 'ACTIVE' | 'DISABLED', syncEnabled: false, syncTable: '',
   cursorFields: 'updated_at,id', pageSize: '200',
-  freeQueryEnabled: false, blockedTables: '', freeQueryMaxRows: '200', freeQueryTimeout: '10',
 })
 
 const selected = computed(() => connectors.find((item) => item.key === form.connector)!)
@@ -145,7 +144,6 @@ function reset(): void {
     objectEndpoint: '', objectBucket: '', objectAccessKey: '',
     status: 'ACTIVE', syncEnabled: false, syncTable: '',
     cursorFields: 'updated_at,id', pageSize: '200',
-    freeQueryEnabled: false, blockedTables: '', freeQueryMaxRows: '200', freeQueryTimeout: '10',
   })
   error.value = ''
   stage.value = 'connector'
@@ -172,11 +170,6 @@ function populate(row: DatasourceDto): void {
   form.syncTable = String(sync.table ?? '')
   form.cursorFields = Array.isArray(sync.cursor_fields) ? sync.cursor_fields.join(',') : 'updated_at,id'
   form.pageSize = String(sync.page_size ?? 200)
-  const fq = (params.free_query ?? {}) as Record<string, unknown>
-  form.freeQueryEnabled = fq.enabled === true
-  form.blockedTables = Array.isArray(fq.blocked_tables) ? fq.blocked_tables.join(', ') : ''
-  form.freeQueryMaxRows = String(fq.max_rows ?? 200)
-  form.freeQueryTimeout = String(fq.timeout_s ?? 10)
   stage.value = 'connection'
 }
 
@@ -245,21 +238,6 @@ function validConnection(): boolean {
 function valid(): boolean {
   if (!validConnection()) return false
   if (!form.name.trim()) { error.value = '请填写数据源名称'; return false }
-  if (!isHttp.value && !isObject.value && form.freeQueryEnabled) {
-    const rows = Number(form.freeQueryMaxRows)
-    const timeout = Number(form.freeQueryTimeout)
-    if (!Number.isInteger(rows) || rows < 1 || rows > 500) {
-      error.value = '自主查询行数上限必须是 1–500 之间的整数'; return false
-    }
-    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30) {
-      error.value = '自主查询超时必须是 1–30 秒之间的整数'; return false
-    }
-    const bad = form.blockedTables.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean)
-      .find((item) => !/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/.test(item))
-    if (bad) {
-      error.value = `禁止访问的表「${bad}」格式不正确，应写成 table 或 schema.table`; return false
-    }
-  }
   return true
 }
 
@@ -274,12 +252,6 @@ function params(): Record<string, unknown> {
     page_size: Math.max(1, Number(form.pageSize) || 200),
     ...(isHttp.value ? { row_path: form.rowPath.trim() || 'items' } : { table: form.syncTable.trim() }),
   } : undefined
-  const freeQuery = form.freeQueryEnabled && !isHttp.value && !isObject.value ? {
-    enabled: true,
-    blocked_tables: form.blockedTables.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean),
-    max_rows: Math.max(1, Math.min(500, Number(form.freeQueryMaxRows) || 200)),
-    timeout_s: Math.max(1, Math.min(30, Number(form.freeQueryTimeout) || 10)),
-  } : undefined
   if (isHttp.value) return { url: form.httpUrl.trim(), row_path: form.rowPath.trim() || 'items', ...(sync ? { sync } : {}) }
   if (isObject.value) {
     return {
@@ -292,7 +264,7 @@ function params(): Record<string, unknown> {
   return {
     driver: form.connector, host: form.host.trim(), port: Number(form.port),
     database: form.database.trim(), user: form.username.trim(),
-    ...(sync ? { sync } : {}), ...(freeQuery ? { free_query: freeQuery } : {}),
+    ...(sync ? { sync } : {}),
   }
 }
 
@@ -436,20 +408,6 @@ async function save(): Promise<void> {
                 <small class="field-hint">{{ currentPolicy?.description }}</small>
               </label>
             </div>
-            <div class="advanced free-query">
-              <div class="free-query-head">
-                <div>
-                  <b>智能体自主查询</b>
-                  <p>允许智能体对当前数据库执行只读查询；可配置禁止访问的表、单次行数上限与查询超时。</p>
-                </div>
-                <BaseSwitch v-model="form.freeQueryEnabled" label="允许智能体自主查询（只读）">允许智能体自主查询（只读）</BaseSwitch>
-              </div>
-              <div class="form-grid advanced-fields">
-                <div class="wide"><BaseInput v-model="form.blockedTables" label="禁止访问的表（逗号或换行分隔，可写 table 或 schema.table）" placeholder="如：audit_log, public.users" :disabled="!form.freeQueryEnabled" /></div>
-                <BaseInput v-model="form.freeQueryMaxRows" label="单次查询行数上限（1–500）" placeholder="200" :disabled="!form.freeQueryEnabled" />
-                <BaseInput v-model="form.freeQueryTimeout" label="查询超时（1–30 秒）" placeholder="10" :disabled="!form.freeQueryEnabled" />
-              </div>
-            </div>
           </template>
           <template v-else-if="isObject">
             <div class="form-grid connection-fields">
@@ -485,7 +443,7 @@ async function save(): Promise<void> {
             <dl>
               <template v-if="isHttp"><dt>接口地址</dt><dd class="mono">{{ form.httpUrl }}</dd><dt>数据路径</dt><dd>{{ form.rowPath || 'items' }}</dd></template>
               <template v-else-if="isObject"><dt>Endpoint</dt><dd class="mono">{{ form.objectEndpoint }}</dd><dt>存储桶</dt><dd>{{ form.objectBucket || '不指定（仅验证账号）' }}</dd><dt>Access Key</dt><dd>{{ form.objectAccessKey || '匿名访问' }}</dd></template>
-              <template v-else><dt>连接地址</dt><dd class="mono">{{ form.host }}:{{ form.port }}/{{ form.database }}</dd><dt>登录账号</dt><dd>{{ form.username }}</dd><dt>智能体自主查询</dt><dd>{{ form.freeQueryEnabled ? `已开启（行数上限 ${form.freeQueryMaxRows}，超时 ${form.freeQueryTimeout} 秒${form.blockedTables.trim() ? `，禁止表 ${form.blockedTables.trim()}` : ''}）` : '未开启' }}</dd></template>
+              <template v-else><dt>连接地址</dt><dd class="mono">{{ form.host }}:{{ form.port }}/{{ form.database }}</dd><dt>登录账号</dt><dd>{{ form.username }}</dd></template>
               <dt>凭据</dt><dd>{{ form.password.trim() ? '将新建密钥库凭据' : form.credentialRef ? `密钥库 #${form.credentialRef}` : '未配置' }}</dd>
               <dt>出站策略</dt><dd>{{ currentPolicy?.label || '允许出站（默认）' }}{{ policyNetworks.length ? `（放行 ${policyNetworks.join('、')}）` : '' }}</dd>
 
@@ -537,7 +495,7 @@ async function save(): Promise<void> {
 .mode { width: max-content; display: flex; gap: 2px; margin: 20px 0 4px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: var(--sidebar); }.mode button { height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--txt-3); font-size: 12px; cursor: pointer; }.mode button.active { background: var(--active); color: var(--txt); }
 .url-box { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 8px; margin: 12px 0 16px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }.url-box p { grid-column: 1 / -1; color: var(--txt-3); font-size: 11.5px; }
 .note { display: flex; align-items: flex-start; gap: 12px; margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--sidebar); color: var(--txt-2); font-size: 12px; line-height: 1.6; }.note b { display: block; color: var(--txt-strong); font-weight: 500; }.note p { color: var(--txt-3); }
-.advanced { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }.free-query-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }.free-query-head b { display: block; color: var(--txt-strong); font-size: 13px; font-weight: 500; }.free-query-head p { margin-top: 4px; color: var(--txt-3); font-size: 11.5px; line-height: 1.5; }.free-query-head .ui-switch { flex: none; white-space: nowrap; }.advanced summary { color: var(--txt-2); font-size: 12.5px; cursor: pointer; }.check { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--txt-2); font-size: 12.5px; }.check input { accent-color: var(--acc); }.advanced-fields { margin-top: 12px; }
+.advanced { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }.advanced summary { color: var(--txt-2); font-size: 12.5px; cursor: pointer; }.check { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--txt-2); font-size: 12.5px; }.check input { accent-color: var(--acc); }.advanced-fields { margin-top: 12px; }
 .review { padding: 20px; border: 1px solid var(--line-hi); border-radius: 12px; background: var(--panel-2); }.review-title { display: flex; align-items: center; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }.review-title > span:last-child { display: flex; flex-direction: column; }.review dl { display: grid; grid-template-columns: 112px 1fr; gap: 12px 20px; margin-top: 16px; font-size: 12.5px; }.review dt { color: var(--txt-3); }.review dd { min-width: 0; overflow-wrap: anywhere; color: var(--txt-strong); }
 .status-dot { width: 8px; height: 8px; margin-top: 5px; flex: none; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }.error { margin-top: 16px; padding: 10px 12px; border: 1px solid rgba(242,119,122,.25); border-radius: 8px; background: var(--sev-bg); color: var(--sev); font-size: 12px; }
 .test-result.ok { color: var(--ok); }.test-hint { color: var(--txt-3); font-size: 11.5px; }

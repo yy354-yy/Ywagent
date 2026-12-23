@@ -420,6 +420,7 @@ export const EVENT_CODE_LABELS: Record<string, string> = {
   assistant_config_deleted: '删除智能体配置',
   assistant_config_disabled: '下架智能体',
   assistant_config_enabled: '启用智能体',
+  assistant_free_query_policy_updated: '修改智能体自主查询策略',
   knowledge_set_member_added: '知识集新增成员',
   knowledge_set_member_removed: '知识集移除成员',
   knowledge_case_ingested: '案例入库',
