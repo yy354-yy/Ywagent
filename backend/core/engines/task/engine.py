@@ -539,12 +539,20 @@ class TaskEngine:
             values["finished_at"] = utcnow()
             values["lease_owner"] = None
             values["lease_until"] = None
+            values["heartbeat_at"] = None
         if to_status == UNKNOWN:
             values["lease_owner"] = None
             values["lease_until"] = None
+            values["heartbeat_at"] = None
         if to_status == PENDING:
             values["lease_owner"] = None
             values["lease_until"] = None
+            values["heartbeat_at"] = None
+        if to_status == RETRYING:
+            # 进入退避即释放 worker 租约/心跳，保留 next_retry_at 供重新领取。
+            values["lease_owner"] = None
+            values["lease_until"] = None
+            values["heartbeat_at"] = None
         if to_status == FAILED:
             values["error_summary"] = params.get("error_summary") or job.get("error_summary")
         if to_status in (RETRYING, FAILED):

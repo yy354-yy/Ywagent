@@ -913,16 +913,18 @@ def test_resume_pipeline_run_restores_failed_run_for_retry(monkeypatch):
     assert other.status == "FAILED"
 
 
-def test_worker_retry_resumes_run_and_only_marks_failed_on_terminal():
+def test_worker_retry_resumes_run_on_claim_and_keeps_failed_during_backoff():
     import pathlib
 
     src = pathlib.Path(
         "backend/core/workers/tasks/document.py").read_text(encoding="utf-8")
-    # 自动重试（job RETRYING）恢复 run RUNNING；仅 job 终态 FAILED 才落 run FAILED
-    assert 'if job_status == "RETRYING":' in src
-    assert src.count('if job_status == "RETRYING":') >= 2
+    # 退避期间不恢复 run RUNNING；仅 claim 成功后 resume；失败分支收敛 run FAILED
+    assert 'if job_status == "RETRYING":' not in src
     assert "resume_pipeline_run(run_id, doc_version_id)" in src
     assert "mark_pipeline_run_failed(" in src
+    claim_idx = src.index("resume_pipeline_run(run_id, doc_version_id)")
+    process_idx = src.index("final = process_document(")
+    assert claim_idx < process_idx
 
 
 def test_run_view_empty_decision_is_not_fake_fallback():

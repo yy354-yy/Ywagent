@@ -29,6 +29,18 @@ LEASE_S = 600
 _MIN_HEARTBEAT_S = 15
 
 
+def _document_failure_retryable(doc_version_id: int) -> bool:
+    """确定性内容解析失败（KB-1001 坏 PDF 等）不可自动重试。"""
+    try:
+        from backend.core.modules.knowledge.pipeline import (
+            document_failure_non_retryable,
+        )
+
+        return not document_failure_non_retryable(doc_version_id)
+    except Exception:  # noqa: BLE001 — 判定异常按可重试处理，避免误伤瞬时异常
+        return True
+
+
 class _LeaseKeeper:
     """执行期续租线程：周期刷新 job.lease_until / heartbeat_at。
 
@@ -259,29 +271,27 @@ def document_process(job_id: int) -> str:
     except Exception as exc:  # noqa: BLE001 — 管道异常 → job FAILED/RETRYING（retryable）
         logger.error("document.process failed job=%s: %s", job_id, exc)
         reason = f"{type(exc).__name__}: {exc}"[:500]
+        retryable = _document_failure_retryable(doc_version_id)
 
         @transactional()
         def _fail():
             from backend.shared.persistence.base import current_session
 
             return TaskEngine(current_session()).fail(
-                job_id, claimed.execution_token, reason, retryable=True)
+                job_id, claimed.execution_token, reason, retryable=retryable)
 
-        job_status = _fail()
+        _fail()
         if run_id is not None:
             try:
                 from backend.core.modules.knowledge.pipeline import (
                     mark_pipeline_run_failed,
-                    resume_pipeline_run,
                 )
 
-                if job_status == "RETRYING":
-                    # 自动重试仍会复用当前 run：保持 RUNNING，等下次尝试继续回写。
-                    resume_pipeline_run(run_id, doc_version_id)
-                else:
-                    mark_pipeline_run_failed(
-                        run_id, doc_version_id, "KB-1001",
-                        f"worker exception: {type(exc).__name__}: {exc}"[:500])
+                # 退避期间 run 不恢复 RUNNING（等 claim 成功后 resume）；
+                # 若异常逃逸导致 run 仍 RUNNING，则先收敛 FAILED。
+                mark_pipeline_run_failed(
+                    run_id, doc_version_id, "KB-1001",
+                    f"worker exception: {type(exc).__name__}: {exc}"[:500])
             except Exception as mark_exc:  # noqa: BLE001
                 logger.warning("document.process mark run failed error run=%s: %s",
                                run_id, mark_exc)
@@ -289,6 +299,8 @@ def document_process(job_id: int) -> str:
     finally:
         keeper.stop()
     if final == "FAILED":
+        retryable = _document_failure_retryable(doc_version_id)
+
         @transactional()
         def _fail2():
             from backend.shared.persistence.base import current_session
@@ -296,23 +308,18 @@ def document_process(job_id: int) -> str:
             return TaskEngine(current_session()).fail(
                 job_id, claimed.execution_token,
                 "document pipeline FAILED（详见 document_version.error_summary）",
-                retryable=True)
+                retryable=retryable)
 
-        job_status = _fail2()
+        _fail2()
         if run_id is not None:
             try:
                 from backend.core.modules.knowledge.pipeline import (
                     mark_pipeline_run_failed,
-                    resume_pipeline_run,
                 )
 
-                if job_status == "RETRYING":
-                    # P0-3：管道内部 _mark_failed 曾把 run 置 FAILED；自动重试复用同 run，
-                    # 必须恢复 RUNNING，否则重试成功后 run 仍停留 FAILED。
-                    resume_pipeline_run(run_id, doc_version_id)
-                else:
-                    mark_pipeline_run_failed(
-                        run_id, doc_version_id, "KB-1001", "document pipeline FAILED")
+                # 退避期间保持 run FAILED，不提前恢复 RUNNING；仅 job 终态失败同样保持 FAILED。
+                mark_pipeline_run_failed(
+                    run_id, doc_version_id, "KB-1001", "document pipeline FAILED")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("document.process mark run failed error run=%s: %s",
                                run_id, exc)
