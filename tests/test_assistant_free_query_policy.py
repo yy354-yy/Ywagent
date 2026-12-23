@@ -554,6 +554,49 @@ def test_update_preserves_legacy_free_query_when_omitted_and_explicit_wins(monke
                              expected_revision=8, updated_by=OPERATOR)
     assert captured[1][0]["params_json"]["free_query"] == explicit
 
+    # 显式 null：从保存结果中移除 free_query key，其他 params 键保持不变，调用方字典不被修改。
+    clear_params = {**new_params, "free_query": None}
+    DataSourceService.update(_Session(), 270, values={"params_json": clear_params},
+                             expected_revision=9, updated_by=OPERATOR)
+    assert clear_params["free_query"] is None  # 不修改调用方原字典
+    saved_clear = captured[2][0]["params_json"]
+    assert saved_clear == new_params and "free_query" not in saved_clear
+    assert checked[-1] == new_params and "free_query" not in checked[-1]
+    assert captured[2][1] == 9
+    # 回读/运行期语义：free_query 键已移除，旧限制不再参与合并，取全局默认。
+    assert free_query_policy(_DS(params=saved_clear)) == DEFAULT_GLOBAL_FREE_QUERY
+
+
+def test_update_explicit_free_query_null_clear_works_without_old_legacy_key(monkeypatch):
+    base = {"driver": "postgresql", "host": "127.0.0.1", "port": 5432,
+            "database": "demo", "user": "readonly"}
+    old_ds = _DS(params=dict(base))
+    captured: list[tuple[dict, int]] = []
+    checked: list[dict] = []
+
+    class _Session:
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(DataSourceService, "get",
+                        staticmethod(lambda session, datasource_id: old_ds))
+    monkeypatch.setattr(DataSourceService, "_check_table_params",
+                        staticmethod(lambda params, purpose, actor: checked.append(params)))
+    monkeypatch.setattr(ds_service, "guarded_update",
+                        lambda session, model, datasource_id, expected_revision, allowed:
+                        captured.append((allowed, expected_revision)))
+    monkeypatch.setattr(ds_service.AuditRecorder, "record",
+                        staticmethod(lambda *args, **kwargs: None))
+
+    params = {**base, "free_query": None}
+    DataSourceService.update(_Session(), 270, values={"params_json": params},
+                             expected_revision=5, updated_by=OPERATOR)
+    assert params["free_query"] is None  # 调用方原字典保留
+    saved = captured[0][0]["params_json"]
+    assert saved == base and "free_query" not in saved
+    assert checked[-1] == base
+    assert free_query_policy(_DS(params=saved)) == DEFAULT_GLOBAL_FREE_QUERY
+
 
 # ── 数据源服务总闸与联动（monkeypatch，无 DB） ──────────────────────────────
 def _patch_global(monkeypatch, policy):

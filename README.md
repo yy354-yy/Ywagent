@@ -24,7 +24,7 @@
 - **前端**：Node.js 22（CI 使用 Node 22）或更高版本；`frontend/tests` 的 `node --test` 用例要求 Node 22.15+（本机为 v24.16.0）；包管理使用 pnpm。
 - **依赖安装**：后端 `pip install -e ".[dev]"`；前端 `cd frontend && pnpm install`。
 - **数据库**：金仓 KingbaseES（兼容 PostgreSQL 协议；迁移位于 `backend/core/migrations/versions/`，当前迁移链 head 为 `m4_0032_free_query_global_policy`）。主库与 Redis 为生产必需组件：未配置 `OPS_DB_DSN` / `OPS_REDIS_URL` 时按 `degraded` 启动；已配置但连接失败时启动抛 `FatalBootstrapError` 并非零退出。
-- **自主查询全局开关**：智能体自主查询默认开启（全局策略 `assistant_global_config.config_key='free_query'`，默认 `max_rows=200`、`timeout_s=10`，上限 500/30）；旧数据源 `params_json.free_query.enabled` 运行期忽略，旧 `blocked_tables` 与全局取并集、旧行数/超时仅取较小值。当前业务库已于 2026-12-23 按负责人批准并完成备份后执行 `m4_0032`（`alembic_version=m4_0032_free_query_global_policy`），后续升级仍须先备份+审批。
+- **自主查询全局开关**：智能体自主查询默认开启（全局策略 `assistant_global_config.config_key='free_query'`，默认 `max_rows=200`、`timeout_s=10`，上限 500/30）；旧数据源 `params_json.free_query.enabled` 运行期忽略，旧 `blocked_tables` 与全局取并集、旧行数/超时仅取较小值；编辑数据源时省略 `free_query` 保留旧值，显式传 `free_query: null` 可清除旧键（其他 params 键不变）。当前业务库已于 2026-12-23 按负责人批准并完成备份后执行 `m4_0032`（`alembic_version=m4_0032_free_query_global_policy`），后续升级仍须先备份+审批。
 - **外部组件**：Redis、MinIO、Neo4j、Milvus、LLM/Embedding/Rerank 模型路由按 `.env` 与页面配置接入；MinIO/Milvus/Neo4j/LLM 不可用时平台可启动并在 `/healthz` 标记 `degraded`，相关能力降级（如向量通道 `vector:milvus_unavailable`、关键词通道回落 `chunk_term`，精确通道不受影响）。
 
 ## 配置说明

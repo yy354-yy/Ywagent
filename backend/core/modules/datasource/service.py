@@ -339,17 +339,24 @@ class DataSourceService:
                expected_revision: int, updated_by: str = "api") -> Datasource:
         ds = cls.get(session, datasource_id)
         raw_params = values.get("params_json")
-        if ("params_json" in values
-                and isinstance(raw_params, dict)
-                and isinstance(ds.params_json, dict)
-                and "free_query" not in raw_params
-                and "free_query" in ds.params_json):
-            # 旧客户端编辑 TABLE 数据源时可能不回传 free_query：原样保留旧值，
-            # 避免一次普通编辑把历史阻断表/上限兼容配置丢掉；显式传入则按传入值保存。
-            preserved = dict(raw_params)
-            preserved["free_query"] = copy.deepcopy(ds.params_json.get("free_query"))
-            values = {**values, "params_json": preserved}
-            raw_params = preserved
+        if "params_json" in values and isinstance(raw_params, dict):
+            if "free_query" in raw_params and raw_params["free_query"] is None:
+                # 显式清除语义：PATCH/PUT 传入 free_query=null 时从保存结果移除该键，
+                # 让管理员可通过正式 API 清理旧阻断/上限配置；其余 params 键保持不变。
+                cleaned = {k: v for k, v in raw_params.items()
+                           if k != "free_query"}
+                values = {**values, "params_json": cleaned}
+                raw_params = cleaned
+            elif (isinstance(ds.params_json, dict)
+                  and "free_query" not in raw_params
+                  and "free_query" in ds.params_json):
+                # 旧客户端编辑 TABLE 数据源时可能不回传 free_query：原样保留旧值，
+                # 避免一次普通编辑把历史阻断表/上限兼容配置丢掉；显式传入对象则按传入值保存。
+                preserved = dict(raw_params)
+                preserved["free_query"] = copy.deepcopy(
+                    ds.params_json.get("free_query"))
+                values = {**values, "params_json": preserved}
+                raw_params = preserved
         recheck = values.get("params_json") is not None or "egress_purpose" in values
         params = values.get("params_json", ds.params_json)
         if recheck and ds.type == "HTTP":
