@@ -8,9 +8,13 @@ Router 只做参数校验 + 本 Service 调用（AGENTS.md 原则 6）；
 
 from __future__ import annotations
 
+import logging
+
 from backend.core.engines.task.engine import TaskEngine
 from backend.core.modules.audit.service import record
 from backend.shared.persistence.base import transactional
+
+logger = logging.getLogger(__name__)
 
 
 class TaskService:
@@ -36,7 +40,22 @@ class TaskService:
 
     @transactional()
     def cancel_job(self, job_id: int, reason: str, operator: str) -> dict:
-        result = TaskEngine().request_cancel(job_id, reason, operator)
+        engine = TaskEngine()
+        result = engine.request_cancel(job_id, reason, operator)
+        if result == "CANCELED":
+            # 取消已直接落终态（PENDING/RETRYING/租约过期 RUNNING）：同一事务内
+            # 收敛关联的 knowledge_pipeline_run / 未完成 document_version，避免
+            # run 停留 RUNNING 导致 retry/replan/reprocess 被活动运行永久拒绝。
+            try:
+                from backend.core.modules.knowledge.service import (
+                    converge_canceled_knowledge_job,
+                )
+
+                converge_canceled_knowledge_job(
+                    engine.session, job_id, reason or "任务被取消")
+            except Exception as exc:  # noqa: BLE001 — 非知识任务/旧库无流水线表时不阻断取消
+                logger.warning("cancel converge knowledge run failed job=%s: %s",
+                               job_id, exc)
         return {"job_id": job_id, "status": result}
 
     def _record_job_audit(self, engine: TaskEngine, event_code: str,

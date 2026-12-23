@@ -568,6 +568,10 @@ def validate_planner_decision(
         raise PlannerDecisionError("invalid_value:confidence")
 
     parent_size = int(pol["defaults"]["parent_size"])
+    if mode == "PARENT_CHILD" and parent_size < chunk_size:
+        # 模板 defaults.mode 可能是 GENERAL 且 chunk_size 大于模板 parent_size；
+        # LLM 若改选 PARENT_CHILD 会产出语义非法配置，按严格契约整包回退。
+        raise PlannerDecisionError("invalid_value:parent_size_lt_chunk_size")
     config = {
         "mode": mode,
         "separator_preset": preset,

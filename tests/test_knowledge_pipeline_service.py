@@ -937,3 +937,128 @@ def test_pipeline_update_row_lock_and_create_default_lock(service, monkeypatch):
     assert any("FOR UPDATE" in stmt for stmt in stmts)
     assert any("UPDATE knowledge_pipeline SET is_default = FALSE" in stmt
                for stmt in stmts)
+
+
+def test_sync_canceled_job_run_converges_run_and_version():
+    from backend.core.modules.knowledge.pipeline import sync_canceled_job_run
+
+    run = _plain_run(status="RUNNING")
+    run.job_id = 4
+    run.revision = 1
+    ver = _version(30, 10, "UPLOADED", "PARSE")
+    s = _FakeSession(objects=[run, ver],
+                     execute_results=[_FakeResult(first=(5,))])
+    assert sync_canceled_job_run(s, 4, "用户取消") is True
+    assert run.status == "CANCELED" and run.error_code == "CANCELED"
+    assert run.error_summary == "CANCELED: 用户取消"
+    assert run.finished_at is not None and run.revision == 2
+    assert run.updated_by == "cancel_sync"
+    assert ver.status == "FAILED" and ver.error_summary == "CANCELED: 用户取消"
+    assert ver.revision == 2 and ver.updated_by == "cancel_sync"
+
+    # 幂等：run 已 CANCELED 不再变更
+    s2 = _FakeSession(objects=[run], execute_results=[_FakeResult(first=(5,))])
+    assert sync_canceled_job_run(s2, 4, "重复取消") is False
+    assert run.revision == 2
+
+    # 已发布版本不被取消收敛改写
+    run2 = _plain_run(run_id=6, status="RUNNING")
+    run2.job_id = 7
+    published = _version(30, 10, "PUBLISHED")
+    s3 = _FakeSession(objects=[run2, published],
+                      execute_results=[_FakeResult(first=(6,))])
+    assert sync_canceled_job_run(s3, 7, "取消") is True
+    assert run2.status == "CANCELED"
+    assert published.status == "PUBLISHED" and published.revision == 1
+
+
+def test_cancel_job_converges_knowledge_run_and_sweep_covers_pending(monkeypatch):
+    from backend.core.modules.task.service import TaskService
+    from backend.core.workers.tasks import job_scans
+
+    class _Engine:
+        def __init__(self, session=None):
+            self.session = session or object()
+
+        def request_cancel(self, job_id, reason, operator):
+            return "CANCELED"
+
+        def sweep_cancel_requested(self):
+            return [4, 5]
+
+    calls: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "backend.core.modules.task.service.TaskEngine", _Engine)
+    monkeypatch.setattr(
+        "backend.core.modules.knowledge.pipeline.sync_canceled_job_run",
+        lambda session, job_id, reason="": calls.append((job_id, reason)) or True)
+    # TaskService.cancel_job 直接 CANCELED 时同步收敛（绕过事务装饰器）
+    svc = TaskService()
+    res = svc.cancel_job.__wrapped__(svc, 4, "手动取消", "tester")
+    assert res == {"job_id": 4, "status": "CANCELED"}
+    assert calls == [(4, "手动取消")]
+
+    # job_scans 兜底 sweep 返回的每个 job 都收敛
+    calls.clear()
+    monkeypatch.setattr(
+        "backend.core.engines.task.engine.TaskEngine", _Engine)
+    assert job_scans._sweep_cancels(object()) == 2
+    assert calls == [(4, "任务已取消"), (5, "任务已取消")]
+
+
+def test_replan_and_chunk_clean_update_reject_active_job_before_delete(
+        service, monkeypatch):
+    # replan 前存在活动 run → COMMON-1409，且不得先删除 chunk/term
+    version = _version(30, 10, "INDEX_STALE", "PARSE")
+    run = _plain_run(status="FAILED")
+    s = _FakeSession(objects=[version], execute_results=[
+        _FakeResult(first=run),          # _latest_pipeline_run
+        _FakeResult(scalar_value=0),     # has_chunks
+        _FakeResult(first=(9,))])        # active run
+    err = _api_error(lambda: service.reprocess(
+        s, 10, replan=True, doc_version_id=30), "COMMON-1409")
+    assert err.details["reason"] == "active_run_exists"
+    assert not any("DELETE FROM chunk" in stmt for stmt, _ in s.executed)
+
+    # 无活动 run 但有活动 job → 同样在删除前拒绝
+    s_job = _FakeSession(objects=[version], execute_results=[
+        _FakeResult(first=run), _FakeResult(scalar_value=0),
+        _FakeResult(first=None), _FakeResult(first=(7, "RUNNING", "{}"))])
+    err_job = _api_error(lambda: service.reprocess(
+        s_job, 10, replan=True, doc_version_id=30), "COMMON-1409")
+    assert err_job.details["reason"] == "active_job_exists"
+    assert not any("DELETE" in stmt for stmt, _ in s_job.executed)
+
+    # update_chunk_config 在活动 job 存在时同样在删除前拒绝
+    v2 = _version(31, 10, "INDEX_STALE", "PARSE")
+    s2 = _FakeSession(objects=[v2], execute_results=[
+        _FakeResult(first=None), _FakeResult(first=(7, "RUNNING", "{}"))])
+    err2 = _api_error(lambda: service.update_chunk_config(
+        s2, 31, {}), "COMMON-1409")
+    assert err2.details["reason"] == "active_job_exists"
+    assert not any("DELETE" in stmt for stmt, _ in s2.executed)
+
+    # update_clean_config 同样在删除前拒绝
+    monkeypatch.setattr(
+        service, "resolve_clean_config",
+        lambda session, config: {"strategy": "STANDARD"})
+    v3 = _version(32, 10, "INDEX_STALE", "PARSE")
+    s3 = _FakeSession(objects=[v3], execute_results=[
+        _FakeResult(first=(8,)), ])
+    err3 = _api_error(lambda: service.update_clean_config(
+        s3, 32, {"strategy": "STANDARD"}), "COMMON-1409")
+    assert err3.details["action"] == "update_clean_config"
+    assert not any("DELETE" in stmt for stmt, _ in s3.executed)
+
+
+def test_resolve_owner_org_derives_from_authenticated_user():
+    from backend.core.modules.knowledge.service import _resolve_owner_org
+
+    s = _FakeSession(execute_results=[_FakeResult(scalar_value=" 平台运维部 ")])
+    assert _resolve_owner_org(s, 88) == "平台运维部"
+    stmt, params = s.executed[0]
+    assert "JOIN public.sys_user" in stmt and "sys_org" in stmt
+    assert params == {"uid": 88}
+    assert _resolve_owner_org(_FakeSession(
+        execute_results=[_FakeResult(scalar_value=None)]), 88) is None
+    assert _resolve_owner_org(_FakeSession(), None) is None

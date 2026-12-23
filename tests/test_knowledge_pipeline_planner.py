@@ -229,6 +229,26 @@ def test_validate_rejects_non_custom_separator_mismatch_and_no_clamp():
     assert ok["applied_config"]["overlap"] == 20
 
 
+def test_validate_rejects_parent_child_when_parent_lt_chunk_and_fallback():
+    policy = normalize_pipeline_policy({
+        "allowed_modes": ["GENERAL", "PARENT_CHILD"],
+        "defaults": {
+            "mode": "GENERAL", "separator_preset": "PARAGRAPH",
+            "separator": "\n\n", "chunk_size": 1024, "overlap": 0,
+            "parent_size": 512,
+        },
+    })
+    with pytest.raises(PlannerDecisionError, match="parent_size_lt_chunk_size"):
+        validate_planner_decision(
+            _decision(mode="PARENT_CHILD", chunk_size=1024, overlap=0),
+            policy=policy)
+    ok = validate_planner_decision(
+        _decision(mode="PARENT_CHILD", chunk_size=512, overlap=0),
+        policy=policy)
+    assert ok["applied_config"]["parent_size"] == 512
+    assert ok["applied_config"]["chunk_size"] == 512
+
+
 def test_validate_rejects_unknown_missing_types_bool_and_enum():
     good = _decision()
     # parent_size / chunk_strategy 等未知字段都拒绝

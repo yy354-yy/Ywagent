@@ -1905,6 +1905,51 @@ def mark_pipeline_run_failed(
         error_summary=error_summary, stage=stage)
 
 
+def sync_canceled_job_run(
+    session: Any, job_id: int, reason: str = "任务被取消",
+) -> bool:
+    """取消 job 已落 CANCELED 时同步收敛其流水线 run 与未完成版本。
+
+    覆盖 worker 未领取场景（PENDING/RETRYING 直接取消、租约过期 RUNNING 直接
+    取消、sweep_cancel_requested 兜底）：此前 run 停留 RUNNING、版本停留
+    UPLOADED/PARSING 等中间态，导致 retry/replan/重处理全部被“活动运行”拒绝。
+    与取消 job 处于同一事务（调用方持有 session），幂等；仅更新该 job 关联的
+    RUNNING run，不覆盖已发布/已终态版本。
+    """
+    from backend.core.modules.knowledge.models import (
+        DocumentVersion,
+        KnowledgePipelineRun,
+    )
+
+    row = session.execute(text(
+        "SELECT run_id FROM knowledge_pipeline_run WHERE job_id = :j "
+        "ORDER BY run_id DESC LIMIT 1"), {"j": int(job_id)}).first()
+    if row is None:
+        return False
+    run = session.get(KnowledgePipelineRun, int(row[0]), with_for_update=True)
+    if run is None or str(run.status) != "RUNNING":
+        return False
+    reason_text = str(reason or "任务被取消")[:400]
+    run.status = "CANCELED"
+    run.error_code = "CANCELED"
+    run.error_summary = f"CANCELED: {reason_text}"[:900]
+    run.finished_at = utcnow()
+    run.revision = int(run.revision or 1) + 1
+    run.updated_at = utcnow()
+    run.updated_by = "cancel_sync"
+    ver = session.get(
+        DocumentVersion, int(run.doc_version_id), with_for_update=True)
+    if ver is not None and str(ver.status) not in (
+            "PUBLISHED", "DEPRECATED", "FAILED", "MANUAL_REVIEW",
+            "INDEX_STALE"):
+        ver.status = "FAILED"
+        ver.error_summary = f"CANCELED: {reason_text}"[:900]
+        ver.revision = int(ver.revision or 1) + 1
+        ver.updated_at = utcnow()
+        ver.updated_by = "cancel_sync"
+    return True
+
+
 def mark_pipeline_run_canceled(
     run_id: int | None, doc_version_id: int, reason: str = "任务被取消",
 ) -> None:

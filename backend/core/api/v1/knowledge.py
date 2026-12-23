@@ -386,7 +386,9 @@ def upload_document(
 
         return _svc().upload_document(
             current_session(), filename=file.filename or "upload.md", data=data,
-            title=title, owner_org=owner_org, knowledge_set_ids=ks_ids,
+            # owner_org 由服务端按认证用户组织推导，忽略客户端 owner_org 表单值；
+            # 保留 Form 参数仅为兼容旧前端请求。
+            title=title, knowledge_set_ids=ks_ids,
             created_by=user.username or "api", chunk_config=parsed_config,
             clean_config=parsed_clean, pipeline_id=parsed_pipeline_id,
             user_id=user.user_id,

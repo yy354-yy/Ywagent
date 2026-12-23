@@ -28,6 +28,19 @@ def _sweep_cancels(session: Any) -> int:
 
     done = TaskEngine(session).sweep_cancel_requested()
     if done:
+        # 兜底扫描直接落 CANCELED 的 job 同样要收敛其流水线 run/版本，否则
+        # 取消标志被失租回收后 run 仍 RUNNING 卡死 retry/replan。
+        try:
+            from backend.core.modules.knowledge.pipeline import sync_canceled_job_run
+
+            for job_id in done:
+                try:
+                    sync_canceled_job_run(session, int(job_id), "任务已取消")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("cancel sweep converge run failed job=%s: %s",
+                                   job_id, exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cancel sweep knowledge converge unavailable: %s", exc)
         logger.info("cancel sweep: %s job(s) → CANCELED", len(done))
     return len(done)
 

@@ -81,6 +81,33 @@ RETRIEVER_POLICY_FIELDS: dict[str, dict[str, Any]] = {
 KS_STATUSES = ("ACTIVE", "DISABLED")
 
 
+def converge_canceled_knowledge_job(
+    session: Any, job_id: int, reason: str = "任务被取消",
+) -> bool:
+    """跨模块合法入口（task.service 仅允许 import 本模块 service）：收敛取消的 run/版本。"""
+    from backend.core.modules.knowledge.pipeline import sync_canceled_job_run
+
+    return sync_canceled_job_run(session, job_id, reason)
+
+
+def _resolve_owner_org(session: Any, user_id: int | None) -> str | None:
+    """按认证用户 sys_user.org_id 关联 sys_org.name 推导 owner_org；失败/无组织为 None。"""
+    if user_id is None:
+        return None
+    try:
+        value = session.execute(text(
+            "SELECT o.name FROM public.sys_org o "
+            "JOIN public.sys_user u ON u.org_id = o.org_id "
+            "WHERE u.sys_user_id = :uid"), {"uid": int(user_id)}).scalar()
+    except Exception as exc:  # noqa: BLE001 — 组织元数据不阻断上传
+        logger.warning("resolve owner_org failed user=%s: %s", user_id, exc)
+        return None
+    if value is None:
+        return None
+    text_value = str(value).strip()
+    return text_value[:128] if text_value else None
+
+
 class KnowledgeService:
     """知识域应用服务（Router 只做参数校验与本服务调用）。"""
 
@@ -264,8 +291,8 @@ class KnowledgeService:
         else:
             chunk_cfg = normalize_chunk_config(chunk_config)
         clean_cfg = self.resolve_clean_config(session, clean_config)
-        # 知识集必须存在/ACTIVE 且调用者具备资源权限；owner_org 服务端推导（当前平台
-        # 无租户字段时置空，不信任客户端表单传入值）。
+        # 知识集必须存在/ACTIVE 且调用者具备资源权限；owner_org 服务端按认证用户
+        # 的 sys_user.org_id → sys_org 推导，不信任客户端表单传入值，无组织时置空。
         clean_ks_ids: list[int] = []
         for ks_id in knowledge_set_ids or []:
             if ks_id not in clean_ks_ids:
@@ -289,7 +316,7 @@ class KnowledgeService:
                     raise ApiError("AUTH-1403", details={
                         "field": "knowledge_set_ids",
                         "reason": "resource_permission_denied"})
-        owner_org = None
+        owner_org = _resolve_owner_org(session, user_id)
         doc = KnowledgeDocument(
             public_id=new_public_id(), title=title, doc_type=doc_type,
             source="UPLOAD", owner_org=owner_org, created_by=created_by,
@@ -403,7 +430,8 @@ class KnowledgeService:
         if not isinstance(pipeline_id, int) or isinstance(pipeline_id, bool) or pipeline_id < 1:
             raise ApiError("COMMON-0422", details={
                 "field": "pipeline_id", "reason": "must_be_positive_integer"})
-        row = session.get(KnowledgePipeline, int(pipeline_id))
+        # 行锁串行化与 delete_pipeline 的引用检查：避免删除与建 run 并发。
+        row = session.get(KnowledgePipeline, int(pipeline_id), with_for_update=True)
         if row is None:
             raise ApiError("COMMON-0422", details={
                 "field": "pipeline_id", "reason": "not_found",
@@ -675,7 +703,7 @@ class KnowledgeService:
     ) -> dict[str, Any]:
         from backend.core.modules.knowledge.models import KnowledgePipelineRun
 
-        row = self._get_pipeline_row(session, pipeline_id)
+        row = self._get_pipeline_row(session, pipeline_id, for_update=True)
         if bool(getattr(row, "is_default", False)):
             raise ApiError("COMMON-1409", details={
                 "resource": "knowledge_pipeline",
@@ -1187,6 +1215,10 @@ class KnowledgeService:
         payload: dict[str, Any] = {"doc_version_id": version.doc_version_id}
         vector_only = False
         if replan:
+            # 清空旧分段前必须确认无活动 run/job，避免在途任务与删除并发或
+            # _begin_pipeline_requeue 复用活动 run 忽略 replan 意图（P1）。
+            self._assert_no_active_run_job(
+                session, int(version.doc_version_id), action="replan")
             # 强制重新规划会改变分段布局：先清空旧分段/词项，避免
             # chunk_layout_changed（PUBLISHED 已在上方拒绝 KN-1003）。
             session.execute(text(
@@ -1889,6 +1921,8 @@ class KnowledgeService:
                 "hint": "已发布文档请上传新版本后再调整分段",
             })
         cfg = normalize_chunk_config(config)
+        self._assert_no_active_run_job(
+            session, int(doc_version_id), action="update_chunk_config")
         meta = dict(version.parse_meta_json or {})
         meta["chunk_config"] = cfg
         pipeline_linked = self._latest_pipeline_run(
@@ -2052,6 +2086,8 @@ class KnowledgeService:
                 "hint": "已发布文档请上传新版本后再调整清洗策略",
             })
         cfg = self.resolve_clean_config(session, clean_config)
+        self._assert_no_active_run_job(
+            session, int(doc_version_id), action="update_clean_config")
         meta = dict(version.parse_meta_json or {})
         meta["clean_config"] = cfg
         version.parse_meta_json = meta
