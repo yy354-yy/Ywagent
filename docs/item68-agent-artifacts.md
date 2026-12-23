@@ -71,7 +71,7 @@
 
 - 新表 `agent_artifact`（`backend/core/modules/agent_artifact/models.py`）：`artifact_id` Identity 主键、`public_id` 唯一、`run_id`、`tool_invocation_id`、`conversation_id`、`message_id`、`user_id`、`filename`、`extension`、`content_type`、`size_bytes`、`sha256`、`bucket`、`object_key`、`status`、`revision`、审计列；索引 `run_id/tool_invocation_id/conversation_id/message_id/user_id`。
 - 迁移 `backend/core/migrations/versions/m4_0034_agent_artifacts.py`：`revision=m4_0034_agent_artifacts`，`down_revision=m4_0033_knowledge_pipeline`；仅新建/删除 `agent_artifact` 表，不修改既有表；`alembic heads` 唯一 head 为 `m4_0034_agent_artifacts`。
-- 业务库升级须按负责人/技术经理批准的窗口执行（先备份、迁移、只读核验、重启加载新代码）；本仓库开发阶段未对业务库执行迁移，业务库仍为 `m4_0033_knowledge_pipeline`。
+- 业务库升级须按负责人/技术经理批准的窗口执行（先备份、迁移、只读核验、重启加载新代码）。本次已按批准窗口于 2026-12-24 完成：`alembic_version` 由 `m4_0033_knowledge_pipeline` 升级为 `m4_0034_agent_artifacts`，`agent_artifact` 表+5 索引已创建（additive，既有表行数/Max/哈希不变），API/worker/beat 已重启加载新代码；迁移后备份 `D:\Backup\yw_agent\m4_0034_post_20261224_041708.dump`（3,588,872 字节，SHA-256 `359f75e8845bd787103a27065bd69eeb399a401d1549deb65b03d58b291e67c1`；本机无 `pg_dump`/`sys_dump`，沿用 psycopg2 等价完整逻辑备份并校验结构/行数/identity 序列通过；生产环境优先使用原生 `pg_dump`/`sys_dump`）。迁移前基线快照 `manager_baseline_pre.json` 与迁移后快照 `manager_baseline_post.json` 留证；单轮真实 E2E 4/4 PASS，清理两遍 `ok=true`/`residual=0`，DB/MinIO 恢复迁移前基线（`audit_log` 未删；E2E 窗口 `usage_log` 13 条、临时 `sys_session`、测试产物与空桶已清理）。
 
 ## 5. Python 依赖与中文字体部署
 
@@ -90,6 +90,16 @@
 - **Pillow 绘制中文**：需显式加载字体文件（如 Windows `msyh.ttc`/`simhei.ttf`，Linux `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc` 或 `fc-match -f '%{file}' 'Noto Sans CJK SC'` 查询路径）。
 - 未安装中文字体时生成不会失败，但中文可能显示为方框；验收前按上文命令确认环境字体。
 
+### Linux/Windows 生产部署检查单（发布前逐项确认）
+
+1. **依赖与中文字体**：`python -m pip install -e .`（内网用离线 wheel）；验证 `python -c "import docx, pptx, openpyxl, pandas, matplotlib, PIL, psutil"`；Windows 验证 `msyh.ttc`/`simhei.ttf` 存在；Linux 安装 `fonts-noto-cjk`/`fonts-wqy-microhei` 后执行 `fc-cache -fv` 并确认 `fc-list :lang=zh` 有输出，容器镜像同样预装字体；首次装字体后清理旧 matplotlib 缓存。
+2. **数据库迁移**：停写并做整库备份（生产优先 `pg_dump`/`sys_dump`；本机无客户端时使用等价逻辑备份并校验）→ `python -m alembic -c alembic.ini upgrade head`，确认唯一 head 为 `m4_0034_agent_artifacts`（`down_revision=m4_0033_knowledge_pipeline`，仅新增 `agent_artifact` 表+5 索引）→ 只读核验 `alembic_version`/新表为空/既有表行数不变 → 重启 **API**（加载新路由与工具代码；现有 worker/beat 无新队列/任务，重启可选）→ 检查 `/healthz` 与下载鉴权；失败仅可 `alembic downgrade m4_0033_knowledge_pipeline`（只删新表），不得直接改 `alembic_version`。当前窗口备份：`D:\Backup\yw_agent\m4_0034_post_20261224_041708.dump`（3,588,872 字节，SHA-256 `359f75e8845bd787103a27065bd69eeb399a401d1549deb65b03d58b291e67c1`）。
+3. **隔离门禁（P1 发布阻断，不可跳过）**：当前父进程（API/worker 内执行 run 的进程）与沙箱子进程同 OS 账号、持有 DB/MinIO/JWT/Redis 配置，开发 Windows 同账号属弱隔离；生产必须：Windows 使用独立低权限本地账号运行沙箱/父进程 + NTFS ACL 拒绝读取仓库、`config`、`.env`、密钥与备份目录 + 防火墙禁出站；或 Linux 使用专用低权限用户/独立容器（非 root、只读根文件系统、`--network=none` 或出站拒绝、cgroup v2 限内存/CPU/pids）+ 禁出站；禁止与 API 同账号/同权限运行。后续迭代迁独立执行 worker/队列。
+4. **权限与开关**：工具默认使用 `agent:chat`，旧助手（含已发布快照）未显式 `tool_enabled["artifact.python_generate"]=false` 时自动启用；生产仅向可信运维用户授予 `agent:chat`，不需要时显式关闭该工具；`signed-url` 返回短时 MinIO 预签名地址，MinIO 端点不得公网暴露/不得记录到日志或缓存，前端优先使用 Bearer 下载。
+5. **并发/超时/资源**：按容量设置 `OPS_AGENT_PY_TIMEOUT_S`（默认 120，上限 300）、`OPS_AGENT_PY_MAX_TIMEOUT_S=300`、`OPS_AGENT_PY_MAX_CONCURRENCY`（默认 1，最大 2）、`OPS_AGENT_CODE_MAX_ROUNDS`（默认 3，硬顶 5）、`OPS_AGENT_PY_MEMORY_MB`（默认 512，硬顶 4096）、`OPS_AGENT_PY_WORKSPACE_ROOT` 与 `OPS_AGENT_ARTIFACT_*` 限额；注意并发信号量仅进程内（多 API 实例不保证全局 1–2）、取消 run 不会立即杀子进程、Linux 正常退出不 killpg 后台子进程、Windows Job 缺 ActiveProcessLimit/JobMemory 且 Popen 后才 Assign、Linux rlimit 仅 AS/CPU（P1-2 遗留，上线前收口或书面接受）。
+6. **产物清理与生命周期**：当前无 `expires_at`/410/自动清理定时任务；运维需制定保留策略，定期按 `agent_artifact` 行与 MinIO `agent-artifacts` 对象清单清理过期/孤儿产物（精确 ID/对象键，保留 `audit_log` 不删），会话删除不会自动删除已生成产物；下载为整文件读入内存（单文件 ≤20MB），高并发场景需评估内存与限流。
+7. **验收与留证**：执行单轮真实 CHAT 冒烟（生成 docx/pptx/xlsx/中文图表、检查 SSE `files.ready`、历史 `artifacts`、鉴权下载与未认证 401/不存在 404），记录迁移/备份/清理/基线前后证据；本机已验证项与覆盖缺口（`signed-url`、失败重试/错误回传、非本人 token 404 仅单测覆盖，未做真实 E2E）见交付报告。
+
 ## 6. 测试与验证命令
 
 ```powershell
@@ -104,4 +114,4 @@ lint-imports
 单测覆盖：执行器成功/超时/强杀/进程树分支（Windows Job/psutil/taskkill 与 POSIX killpg）/环境隔离/临时目录清理/超时与并发钳制；
 收集白名单/数量大小上限/重复文件名；Service 落库/MinIO/失败与超时 stderr 回传/回滚清理/归属鉴权下载/临时签名/Content-Disposition；
 节点 stderr 回传重试/最大轮次/硬顶/缺失代码/files.ready/file.failed/最终 Markdown 链接；决策路由与提示词开关；ToolExecutor `run_id` 传递与调用关联；API 下载与签名参数（`expiresS`）；会话历史 artifacts 透传；迁移链唯一 head。
-真实端到端（登录 → 对话生成 docx/pptx/xlsx/png → 下载/签名 URL/历史卡片/清理）需在负责人协调的窗口、服务重启及迁移后执行。
+真实端到端已于 2026-12-24 负责人协调窗口、服务重启及迁移后执行：单轮真实 CHAT（现有模型路由，非 mock）4/4 PASS——生成 docx（35,683B）/pptx（29,645B）/xlsx（5,219B）/中文图表 docx（68,186B，内嵌 1080×675 PNG；同轮另产 1 张图表 PNG，共 5 产物/4 主卡片），验证卡片/SSE `files.ready`/历史 `artifacts`/鉴权下载 200 与响应头/sha256/size/未认证 401/不存在 404/`tool_invocation` 成功；清理两遍 `ok=true`、`residual=0`，DB/MinIO 恢复基线（`audit_log` 未删）。未做真实 E2E 的覆盖缺口：`signed-url` 签名链接、失败重试/错误回传（真实模型多轮）、非本人 token 越权 404（由 Item68 单测覆盖）；证据与完整交付报告见 E2E 证据目录（`ITEM68_FINAL_REPORT.md`、`*_report.json`、`*_cleanup_report.json`、`samples/`）。
