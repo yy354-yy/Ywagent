@@ -56,7 +56,13 @@ MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 # 未指定时沿用 M1 口径（父子分段，父段=章节全文，子段≤128）。
 CHUNK_MODE_GENERAL = "GENERAL"
 CHUNK_MODE_PARENT_CHILD = "PARENT_CHILD"
-CHUNK_MODES: tuple[str, ...] = (CHUNK_MODE_GENERAL, CHUNK_MODE_PARENT_CHILD)
+CHUNK_MODE_HEADING = "HEADING"
+CHUNK_MODE_SEMANTIC = "SEMANTIC"
+CHUNK_MODE_QA = "QA"
+CHUNK_MODES: tuple[str, ...] = (
+    CHUNK_MODE_GENERAL, CHUNK_MODE_PARENT_CHILD, CHUNK_MODE_HEADING,
+    CHUNK_MODE_SEMANTIC, CHUNK_MODE_QA,
+)
 
 SEPARATOR_PRESETS: tuple[dict[str, str], ...] = (
     {"value": "PARAGRAPH", "label": "按段落（空行）", "separator": "\n\n"},
@@ -86,6 +92,12 @@ def chunk_options() -> dict[str, Any]:
              "description": "按分隔符把全文切成等长片段，结构简单，适合短文档与问答语料"},
             {"value": CHUNK_MODE_PARENT_CHILD, "label": "父子分段",
              "description": "先按章节保留父段全文，再切子段用于检索，命中后回填父段上下文"},
+            {"value": CHUNK_MODE_HEADING, "label": "按标题分段",
+             "description": "按 Markdown/数字编号标题边界切块，适合章节层级清晰的长文档；无标题时确定性回退通用分段"},
+            {"value": CHUNK_MODE_SEMANTIC, "label": "按语义分段",
+             "description": "按语义主题边界切块（可插拔，当前无可用语义实现时确定性回退通用分段）"},
+            {"value": CHUNK_MODE_QA, "label": "按问答分段",
+             "description": "按 Q/问题 与回答对切块，适合 FAQ/客服问答语料；无问答标记时确定性回退通用分段"},
         ],
         "separator_presets": [dict(item) for item in SEPARATOR_PRESETS],
         "defaults": dict(DEFAULT_CHUNK_CONFIG),
@@ -1277,59 +1289,266 @@ def _split_text(content: str, max_tokens: int, separator: str = "\n\n",
     return pieces
 
 
+_HEADING_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^#{1,6}\s+\S"),
+    re.compile(r"^第[0-9一二三四五六七八九十百千]+[章节部分篇](?:\s|[:：、.．]|$)"),
+    re.compile(r"^[一二三四五六七八九十百]+[、.．]\s*\S"),
+    re.compile(r"^\d+(?:\.\d+)*[、.．)]?\s+\S"),
+)
+_QA_QUESTION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*{0,2})(?:(?:Q(?:uestion)?|问题?|【问题?】)"
+    r"\s*[0-9一二三四五六七八九十]*)(?:\*{0,2})\s*[:：.、)）]\s*"
+    r"(?:\*{0,2})\s*(.*)$",
+    re.IGNORECASE)
+_GENERIC_SECTION_PATHS = {"ROOT", "-", "OCR"}
+
+
+def _is_heading_line(line: str) -> bool:
+    text_body = str(line or "").strip()
+    if not text_body or len(text_body) > 120:
+        return False
+    return any(pattern.match(text_body) for pattern in _HEADING_LINE_PATTERNS)
+
+
+def _meaningful_section_path(path: Any) -> bool:
+    value = str(path or "").strip()
+    if not value:
+        return False
+    low = value.lower()
+    if value in _GENERIC_SECTION_PATHS:
+        return False
+    if low.startswith("page ") or low.startswith("ocr") or low.startswith("sheet"):
+        return False
+    return True
+
+
+def _heading_title(line: str) -> str:
+    title = MD_HEADING_RE.sub(r"\2", line.strip()).strip()
+    return title[:120] or "标题"
+
+
 def chunk_sections(sections: list[Section],
-                   config: dict[str, Any] | None = None) -> list[ChunkDraft]:
-    """按分段配置切块（默认兼容 M1 父子分段口径，确定性）。
+                   config: dict[str, Any] | None = None,
+                   *, semantic_fn: Callable[..., Any] | None = None,
+                   ) -> list[ChunkDraft]:
+    """按分段配置切块（兼容旧签名，忽略运行期回退元数据）。"""
+    drafts, _ = chunk_sections_with_meta(
+        sections, config, semantic_fn=semantic_fn)
+    return drafts
+
+
+def chunk_sections_with_meta(
+    sections: list[Section],
+    config: dict[str, Any] | None = None,
+    *,
+    semantic_fn: Callable[..., Any] | None = None,
+) -> tuple[list[ChunkDraft], dict[str, Any] | None]:
+    """按分段配置切块，返回 (drafts, runtime_fallback_meta)。
 
     - GENERAL：不分父子，按分隔符 + chunk_size 平铺切块；
     - PARENT_CHILD：父段=章节全文（保留上下文），子段按分隔符切到 chunk_size，
-      章节本身不超过 chunk_size 时只落父段（parent_chunk_id 留空）。
+      章节本身不超过 chunk_size 时只落父段（parent_chunk_id 留空）；保持既有
+      「未按 parent_size 截断」口径；
+    - HEADING：按 Markdown/中文编号/数字编号标题行或解析器章节路径切块；无标题或
+      标题锚点过少 → 确定性回退 GENERAL；
+    - QA：按 Q/问题/问 标记切问答对；无问答标记或过短 → 确定性回退 GENERAL；
+    - SEMANTIC：可插拔 semantic_fn(sections, cfg)；未注入/异常/超时/输出非法/内容
+      不一致/过短 → 确定性回退 GENERAL。
 
-    chunk_term 词项：精确项（错误码/IP/版本号，登记正则）+ jieba 分词 token
-    （term_kind=OTHER，关键词通道 M1 简版倒排）。
+    运行期回退 meta 仅含白名单字段（无 raw 输出/正文）：
+    {runtime_fallback, runtime_fallback_reason, runtime_fallback_from_mode,
+     applied_mode}；无回退返回 None。
     """
     from backend.core.infrastructure.search import lexemes_text
 
     cfg = normalize_chunk_config(config)
-
-    def _terms(content: str) -> list[tuple[str, str]]:
-        return chunk_terms(content)
-
-    def _draft(text_body: str, sec: Section,
-               parent: ChunkDraft | None = None) -> ChunkDraft:
-        return ChunkDraft(
-            content=text_body, token_count=_tokens(text_body),
-            section_path=sec.section_path, page_no=sec.page_no,
-            parent=parent, terms=_terms(text_body),
-            lexemes=lexemes_text(text_body),
-        )
-
     mode = cfg["mode"]
     separator = cfg["separator"]
     chunk_size = int(cfg["chunk_size"])
     overlap = int(cfg["overlap"])
 
-    drafts: list[ChunkDraft] = []
-    for sec in sections:
-        if not (sec.text or "").strip():
-            continue
-        if mode == CHUNK_MODE_GENERAL:
-            for piece in _split_text(sec.text, chunk_size, separator, overlap):
-                drafts.append(_draft(piece, sec))
-            continue
+    def _terms(content: str) -> list[tuple[str, str]]:
+        return chunk_terms(content)
 
-        parent = _draft(sec.text, sec)
-        drafts.append(parent)
-        if _tokens(sec.text) <= chunk_size:
-            continue
-        children = _split_text(sec.text, chunk_size, separator, overlap)
-        if len(children) <= 1:
-            continue
-        for piece in children:
-            if piece.strip() == sec.text.strip():
+    def _draft(text_body: str, sec: Section,
+               parent: ChunkDraft | None = None,
+               path: str | None = None) -> ChunkDraft:
+        return ChunkDraft(
+            content=text_body, token_count=_tokens(text_body),
+            section_path=(path or sec.section_path)[:255], page_no=sec.page_no,
+            parent=parent, terms=_terms(text_body),
+            lexemes=lexemes_text(text_body),
+        )
+
+    def _emit_flat(sec: Section, text_body: str, path: str | None) -> list[ChunkDraft]:
+        pieces = _split_text(text_body, chunk_size, separator, overlap)
+        out: list[ChunkDraft] = []
+        multi = len(pieces) > 1
+        for idx, piece in enumerate(pieces):
+            piece_path = (f"{path} · 片段{idx + 1}" if multi and path else path)
+            out.append(_draft(piece, sec, path=piece_path))
+        return out
+
+    def _general() -> list[ChunkDraft]:
+        drafts: list[ChunkDraft] = []
+        for sec in sections:
+            if not (sec.text or "").strip():
                 continue
-            drafts.append(_draft(piece, sec, parent=parent))
-    return drafts
+            drafts.extend(_emit_flat(sec, sec.text, sec.section_path))
+        return drafts
+
+    def _parent_child() -> list[ChunkDraft]:
+        drafts: list[ChunkDraft] = []
+        for sec in sections:
+            if not (sec.text or "").strip():
+                continue
+            parent = _draft(sec.text, sec)
+            drafts.append(parent)
+            if _tokens(sec.text) <= chunk_size:
+                continue
+            children = _split_text(sec.text, chunk_size, separator, overlap)
+            if len(children) <= 1:
+                continue
+            for piece in children:
+                if piece.strip() == sec.text.strip():
+                    continue
+                drafts.append(_draft(piece, sec, parent=parent))
+        return drafts
+
+    def _fallback(reason: str) -> tuple[list[ChunkDraft], dict[str, Any]]:
+        meta = {
+            "runtime_fallback": True,
+            "runtime_fallback_reason": reason[:128],
+            "runtime_fallback_from_mode": mode,
+            "applied_mode": CHUNK_MODE_GENERAL,
+        }
+        return _general(), meta
+
+    if mode == CHUNK_MODE_GENERAL:
+        return _general(), None
+    if mode == CHUNK_MODE_PARENT_CHILD:
+        return _parent_child(), None
+
+    if mode == CHUNK_MODE_HEADING:
+        blocks: list[tuple[Section, str, str | None, bool]] = []
+        anchors = 0
+        for sec in sections:
+            if not (sec.text or "").strip():
+                continue
+            lines = (sec.text or "").splitlines()
+            heading_indexes: list[int] = []
+            in_fence = False
+            for idx, line in enumerate(lines):
+                stripped_line = line.strip()
+                if stripped_line.startswith("```") or stripped_line.startswith("~~~"):
+                    in_fence = not in_fence
+                    continue
+                if not in_fence and _is_heading_line(line):
+                    heading_indexes.append(idx)
+            base_path = sec.section_path if _meaningful_section_path(
+                sec.section_path) else ""
+            if not heading_indexes:
+                path = base_path or None
+                if path:
+                    anchors += 1
+                blocks.append((sec, sec.text, path, bool(path)))
+                continue
+            prefix = "\n".join(lines[:heading_indexes[0]]).strip()
+            if prefix:
+                blocks.append((sec, prefix, base_path or None, False))
+            for pos, idx in enumerate(heading_indexes):
+                end = (heading_indexes[pos + 1] if pos + 1 < len(heading_indexes)
+                       else len(lines))
+                title = _heading_title(lines[idx])
+                path = f"{base_path} / {title}" if base_path else title
+                block_text = "\n".join(lines[idx:end]).strip()
+                if block_text:
+                    anchors += 1
+                    blocks.append((sec, block_text, path, True))
+        if anchors == 0:
+            return _fallback("no_headings_detected")
+        if anchors < 2:
+            return _fallback("too_few_headings")
+        drafts: list[ChunkDraft] = []
+        for sec, block_text, path, _anchor in blocks:
+            drafts.extend(_emit_flat(sec, block_text, path))
+        return drafts, None
+
+    if mode == CHUNK_MODE_QA:
+        pairs: list[tuple[Section, list[str], str]] = []
+        saw_question = False
+        for sec in sections:
+            if not (sec.text or "").strip():
+                continue
+            lines = (sec.text or "").splitlines()
+            current: list[str] = []
+            current_idx = 0
+            for line in lines:
+                qmatch = _QA_QUESTION_RE.match(line)
+                if qmatch:
+                    if current:
+                        joined = "\n".join(current).strip()
+                        if len(joined) >= 10:
+                            pairs.append((sec, current, f"{sec.section_path} / 问答{current_idx}"))
+                    saw_question = True
+                    current_idx += 1
+                    current = [line]
+                elif current:
+                    current.append(line)
+            if current:
+                joined = "\n".join(current).strip()
+                if len(joined) >= 10:
+                    pairs.append((sec, current, f"{sec.section_path} / 问答{current_idx}"))
+        if not pairs:
+            return _fallback("qa_too_short" if saw_question else "no_qa_pairs_detected")
+        if sum(len("\n".join(lines)) for _s, lines, _p in pairs) < 20:
+            return _fallback("qa_too_short")
+        drafts = []
+        for sec, pair_lines, path in pairs:
+            drafts.extend(_emit_flat(sec, "\n".join(pair_lines).strip(), path))
+        return drafts, None
+
+    if mode == CHUNK_MODE_SEMANTIC:
+        if semantic_fn is None:
+            return _fallback("semantic_unavailable")
+        try:
+            raw_chunks = semantic_fn(sections, dict(cfg))
+        except TimeoutError:
+            return _fallback("semantic_timeout")
+        except Exception:  # noqa: BLE001 — 语义调用失败一律确定性回退
+            return _fallback("semantic_call_failed")
+        if not isinstance(raw_chunks, list) or not raw_chunks:
+            return _fallback("semantic_invalid_output")
+        drafts = []
+        for item in raw_chunks:
+            if isinstance(item, str):
+                content = item
+                path = None
+                page_no = None
+                if len(sections) == 1 and sections[0].section_path:
+                    path = sections[0].section_path
+                    page_no = sections[0].page_no
+            elif isinstance(item, dict):
+                content = item.get("content", item.get("text"))
+                path = item.get("section_path")
+                page_no = item.get("page_no")
+            else:
+                return _fallback("semantic_invalid_output")
+            if not isinstance(content, str) or not content.strip():
+                return _fallback("semantic_invalid_output")
+            sec = Section(section_path=str(path or "SEMANTIC")[:255],
+                          text=content, page_no=page_no if isinstance(page_no, int) else None)
+            drafts.append(_draft(content.strip(), sec, path=str(path or sec.section_path)))
+        joined_src = "".join("".join((s.text or "").split()) for s in sections)
+        joined_out = "".join("".join(d.content.split()) for d in drafts)
+        if not joined_out or len(joined_out) < 20:
+            return _fallback("semantic_too_short")
+        if joined_src != joined_out:
+            return _fallback("semantic_invalid_output")
+        return drafts, None
+
+    raise ApiError("COMMON-0422", details={
+        "field": "chunk_config.mode", "allowed": list(CHUNK_MODES)})
 
 
 # ---- 索引（embed + Milvus） ----------------------------------------------------
@@ -1493,10 +1712,23 @@ def _process_document(
 
     # ---- chunk ----
     try:
-        drafts = chunk_sections(
-            sections,
+        requested_chunk_config = (
             chunk_config if chunk_config is not None
             else _load_chunk_config(doc_version_id))
+        drafts, runtime_fallback = chunk_sections_with_meta(
+            sections, requested_chunk_config)
+        if runtime_fallback:
+            logger.warning(
+                "knowledge.chunk runtime fallback doc_version=%s from=%s reason=%s",
+                doc_version_id, runtime_fallback.get("runtime_fallback_from_mode"),
+                runtime_fallback.get("runtime_fallback_reason"))
+            try:
+                decision, chunk_config = _apply_runtime_fallback(
+                    doc_version_id, run_id, requested_chunk_config,
+                    decision, runtime_fallback)
+            except Exception as exc:  # noqa: BLE001 — 审计回写失败不得阻断入库
+                logger.warning("knowledge.chunk runtime fallback persist failed "
+                               "doc_version=%s: %s", doc_version_id, exc)
         _write_chunks(doc_version_id, drafts)
     except ApiError as exc:
         _mark_failed(doc_version_id, "CHUNK", exc.code,
@@ -1774,8 +2006,12 @@ def _resolve_pipeline_decision(
 def _save_plan(
     doc_version_id: int, run_id: int | None, chunk_config: dict[str, Any],
     decision: dict[str, Any], *, model_route_key: str | None = None,
+    stage: str | None = "PLAN",
 ) -> None:
-    """同事务保存 parse_meta_json(chunk_config + pipeline_decision) 与 run 快照。"""
+    """同事务保存 parse_meta_json(chunk_config + pipeline_decision) 与 run 快照。
+
+    stage=None 时保留 run 当前 stage（运行期回退发生在 CHUNK 阶段，不把阶段拨回 PLAN）。
+    """
     from backend.core.modules.knowledge.models import (
         DocumentVersion,
         KnowledgePipelineRun,
@@ -1819,7 +2055,8 @@ def _save_plan(
             meta["pipeline"] = pipeline_meta
         version.parse_meta_json = meta
         if run is not None:
-            run.stage = "PLAN"
+            if stage is not None:
+                run.stage = stage
             run.decision_json = safe_decision
             run.chunk_config_json = chunk_config
             if model_route_key is not None:
@@ -1832,6 +2069,64 @@ def _save_plan(
         s.flush()
 
     _run()
+
+
+def _apply_runtime_fallback(
+    doc_version_id: int, run_id: int | None,
+    original_config: dict[str, Any], decision: dict[str, Any] | None,
+    fallback_meta: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """CHUNK 运行期回退 GENERAL：更新决策/运行快照与 parse_meta（白名单审计字段）。
+
+    - 流水线：保持 decision.source/原 fallback_reason 语义基础上标 fallback=True，
+      写入 runtime_fallback/runtime_fallback_reason/runtime_fallback_from_mode，
+      applied_config 改为实际 GENERAL 配置；run 阶段保持 CHUNK（stage=None），
+      _publish 会按 fallback=True 将 run 置 FALLBACK。
+    - 手动上传：没有 pipeline_decision，记录 parse_meta_json.chunk_runtime_fallback，
+      并把 chunk_config 更新为实际应用的 GENERAL 配置。
+    """
+    from backend.shared.persistence.base import transactional
+
+    original = normalize_chunk_config(original_config)
+    fallback_cfg = normalize_chunk_config({**original, "mode": CHUNK_MODE_GENERAL})
+    reason = str(fallback_meta.get("runtime_fallback_reason") or "runtime_fallback")[:128]
+    from_mode = str(fallback_meta.get("runtime_fallback_from_mode")
+                    or original.get("mode") or "")[:32]
+    if decision is not None:
+        updated = dict(decision)
+        updated["fallback"] = True
+        updated["fallback_reason"] = f"runtime_fallback:{reason}"[:300]
+        updated["runtime_fallback"] = True
+        updated["runtime_fallback_reason"] = reason
+        updated["runtime_fallback_from_mode"] = from_mode
+        updated["requested_mode"] = from_mode
+        updated["mode_fallback"] = True
+        updated["mode_fallback_reason"] = reason
+        updated["applied_config"] = fallback_cfg
+        _save_plan(doc_version_id, run_id, fallback_cfg, updated, stage=None)
+        return updated, fallback_cfg
+
+    @transactional()
+    def _record_manual() -> None:
+        from backend.core.modules.knowledge.models import DocumentVersion
+        from backend.shared.persistence.base import current_session
+
+        s = current_session()
+        version = s.get(DocumentVersion, int(doc_version_id), with_for_update=True)
+        if version is None:
+            return
+        meta = dict(version.parse_meta_json or {})
+        meta["chunk_config"] = fallback_cfg
+        meta["chunk_runtime_fallback"] = {
+            "runtime_fallback": True,
+            "runtime_fallback_reason": reason,
+            "runtime_fallback_from_mode": from_mode,
+            "applied_mode": CHUNK_MODE_GENERAL,
+        }
+        version.parse_meta_json = meta
+
+    _record_manual()
+    return None, fallback_cfg
 
 
 def _finish_run_noop(run_id: int, doc_version_id: int) -> None:

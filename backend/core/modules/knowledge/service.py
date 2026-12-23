@@ -44,8 +44,10 @@ from backend.core.modules.knowledge.pipeline import (
 from backend.core.modules.knowledge.search import KnowledgeSearchService
 from backend.core.modules.knowledge.models import KnowledgeSet  # 供跨模块唯一合法路径引用（契约检查：assistant 只允许 import knowledge.service）
 from backend.core.modules.knowledge.planner import (
+    DEFAULT_PIPELINE_CLEAN_CONFIG,
     PIPELINE_POLICY_BOUNDS,
     PLANNER_PROMPT_VERSION,
+    normalize_pipeline_clean_config,
     normalize_pipeline_policy,
 )
 from backend.shared.common.errors import ApiError
@@ -267,7 +269,8 @@ class KnowledgeService:
         # 1) 带 pipeline_id 且显式传 chunk_config/clean_config 任一 → COMMON-0422，
         #    在任何写入（doc/version/MinIO/job/run）之前拒绝，保证无副作用；
         # 2) 带 pipeline_id、未传显式配置 → 指定模板，worker LLM 规划（chunk_config
-        #    初始值取模板 defaults；clean_config 走现有默认清洗或显式不传）；
+        #    初始值取模板 defaults；clean_config 按模板 policy_json.clean_config 绑定
+        #    解析并快照，引用策略缺失/停用时确定性回退 STANDARD 并记录审计）；
         # 3) 不带 pipeline_id、未传显式配置 → 查 is_default+enabled+ACTIVE 默认模板
         #    自动建 run；无可用默认模板时退回旧手动行为（不失败）；
         # 4) 不带 pipeline_id、显式传配置 → 旧手动上传行为完全不变（不建 run）。
@@ -282,15 +285,24 @@ class KnowledgeService:
             pipeline = self._default_upload_pipeline(session)
         doc_type = doc_type_for(filename)
         title = title or filename.rsplit(".", 1)[0]
+        clean_fallback: dict[str, Any] | None = None
         if pipeline is not None:
             try:
                 pol = normalize_pipeline_policy(pipeline.policy_json)
             except ApiError:
                 pol = normalize_pipeline_policy({})
             chunk_cfg = normalize_chunk_config(pol["defaults"])
+            clean_cfg, clean_fallback = self._resolve_pipeline_clean_config(
+                session, pol.get("clean_config"))
         else:
             chunk_cfg = normalize_chunk_config(chunk_config)
-        clean_cfg = self.resolve_clean_config(session, clean_config)
+            clean_cfg = self.resolve_clean_config(session, clean_config)
+        if clean_fallback is not None:
+            logger.warning(
+                "knowledge.upload clean_config fallback pipeline=%s strategy_id=%s reason=%s",
+                int(pipeline.pipeline_id) if pipeline is not None else None,
+                clean_fallback.get("runtime_fallback_from_strategy_id"),
+                clean_fallback.get("runtime_fallback_reason"))
         # 知识集必须存在/ACTIVE 且调用者具备资源权限；owner_org 服务端按认证用户
         # 的 sys_user.org_id → sys_org 推导，不信任客户端表单传入值，无组织时置空。
         clean_ks_ids: list[int] = []
@@ -324,11 +336,15 @@ class KnowledgeService:
         )
         session.add(doc)
         session.flush()
+        parse_meta: dict[str, Any] = {
+            "chunk_config": chunk_cfg, "clean_config": clean_cfg}
+        if clean_fallback is not None:
+            parse_meta["clean_config_fallback"] = clean_fallback
         version = DocumentVersion(
             public_id=new_public_id(), document_id=doc.doc_id, version=1,
             minio_key=f"knowledge/{doc.public_id}/v1", file_hash=upload_payload_hash(data),
             status="UPLOADED",
-            parse_meta_json={"chunk_config": chunk_cfg, "clean_config": clean_cfg},
+            parse_meta_json=parse_meta,
             created_by=created_by, updated_by=created_by,
         )
         session.add(version)
@@ -459,6 +475,7 @@ class KnowledgeService:
             "is_default": bool(getattr(row, "is_default", False)),
             "policy": policy,
             "policy_json": policy,
+            "clean_config": policy["clean_config"],
             "status": row.status,
             "revision": int(row.revision or 1),
             "created_at": row.created_at,
@@ -511,6 +528,142 @@ class KnowledgeService:
                 "allowed": "existing enabled CHAT route_key or null"})
 
     @staticmethod
+    def _assert_pipeline_clean_strategy(
+        session: Any, clean_config: dict[str, Any],
+    ) -> None:
+        if clean_config.get("strategy") != CLEAN_STRATEGY_STRATEGY:
+            return
+        from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
+
+        strategy_id = int(clean_config["strategy_id"])
+        row = session.get(KnowledgeCleanStrategy, strategy_id)
+        if row is None:
+            raise ApiError("COMMON-0422", details={
+                "field": "clean_config.strategy_id",
+                "reason": "strategy_not_found",
+                "strategy_id": strategy_id})
+        if row.status != "ACTIVE":
+            raise ApiError("COMMON-0422", details={
+                "field": "clean_config.strategy_id",
+                "reason": "strategy_disabled",
+                "strategy_id": strategy_id})
+
+    @staticmethod
+    def _bind_clean_config(
+        raw_policy: Any, clean_config: Any,
+    ) -> dict[str, Any]:
+        if raw_policy is not None and not isinstance(raw_policy, dict):
+            raise ApiError("COMMON-0422", details={
+                "field": "policy", "reason": "must_be_object"})
+        base = dict(raw_policy or {})
+        if clean_config is None:
+            return base
+        existing = base.get("clean_config", base.get("cleanConfig"))
+        if existing is not None:
+            if (normalize_pipeline_clean_config(existing)
+                    != normalize_pipeline_clean_config(clean_config)):
+                raise ApiError("COMMON-0422", details={
+                    "field": "clean_config",
+                    "reason": "conflict_with_policy"})
+        base.pop("cleanConfig", None)
+        base["clean_config"] = clean_config
+        return base
+
+    @staticmethod
+    def _resolve_pipeline_clean_config(
+        session: Any, binding: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """按模板绑定解析版本 clean_config；STRATEGY 缺失/停用时确定性回退 STANDARD。"""
+        try:
+            cfg = normalize_pipeline_clean_config(binding)
+        except ApiError:
+            return normalize_clean_config(DEFAULT_PIPELINE_CLEAN_CONFIG), {
+                "runtime_fallback": True,
+                "runtime_fallback_reason": "invalid_binding",
+                "runtime_fallback_from_strategy_id": None,
+                "applied_strategy": "STANDARD",
+            }
+        if cfg.get("strategy") != CLEAN_STRATEGY_STRATEGY:
+            return normalize_clean_config(cfg), None
+        strategy_id = int(cfg["strategy_id"])
+        try:
+            return KnowledgeService().resolve_clean_config(session, cfg), None
+        except ApiError as exc:
+            details = exc.details if isinstance(exc.details, dict) else {}
+            if exc.code == "COMMON-0404":
+                reason = "strategy_not_found"
+            elif details.get("reason") == "disabled":
+                reason = "strategy_disabled"
+            else:
+                reason = "strategy_unresolvable"
+            fallback = normalize_clean_config({"strategy": "STANDARD"})
+            return fallback, {
+                "runtime_fallback": True,
+                "runtime_fallback_reason": reason,
+                "runtime_fallback_from_strategy_id": strategy_id,
+                "applied_strategy": "STANDARD",
+            }
+
+    @staticmethod
+    def _pipeline_clean_strategy_options(session: Any) -> dict[str, Any]:
+        """流水线清洗策略绑定选项：内置策略 + 策略库 ACTIVE 列表。"""
+        from backend.core.modules.knowledge.models import KnowledgeCleanStrategy
+
+        builtin = [
+            {"value": "NONE", "label": "不清洗",
+             "description": "保留解析原文，不执行清洗步骤"},
+            {"value": "BASIC", "label": "基础清洗",
+             "description": "去噪、压缩空白等基础清洗"},
+            {"value": "STANDARD", "label": "标准清洗",
+             "description": "平台默认清洗流程（推荐默认绑定）"},
+            {"value": "CUSTOM", "label": "自定义规则",
+             "description": "按流水线内自定义正则/排除规则清洗"},
+        ]
+        strategies: list[dict[str, Any]] = []
+        try:
+            rows = session.execute(
+                select(KnowledgeCleanStrategy).where(
+                    KnowledgeCleanStrategy.status == "ACTIVE"
+                ).order_by(KnowledgeCleanStrategy.clean_strategy_id.desc())
+            ).scalars().all()
+            for row in rows:
+                sid = int(row.clean_strategy_id)
+                strategies.append({
+                    "id": sid,
+                    "strategy_id": sid,
+                    "clean_strategy_id": sid,
+                    "value": CLEAN_STRATEGY_STRATEGY,
+                    "name": row.name,
+                    "label": row.name,
+                    "description": row.description,
+                    "step_summary": clean_steps_summary(row.steps_json or []),
+                    "revision": int(row.revision or 1),
+                    "status": row.status,
+                    "llm_failure_policy": (row.llm_failure_policy
+                                           or LLM_FAILURE_FALLBACK),
+                })
+        except Exception as exc:  # noqa: BLE001 — 策略库异常不阻断模板编辑
+            logger.warning("clean strategy options degraded: %s", exc)
+        return {
+            "builtin": builtin,
+            "strategies": strategies,
+            "default": dict(DEFAULT_PIPELINE_CLEAN_CONFIG),
+        }
+
+    @staticmethod
+    def _pipeline_clean_strategy_builtin() -> list[dict[str, Any]]:
+        return [
+            {"value": "NONE", "label": "不清洗（原文入库）",
+             "desc": "不做任何清洗，原文直接进入后续规划/切分"},
+            {"value": "BASIC", "label": "基础清洗",
+             "desc": "统一空白/换行等基础规范化"},
+            {"value": "STANDARD", "label": "标准清洗（推荐）",
+             "desc": "按平台标准口径清洗，适配大多数文档"},
+            {"value": "CUSTOM", "label": "自定义规则",
+             "desc": "使用自定义替换规则与排除行模式"},
+        ]
+
+    @staticmethod
     def _pipeline_model_routes(session: Any) -> list[dict[str, Any]]:
         from backend.core.modules.model.service import ModelQuotaService
 
@@ -555,6 +708,7 @@ class KnowledgeService:
         self, session: Any, *, name: Any, description: Any = None,
         model_route_key: Any = None, enabled: Any = True, status: Any = None,
         is_default: Any = None, policy_json: Any = None, policy: Any = None,
+        clean_config: Any = None,
         created_by: str = "api",
     ) -> dict[str, Any]:
         from backend.core.modules.knowledge.models import KnowledgePipeline
@@ -571,8 +725,12 @@ class KnowledgeService:
                 "field": "is_default", "reason": "must_be_bool"})
         default_flag = bool(is_default) if is_default is not None else False
         raw_policy = policy if policy is not None else policy_json
+        if clean_config is not None:
+            raw_policy = self._bind_clean_config(raw_policy, clean_config)
         normalized_policy = normalize_pipeline_policy(
             raw_policy if raw_policy is not None else {})
+        self._assert_pipeline_clean_strategy(
+            session, normalized_policy["clean_config"])
         if default_flag:
             # 设默认互斥：先对现有默认行加行锁串行化并发设默认，再原子清理。
             session.execute(
@@ -629,7 +787,8 @@ class KnowledgeService:
                 "current_revision": current_revision,
                 "reason": "revision_conflict"})
         allowed = {"name", "description", "model_route_key", "enabled",
-                   "status", "is_default", "policy", "policy_json"}
+                   "status", "is_default", "policy", "policy_json",
+                   "clean_config"}
         unknown = sorted(set(patch) - allowed)
         if unknown:
             raise ApiError("COMMON-0422", details={
@@ -658,12 +817,25 @@ class KnowledgeService:
                 row.enabled = enabled_value
                 row.status = status_value
                 changed.extend(["enabled", "status"])
-        if "policy" in patch or "policy_json" in patch:
-            raw_policy = (patch["policy"] if "policy" in patch
-                          else patch["policy_json"])
+        policy_changed = "policy" in patch or "policy_json" in patch
+        clean_changed = "clean_config" in patch
+        if policy_changed or clean_changed:
+            if policy_changed:
+                raw_policy = (patch["policy"] if "policy" in patch
+                              else patch["policy_json"])
+                if clean_changed:
+                    raw_policy = self._bind_clean_config(
+                        raw_policy, patch["clean_config"])
+            else:
+                raw_policy = dict(
+                    row.policy_json if isinstance(row.policy_json, dict) else {})
+                raw_policy.pop("cleanConfig", None)
+                raw_policy["clean_config"] = patch["clean_config"]
             normalized_policy = normalize_pipeline_policy(raw_policy)
+            self._assert_pipeline_clean_strategy(
+                session, normalized_policy["clean_config"])
             row.policy_json = normalized_policy
-            changed.append("policy")
+            changed.append("policy" if policy_changed else "clean_config")
         if "is_default" in patch:
             new_default = patch["is_default"]
             if not isinstance(new_default, bool):
@@ -739,11 +911,17 @@ class KnowledgeService:
             "model_routes": self._pipeline_model_routes(session),
             "modes": chunk_opts["modes"],
             "separator_presets": chunk_opts["separator_presets"],
+            "clean_strategies": self._pipeline_clean_strategy_options(session),
+            "clean_config": default_policy["clean_config"],
+            "clean_strategy_options": self._pipeline_clean_strategy_builtin(),
+            "default_clean_strategy": DEFAULT_PIPELINE_CLEAN_CONFIG["strategy"],
             # 前端对齐：defaults 为扁平默认分段参数（含 llm_failure_policy），
             # bounds 为六项策略边界；默认流水线开箱即用。
             "defaults": {
                 **default_policy["defaults"],
                 "llm_failure_policy": "FALLBACK",
+                "clean_config": default_policy["clean_config"],
+                "clean_strategy": DEFAULT_PIPELINE_CLEAN_CONFIG["strategy"],
             },
             "bounds": {
                 **default_policy["bounds"],
@@ -1585,9 +1763,42 @@ class KnowledgeService:
     def delete_clean_strategy(
         self, session: Any, strategy_id: int, *, updated_by: str = "api",
     ) -> dict[str, Any]:
-        """物理删除策略；已上传版本保存的是步骤快照，不受影响。"""
+        """物理删除策略；被流水线模板绑定时返回 COMMON-1409，已上传版本为快照不受影响。"""
+        from backend.core.modules.knowledge.models import KnowledgePipeline
+
         row = self._get_clean_strategy(session, strategy_id)
         name = row.name
+        referrers: list[dict[str, Any]] = []
+        pipeline_rows = session.execute(
+            select(KnowledgePipeline.pipeline_id, KnowledgePipeline.name,
+                   KnowledgePipeline.policy_json)
+        ).all()
+        for pipeline_id, pipeline_name, policy_json in pipeline_rows:
+            policy = policy_json if isinstance(policy_json, dict) else {}
+            binding = policy.get("clean_config", policy.get("cleanConfig"))
+            if not isinstance(binding, dict):
+                continue
+            if (str(binding.get("strategy") or "").strip().upper()
+                    != CLEAN_STRATEGY_STRATEGY):
+                continue
+            bound_sid = binding.get("strategy_id", binding.get("strategyId"))
+            if isinstance(bound_sid, bool):
+                continue
+            try:
+                matched = int(bound_sid) == int(strategy_id)
+            except (TypeError, ValueError):
+                matched = False
+            if matched:
+                referrers.append(
+                    {"pipeline_id": int(pipeline_id), "name": pipeline_name})
+        if referrers:
+            raise ApiError("COMMON-1409", details={
+                "resource": "clean_strategy",
+                "clean_strategy_id": int(strategy_id),
+                "reason": "referenced_by_pipelines",
+                "pipelines": referrers,
+                "pipeline_ids": [r["pipeline_id"] for r in referrers],
+            })
         session.delete(row)
         session.flush()
         record(

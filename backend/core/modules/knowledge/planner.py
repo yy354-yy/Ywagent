@@ -28,6 +28,9 @@ from typing import Any, Callable
 
 from backend.shared.common.errors import ApiError
 from backend.core.modules.knowledge.pipeline import (
+    CHUNK_MODES,
+    CLEAN_STRATEGIES,
+    CLEAN_STRATEGY_STRATEGY,
     normalize_chunk_config,
 )
 
@@ -39,10 +42,16 @@ _SEPARATOR_PRESETS: dict[str, str] = {
     "SENTENCE": "。",
     "CUSTOM": "",
 }
-_ALLOWED_MODES: tuple[str, ...] = ("GENERAL", "PARENT_CHILD")
+_ALLOWED_MODES: tuple[str, ...] = tuple(CHUNK_MODES)
+
+CLEAN_BINDING_STRATEGIES: tuple[str, ...] = tuple(CLEAN_STRATEGIES) + (
+    CLEAN_STRATEGY_STRATEGY,
+)
+DEFAULT_PIPELINE_CLEAN_CONFIG: dict[str, Any] = {"strategy": "STANDARD"}
 
 DEFAULT_PIPELINE_POLICY: dict[str, Any] = {
-    "allowed_modes": ["GENERAL", "PARENT_CHILD"],
+    "allowed_modes": list(_ALLOWED_MODES),
+    "clean_config": {"strategy": "STANDARD"},
     "defaults": {
         "mode": "PARENT_CHILD",
         "separator_preset": "PARAGRAPH",
@@ -126,7 +135,7 @@ _PLANNER_SYSTEM_PROMPT = """你是知识文档分段策略规划器。
 请只输出一个 JSON 对象，不要输出 Markdown 代码围栏或任何解释文字。
 JSON 必须且只能包含以下恰好 7 个字段（不得增加 parent_size、chunk_strategy 等任何其他字段）：
 {
-  "mode": "PARENT_CHILD" 或 "GENERAL",
+  "mode": 必须取自用户消息 policy.allowed_modes 之一（可选 GENERAL/PARENT_CHILD/HEADING/SEMANTIC/QA）,
   "separator_preset": "PARAGRAPH" | "LINE" | "SENTENCE" | "CUSTOM",
   "separator": "与 preset 对应的分隔符字符串",
   "chunk_size": 整数,
@@ -136,6 +145,8 @@ JSON 必须且只能包含以下恰好 7 个字段（不得增加 parent_size、
 }
 选择原则：
 - 结构清晰、标题层级明确的文档优先 PARENT_CHILD（保留父段上下文），短文档/对话语料可用 GENERAL；
+- 多级标题/章节边界明显可选 HEADING；问答/FAQ 语料可选 QA；需要语义主题分段可选 SEMANTIC（仅当 allowed_modes 允许）；
+- 运行期若文档缺少标题/问答前提或语义能力不可用，系统会确定性回退 GENERAL，不阻断入库；
 - 段落明显用空行分隔选 PARAGRAPH（separator 为两个换行），逐行清单选 LINE（换行），
   连续句子选 SENTENCE（中文句号），其他选 CUSTOM 并填写自定义 separator；
 - 非 CUSTOM 时 separator 必须等于对应 preset 的标准分隔符，取值不一致会被判非法；
@@ -247,12 +258,143 @@ def _normalize_defaults_policy(
     }
 
 
+def _ensure_empty_clean_list(data: dict[str, Any], key: str, strategy: str) -> None:
+    if key not in data or data[key] is None:
+        return
+    value = data[key]
+    if not isinstance(value, list):
+        raise _policy_error(f"clean_config.{key}", "must_be_list")
+    if value:
+        raise _policy_error(f"clean_config.{key}", "not_allowed_for_strategy",
+                            strategy=strategy)
+
+
+def normalize_pipeline_clean_config(raw: Any) -> dict[str, Any]:
+    """校验模板绑定的 canonical clean_config（仅绑定，不含策略 steps 快照）。
+
+    - strategy ∈ NONE/BASIC/STANDARD/CUSTOM/STRATEGY；缺省 STANDARD；
+    - STRATEGY 绑定 strategy + strategy_id（正整数，由服务层校验存在且 ACTIVE）；
+    - CUSTOM 允许 strategy + custom_rules + exclude_patterns；
+    - NONE/BASIC/STANDARD 仅 strategy（兼容前端提交空 custom_rules/exclude_patterns）；
+    - 兼容前端/旧客户端携带的只读快照字段 strategy_name/step_summary/steps/
+      llm_failure_policy，校验类型后归一化剥离，不落入模板 canonical 绑定；
+    - 未知字段/非法值/不属于该策略的非空字段 → COMMON-0422，不做隐式忽略。
+    """
+    if raw is None:
+        return dict(DEFAULT_PIPELINE_CLEAN_CONFIG)
+    if not isinstance(raw, dict):
+        raise _policy_error("clean_config", "must_be_object")
+    data = _snake_keys(raw)
+    allowed_top = {
+        "strategy", "strategy_id", "custom_rules", "exclude_patterns",
+        "strategy_name", "step_summary", "steps", "llm_failure_policy",
+    }
+    unknown = sorted(set(data) - allowed_top)
+    if unknown:
+        raise _policy_error(f"clean_config.{unknown[0]}", "unknown_field")
+
+    raw_strategy = data.get("strategy", "STANDARD")
+    if not isinstance(raw_strategy, str):
+        raise _policy_error("clean_config.strategy", "must_be_string")
+    strategy = raw_strategy.strip().upper()
+    if strategy not in CLEAN_BINDING_STRATEGIES:
+        raise _policy_error("clean_config.strategy", "invalid_value",
+                            allowed=list(CLEAN_BINDING_STRATEGIES))
+
+    # 只读快照字段：类型校验后归一化剥离（模板绑定只保存 canonical binding）。
+    raw_name = data.get("strategy_name")
+    if raw_name is not None and (not isinstance(raw_name, str)
+                                 or len(raw_name) > 128):
+        raise _policy_error("clean_config.strategy_name", "invalid_value")
+    raw_summary = data.get("step_summary")
+    if raw_summary is not None and (not isinstance(raw_summary, str)
+                                    or len(raw_summary) > 1000):
+        raise _policy_error("clean_config.step_summary", "invalid_value")
+    raw_steps = data.get("steps")
+    if raw_steps is not None and not isinstance(raw_steps, list):
+        raise _policy_error("clean_config.steps", "must_be_list")
+    raw_llm_policy = data.get("llm_failure_policy")
+    if raw_llm_policy is not None and (
+            not isinstance(raw_llm_policy, str)
+            or raw_llm_policy.strip().upper() not in ("FALLBACK", "FAIL")):
+        raise _policy_error("clean_config.llm_failure_policy", "invalid_value")
+
+    if strategy == CLEAN_STRATEGY_STRATEGY:
+        for extra in ("custom_rules", "exclude_patterns"):
+            _ensure_empty_clean_list(data, extra, strategy)
+        sid = data.get("strategy_id")
+        if sid is None:
+            raise _policy_error("clean_config.strategy_id", "required")
+        if not _is_int(sid) or int(sid) < 1:
+            raise _policy_error("clean_config.strategy_id",
+                                "must_be_positive_integer")
+        return {"strategy": strategy, "strategy_id": int(sid)}
+
+    if data.get("strategy_id") is not None:
+        raise _policy_error("clean_config.strategy_id", "not_allowed_for_strategy",
+                            strategy=strategy)
+    if strategy != "CUSTOM":
+        for extra in ("custom_rules", "exclude_patterns"):
+            _ensure_empty_clean_list(data, extra, strategy)
+        return {"strategy": strategy}
+
+    raw_rules = data.get("custom_rules", [])
+    if raw_rules is None:
+        raw_rules = []
+    if not isinstance(raw_rules, list):
+        raise _policy_error("clean_config.custom_rules", "must_be_list")
+    if len(raw_rules) > 100:
+        raise _policy_error("clean_config.custom_rules", "too_many", max=100)
+    rules: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_rules):
+        prefix = f"clean_config.custom_rules.{idx}"
+        if not isinstance(item, dict):
+            raise _policy_error(prefix, "must_be_object")
+        rule_unknown = sorted(set(item) - {"pattern", "replacement", "is_regex"})
+        if rule_unknown:
+            raise _policy_error(f"{prefix}.{rule_unknown[0]}", "unknown_field")
+        pattern = item.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            raise _policy_error(f"{prefix}.pattern", "required")
+        if len(pattern) > 512:
+            raise _policy_error(f"{prefix}.pattern", "too_long", max=512)
+        replacement = item.get("replacement", "")
+        if not isinstance(replacement, str) or len(replacement) > 512:
+            raise _policy_error(f"{prefix}.replacement", "invalid_value",
+                                max=512)
+        is_regex = item.get("is_regex", True)
+        if not isinstance(is_regex, bool):
+            raise _policy_error(f"{prefix}.is_regex", "must_be_bool")
+        rules.append({"pattern": pattern, "replacement": replacement,
+                      "is_regex": is_regex})
+
+    raw_excludes = data.get("exclude_patterns", [])
+    if raw_excludes is None:
+        raw_excludes = []
+    if not isinstance(raw_excludes, list):
+        raise _policy_error("clean_config.exclude_patterns", "must_be_list")
+    if len(raw_excludes) > 100:
+        raise _policy_error("clean_config.exclude_patterns", "too_many", max=100)
+    excludes: list[str] = []
+    for idx, item in enumerate(raw_excludes):
+        if not isinstance(item, str) or not item:
+            raise _policy_error(
+                f"clean_config.exclude_patterns.{idx}", "must_be_non_empty_string")
+        if len(item) > 512:
+            raise _policy_error(
+                f"clean_config.exclude_patterns.{idx}", "too_long", max=512)
+        excludes.append(item)
+    return {"strategy": strategy, "custom_rules": rules,
+            "exclude_patterns": excludes}
+
+
 def normalize_pipeline_policy(raw: Any) -> dict[str, Any]:
     """校验并补全流水线 canonical 策略；非法值抛 COMMON-0422。
 
     兼容三种输入并统一输出 canonical nested 结构：
     1) canonical nested：{allowed_modes, defaults{...}, bounds{...},
-       llm_failure_policy, max_input_chars, sample_max_sections, section_sample_chars}；
+       clean_config{...}, llm_failure_policy, max_input_chars,
+       sample_max_sections, section_sample_chars}；
     2) 前端 flat snake（camel 已在 API/service 入口转换）：
        default_mode/default_separator_preset/default_separator/default_chunk_size/
        default_overlap/default_parent_size + bounds{...}；
@@ -265,8 +407,9 @@ def normalize_pipeline_policy(raw: Any) -> dict[str, Any]:
     data = _snake_keys(raw)
 
     canonical_keys = {
-        "allowed_modes", "defaults", "bounds", "llm_failure_policy",
-        "max_input_chars", "sample_max_sections", "section_sample_chars",
+        "allowed_modes", "defaults", "bounds", "clean_config",
+        "llm_failure_policy", "max_input_chars", "sample_max_sections",
+        "section_sample_chars",
     }
     flat_default_keys = {
         "default_mode", "default_separator_preset", "default_separator",
@@ -382,11 +525,13 @@ def normalize_pipeline_policy(raw: Any) -> dict[str, Any]:
     max_input_chars = _int_in_range("max_input_chars", 8000, 500, 20000)
     sample_max_sections = _int_in_range("sample_max_sections", 20, 1, 100)
     section_sample_chars = _int_in_range("section_sample_chars", 300, 50, 2000)
+    clean_config = normalize_pipeline_clean_config(data.get("clean_config"))
 
     return {
         "allowed_modes": modes,
         "defaults": defaults,
         "bounds": bounds,
+        "clean_config": clean_config,
         "llm_failure_policy": llm_policy,
         "max_input_chars": max_input_chars,
         "sample_max_sections": sample_max_sections,
@@ -956,11 +1101,20 @@ DECISION_FIELDS: tuple[str, ...] = (
     "config_id", "finish_reason", "tokens", "prompt_tokens", "completion_tokens",
     "latency_ms", "reason", "confidence", "adjustments", "applied_config",
     "requested_config", "input_digest", "input_stats",
+    "requested_mode", "mode_fallback", "mode_fallback_reason",
+    "runtime_fallback", "runtime_fallback_reason", "runtime_fallback_from_mode",
 )
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(sk-[A-Za-z0-9_\-]{6,}|bearer\s+[A-Za-z0-9._\-]+)"), "***"),
     (re.compile(r"(?i)(password|passwd|secret|token)\s*[=:]\s*[^\s,;]+"), "***"),
 )
+
+
+def _clean_mode(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    mode = value.strip().upper()
+    return mode if mode in _ALLOWED_MODES else None
 
 
 def _clean_optional_text(value: Any, limit: int) -> str | None:
@@ -1050,6 +1204,15 @@ def project_decision(decision: Any) -> dict[str, Any]:
         "requested_config": requested_clean,
         "input_digest": _clean_optional_text(decision.get("input_digest"), 64),
         "input_stats": stats_clean,
+        "requested_mode": _clean_mode(decision.get("requested_mode")),
+        "mode_fallback": bool(decision.get("mode_fallback")),
+        "mode_fallback_reason": _clean_optional_text(
+            decision.get("mode_fallback_reason"), 128),
+        "runtime_fallback": bool(decision.get("runtime_fallback")),
+        "runtime_fallback_reason": _clean_optional_text(
+            decision.get("runtime_fallback_reason"), 128),
+        "runtime_fallback_from_mode": _clean_mode(
+            decision.get("runtime_fallback_from_mode")),
     }
     return out
 

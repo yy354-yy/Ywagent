@@ -191,7 +191,7 @@ def _parse_config(raw: str, field: str) -> dict | None:
 
 _PIPELINE_CREATE_FIELDS = {
     "name", "description", "model_route_key", "enabled", "status",
-    "is_default", "policy", "policy_json",
+    "is_default", "policy", "policy_json", "clean_config",
 }
 _PIPELINE_UPDATE_FIELDS = _PIPELINE_CREATE_FIELDS | {"expected_revision"}
 _PIPELINE_BODY_ALIASES = {
@@ -199,6 +199,7 @@ _PIPELINE_BODY_ALIASES = {
     "isDefault": "is_default",
     "expectedRevision": "expected_revision",
     "policyJson": "policy_json",
+    "cleanConfig": "clean_config",
 }
 
 
@@ -330,7 +331,7 @@ def _validate_pipeline_payload(
     if "status" in data and data["status"] is not None and not isinstance(data["status"], str):
         raise ApiError("COMMON-0422", details={
             "field": "status", "reason": "must_be_string"})
-    for key in ("policy", "policy_json"):
+    for key in ("policy", "policy_json", "clean_config"):
         if key in data and data[key] is not None and not isinstance(data[key], dict):
             raise ApiError("COMMON-0422", details={
                 "field": key, "reason": "must_be_object"})
