@@ -468,8 +468,9 @@ export function normalizePipelineOptions(raw: unknown): PipelineOptions {
     ),
     cleanStrategy: str(
       pick(asObj(pick(defaultSource, ['cleanConfig', 'clean_config'])), ['strategy', 'cleanStrategy', 'clean_strategy']) ??
+        pick(asObj(pick(o, ['cleanConfigDefault', 'clean_config_default', 'cleanConfig', 'clean_config'])), ['strategy', 'cleanStrategy', 'clean_strategy']) ??
         pick(defaultSource, ['cleanStrategy', 'clean_strategy', 'defaultCleanStrategy', 'default_clean_strategy']) ??
-        pick(o, ['cleanStrategy', 'clean_strategy', 'defaultCleanStrategy', 'default_clean_strategy']),
+        pick(o, ['cleanConfigDefault', 'clean_config_default', 'cleanStrategy', 'clean_strategy', 'defaultCleanStrategy', 'default_clean_strategy']),
       DEFAULT_PIPELINE_CLEAN_STRATEGY,
     ).toUpperCase(),
   }
@@ -605,6 +606,8 @@ const KNOWN_POLICY_KEYS = [
   'chunkSizeMin', 'chunkSizeMax', 'parentSizeMin', 'parentSizeMax',
   'overlapMaxRatio', 'separatorMaxLength', 'maxInputChars',
   'sampleMaxSections', 'sectionSampleChars',
+  // v3 策略版本：模板读写固定 policy_schema_version=2
+  'policySchemaVersion', 'policy_schema_version',
   // 清洗策略绑定（canonical policy.clean_config）
   'cleanConfig', 'clean_config', 'cleanStrategy', 'clean_strategy',
   'cleanStrategyId', 'clean_strategy_id', 'strategy', 'strategyId', 'strategy_id',
@@ -1112,9 +1115,14 @@ export function buildPipelinePayload(
   policy.llmFailurePolicy = defaults.llmFailurePolicy
   policy[boundsKey] = { ...bounds }
   policy.cleanConfig = buildCleanConfigPayload(form, options, existingPolicy?.cleanConfig)
-  if (existingPolicy?.allowedModes?.length && !existingPolicy.allowedModes.includes(defaults.mode)) {
-    policy.allowedModes = Array.from(new Set([...existingPolicy.allowedModes, defaults.mode]))
-  }
+  // v3：模板写 policy_schema_version=2 并显式写 allowed_modes（保留旧模板受限列表，不默认扩回 5 项）
+  policy.policySchemaVersion = 2
+  const baseAllowedModes = existingPolicy?.allowedModes?.length
+    ? existingPolicy.allowedModes
+    : options.allowedModes?.length
+      ? options.allowedModes
+      : DEFAULT_PIPELINE_MODES.map((m) => m.value)
+  policy.allowedModes = Array.from(new Set([...baseAllowedModes, defaults.mode]))
 
   const payload: PipelineSaveBody = {
     name: String(form.name).trim(),
@@ -1464,6 +1472,9 @@ function normalizeAdjustments(value: unknown): string[] {
       continue
     }
     const a = asObj(item)
+    // v3 运行时模式回退由独立 adjustments 条目记录（type=mode_runtime_fallback），由模式回退横幅展示，不进入边界收敛列表
+    const adjType = str(pick(a, ['type', 'kind'])).toLowerCase()
+    if (adjType === 'mode_runtime_fallback' || adjType === 'chunk_adjustment' || adjType === 'mode_fallback') continue
     const field = str(pick(a, ['field', 'key', 'name']))
     const from = pick(a, ['from', 'old', 'oldValue'])
     const to = pick(a, ['to', 'new', 'newValue'])
@@ -1592,76 +1603,40 @@ export function buildDecisionView(run: unknown): PipelineDecisionView {
     pick(rawDecision, ['requestedConfig', 'requested_config', 'requested']) ??
     pick(r, ['requestedConfig', 'requested_config'])
   const requestedObj = asObj(requestedRaw)
-  const runtimeFallbackRaw =
-    pick(base, ['runtimeFallback', 'runtime_fallback']) ?? pick(r, ['runtimeFallback', 'runtime_fallback'])
-  const runtimeFallback = runtimeFallbackRaw === true || str(runtimeFallbackRaw).toLowerCase() === 'true'
-  const runtimeFallbackFromMode = str(
-    pick(base, ['runtimeFallbackFromMode', 'runtime_fallback_from_mode']) ??
-      pick(r, ['runtimeFallbackFromMode', 'runtime_fallback_from_mode']),
-  ).toUpperCase()
-  const runtimeFallbackReasonRaw = str(
-    pick(base, ['runtimeFallbackReason', 'runtime_fallback_reason']) ??
-      pick(r, ['runtimeFallbackReason', 'runtime_fallback_reason']),
-  )
   const fallbackReason = str(
     pick(base, ['fallbackReason', 'fallback_reason']) ?? pick(r, ['fallbackReason', 'fallback_reason']),
   )
+  // v3：运行时模式回退只读取 decision.adjustments 的 mode_runtime_fallback（手工路径读 chunk_adjustment）
+  const modeAdjustment =
+    extractModeRuntimeFallback(base) ||
+    extractModeRuntimeFallback(rawDecision) ||
+    extractModeRuntimeFallback(applied) ||
+    extractModeRuntimeFallback(r)
+  const adjustmentFromMode = modeAdjustment ? modeAdjustment.fromMode.toUpperCase() : ''
+  const adjustmentToMode = modeAdjustment ? (modeAdjustment.toMode || 'GENERAL').toUpperCase() : ''
   const requestedMode = (
+    adjustmentFromMode ||
     str(
       pick(requestedObj, ['mode', 'requestedMode', 'requested_mode']) ??
         pick(base, ['requestedMode', 'requested_mode', 'llmMode', 'llm_mode']) ??
         pick(r, ['requestedMode', 'requested_mode']),
-    ) ||
-    runtimeFallbackFromMode
+    )
   ).toUpperCase()
   const actualMode =
     appliedConfig.mode ||
-    (runtimeFallback ? 'GENERAL' : '') ||
+    adjustmentToMode ||
     str(pick(base, ['mode'])).toUpperCase()
-  const explicitModeFallbackReason = str(
-    pick(base, ['modeFallbackReason', 'mode_fallback_reason']) ??
-      pick(r, ['modeFallbackReason', 'mode_fallback_reason']) ??
-      pick(applied, ['modeFallbackReason', 'mode_fallback_reason']),
-  )
-  const explicitModeFallbackFlag =
-    pick(base, ['modeFallback', 'mode_fallback']) === true ||
-    str(pick(base, ['modeFallback', 'mode_fallback'])).toLowerCase() === 'true' ||
-    pick(r, ['modeFallback', 'mode_fallback']) === true
-  const runtimeReasonCode =
-    runtimeFallbackReasonRaw ||
-    (fallbackReason.startsWith('runtime_fallback:') ? fallbackReason.slice('runtime_fallback:'.length) : '')
   const mismatch = Boolean(requestedMode && actualMode && requestedMode !== actualMode)
-  const modeFallback = Boolean(
-    explicitModeFallbackReason ||
-      explicitModeFallbackFlag ||
-      runtimeFallback ||
-      (runtimeFallbackFromMode && runtimeFallbackFromMode !== actualMode) ||
-      mismatch ||
-      (fallback && requestedMode && requestedMode === actualMode && requestedMode !== 'PARENT_CHILD'),
-  )
-  const explicitReasonCode = RUNTIME_MODE_FALLBACK_REASON_LABELS[explicitModeFallbackReason]
-    ? explicitModeFallbackReason
-    : ''
-  const modeFallbackReason =
-    (explicitReasonCode
-      ? runtimeModeFallbackReason(
-          runtimeFallbackFromMode || requestedMode,
-          explicitReasonCode,
-          actualMode || 'GENERAL',
-        )
-      : explicitModeFallbackReason) ||
-    (runtimeFallback || runtimeFallbackFromMode
-      ? runtimeModeFallbackReason(
-          runtimeFallbackFromMode || requestedMode,
-          runtimeReasonCode,
-          actualMode || 'GENERAL',
-        )
-      : '') ||
-    (mismatch
-      ? runtimeModeFallbackReason(requestedMode, runtimeReasonCode, actualMode) ||
-        fallbackReason ||
-        defaultModeFallbackReason(requestedMode, actualMode)
-      : '')
+  const modeFallback = Boolean(modeAdjustment || mismatch)
+  const modeFallbackReason = modeAdjustment
+    ? runtimeModeFallbackReason(
+        adjustmentFromMode || requestedMode,
+        modeAdjustment.reason,
+        adjustmentToMode || actualMode || 'GENERAL',
+      )
+    : mismatch
+      ? defaultModeFallbackReason(requestedMode, actualMode)
+      : ''
 
   const cleanSource = pick(applied, ['cleanConfig', 'clean_config', 'clean']) ??
     pick(base, ['cleanConfig', 'clean_config', 'clean']) ??
@@ -1717,27 +1692,71 @@ export function buildDecisionView(run: unknown): PipelineDecisionView {
   }
 }
 
+/** v3 合同精确的运行时模式回退原因代码（不兼容旧代码；未知代码走模式兜底文案）。 */
 const RUNTIME_MODE_FALLBACK_REASON_LABELS: Record<string, string> = {
-  no_headings_detected: '文档未检测到可用标题结构',
-  too_few_headings: '检测到的标题层级过少，无法稳定按标题切分',
-  no_qa_pairs_detected: '未检测到可用问答对',
-  qa_too_short: '问答内容过短或无法成对',
+  heading_structure_unavailable: '文档未检测到可用标题结构',
+  qa_structure_unavailable: '未检测到可用问答结构',
+  semantic_model_unavailable: '语义分段模型不可用',
+  semantic_input_too_short: '语义分段输入内容过短',
+  semantic_input_too_long: '语义分段输入内容超出长度上限',
   semantic_budget_exceeded: '语义分段超出字数、调用次数或时长预算',
-  semantic_total_timeout: '语义分段总时长超时',
-  semantic_unavailable: '语义分段当前不可用（无可用语义实现）',
   semantic_timeout: '语义分段调用超时',
-  semantic_call_failed: '语义分段调用失败',
+  semantic_no_boundary: '语义分段未识别到可用主题边界',
+  semantic_output_too_short: '语义分段输出内容过短',
+  semantic_output_expanded: '语义分段输出超出原文范围',
   semantic_invalid_output: '语义分段输出不合法',
-  semantic_too_short: '语义分段内容过短',
+  semantic_model_error: '语义分段模型调用失败',
+  semantic_layout_missing: '语义分段布局信息缺失',
 }
 
-/** 将后端 runtime_fallback_reason 代码转为可读中文原因，并拼出实际回退目标。 */
+export interface PipelineModeRuntimeFallback {
+  fromMode: string
+  toMode: string
+  reason: string
+}
+
+function parseModeAdjustment(value: unknown): PipelineModeRuntimeFallback | null {
+  const o = asObj(value)
+  if (!Object.keys(o).length) return null
+  const type = str(pick(o, ['type', 'kind', 'code'])).toLowerCase()
+  const from = str(pick(o, ['fromMode', 'from_mode'])).toUpperCase()
+  const to = str(pick(o, ['toMode', 'to_mode'])).toUpperCase()
+  const reason = str(pick(o, ['reason', 'reasonCode', 'reason_code']))
+  const isModeType = type === 'mode_runtime_fallback' || type === 'chunk_adjustment' || type === 'mode_fallback'
+  if (!isModeType && !(from && to)) return null
+  if (!from && !reason) return null
+  return { fromMode: from || 'UNKNOWN', toMode: to || 'GENERAL', reason }
+}
+
+/** v3：运行时模式回退读取 decision.adjustments 的 {type:mode_runtime_fallback,from_mode,to_mode,reason}；手工路径读 chunk_adjustment。 */
+export function extractModeRuntimeFallback(raw: unknown): PipelineModeRuntimeFallback | null {
+  const r = asObj(raw)
+  const sources: unknown[] = [
+    pick(r, ['adjustments']),
+    pick(r, ['chunkAdjustment', 'chunk_adjustment']),
+  ]
+  for (const source of sources) {
+    if (Array.isArray(source)) {
+      for (const item of source) {
+        const hit = parseModeAdjustment(item)
+        if (hit) return hit
+      }
+    } else if (source !== undefined && source !== null) {
+      const hit = parseModeAdjustment(source)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+/** 将后端合同原因代码转为可读中文原因，并拼出实际回退目标。 */
 export function runtimeModeFallbackReason(
   fromMode: unknown,
   reasonCode: unknown,
   toMode: unknown,
 ): string {
-  const from = str(fromMode).toUpperCase()
+  const rawFrom = str(fromMode).toUpperCase()
+  const from = rawFrom && rawFrom !== 'UNKNOWN' ? rawFrom : ''
   const to = str(toMode).toUpperCase() || 'GENERAL'
   const toLabel = modeLabel(to)
   const code = str(reasonCode)
@@ -1755,54 +1774,102 @@ export function defaultModeFallbackReason(fromMode: unknown, toMode: unknown): s
   const from = str(fromMode).toUpperCase()
   const to = str(toMode).toUpperCase() || 'GENERAL'
   const toLabel = modeLabel(to)
-  if (from === 'HEADING' && to === 'GENERAL') return `文档未检测到可用标题结构，回退${toLabel}（${to}）`
-  if (from === 'SEMANTIC' && to === 'GENERAL') return `语义分段失败或不可用，回退${toLabel}（${to}）`
-  if (from === 'QA' && to === 'GENERAL') return `未检测到可用问答对，回退${toLabel}（${to}）`
+  if (from === 'HEADING' && to === 'GENERAL') return `文档缺少可用标题结构，回退${toLabel}（${to}）`
+  if (from === 'SEMANTIC' && to === 'GENERAL') return `语义分段不可用或未产出可用边界，回退${toLabel}（${to}）`
+  if (from === 'QA' && to === 'GENERAL') return `未检测到可用问答结构，回退${toLabel}（${to}）`
   return `${modeLabel(from)}不可用，回退${toLabel}（${to}）`
+}
+
+/** 手工上传等无 pipeline decision 的路径：从 chunk_adjustment 生成可读回退提示。 */
+export function modeAdjustmentWarning(raw: unknown): string {
+  const adj = extractModeRuntimeFallback(raw)
+  if (!adj) return ''
+  return runtimeModeFallbackReason(adj.fromMode, adj.reason, adj.toMode)
+}
+
+/** v3 清洗绑定审计：parse_meta_json.clean_config_binding。 */
+function extractCleanBinding(raw: unknown): AnyObj {
+  const r = asObj(raw)
+  const direct = pick(r, ['cleanConfigBinding', 'clean_config_binding'])
+  if (direct !== undefined && direct !== null) return asObj(direct)
+  const cfg = asObj(pick(r, ['cleanConfig', 'clean_config']))
+  const nested = pick(cfg, ['cleanConfigBinding', 'clean_config_binding'])
+  if (nested !== undefined && nested !== null) return asObj(nested)
+  return {}
+}
+
+function cleanBindingWarning(rawBinding: unknown): string {
+  const b = asObj(rawBinding)
+  if (!Object.keys(b).length) return ''
+  const requested = str(pick(b, ['requestedStrategy', 'requested_strategy'])).toUpperCase()
+  const effective =
+    str(pick(b, ['effectiveStrategy', 'effective_strategy'])).toUpperCase() || 'STANDARD'
+  const strategyId = pick(b, ['strategyId', 'strategy_id'])
+  const reason = str(pick(b, ['reason']))
+  const flag = pick(b, ['fallback'])
+  const fallback =
+    flag === true ||
+    str(flag).toLowerCase() === 'true' ||
+    Boolean(reason) ||
+    Boolean(requested && effective && requested !== effective)
+  if (!fallback) return ''
+  const idText =
+    strategyId !== undefined && strategyId !== null && String(strategyId).trim() !== ''
+      ? `（ID ${String(strategyId)}）`
+      : ''
+  const target =
+    effective === 'STANDARD'
+      ? 'STANDARD 标准清洗'
+      : `${cleanStrategyLabel(effective)}（${effective}）`
+  const lower = reason.toLowerCase()
+  if (lower.includes('disabled') || reason.includes('停用') || reason.includes('禁用')) {
+    return `绑定策略${idText}已停用，运行时回退 ${target}`
+  }
+  if (lower.includes('not_found') || lower.includes('missing') || reason.includes('缺失') || reason.includes('不存在')) {
+    return `绑定策略${idText}已缺失，运行时回退 ${target}`
+  }
+  if (lower.includes('unresolvable') || reason.includes('无法解析')) {
+    return `绑定策略${idText}无法解析，运行时回退 ${target}`
+  }
+  return `绑定策略${idText}未生效，运行时回退 ${target}`
+}
+
+function collectCleanWarnings(raw: unknown): string[] {
+  const r = asObj(raw)
+  const out: string[] = []
+  const push = (value: unknown): void => {
+    if (!Array.isArray(value)) return
+    for (const item of value) {
+      const w = str(item).trim()
+      if (w) out.push(w)
+    }
+  }
+  push(pick(r, ['warnings']))
+  push(pick(asObj(pick(r, ['cleanConfig', 'clean_config'])), ['warnings']))
+  return Array.from(new Set(out))
+}
+
+function warningFromCleanWarnings(warnings: string[]): string {
+  return (
+    warnings.find(
+      (w) =>
+        /(回退|fallback|STANDARD)/i.test(w) ||
+        /(策略|清洗)[^。；]{0,24}(停用|禁用|缺失|不存在|不可用)/.test(w),
+    ) || ''
+  )
 }
 
 function extractCleanFallbackWarning(raw: unknown): string {
   const r = asObj(raw)
-  const fallbackMeta = asObj(
-    pick(r, ['cleanConfigFallback', 'clean_config_fallback', 'cleanFallbackMeta', 'clean_fallback_meta']),
-  )
-  if (Object.keys(fallbackMeta).length) {
-    const metaReason = str(
-      pick(fallbackMeta, ['runtimeFallbackReason', 'runtime_fallback_reason', 'reason']),
-    )
-    const fromId = pick(fallbackMeta, ['runtimeFallbackFromStrategyId', 'runtime_fallback_from_strategy_id', 'strategyId', 'strategy_id'])
-    const metaFlag = pick(fallbackMeta, ['runtimeFallback', 'runtime_fallback', 'fallback'])
-    if (metaFlag === true || str(metaFlag).toLowerCase() === 'true' || metaReason) {
-      if (metaReason === 'strategy_disabled') {
-        return `绑定策略${fromId !== undefined && fromId !== null ? `（ID ${fromId}）` : ''}已停用，运行时回退 STANDARD 标准清洗`
-      }
-      if (metaReason === 'strategy_not_found') {
-        return `绑定策略${fromId !== undefined && fromId !== null ? `（ID ${fromId}）` : ''}已不存在，运行时回退 STANDARD 标准清洗`
-      }
-      if (metaReason === 'strategy_unresolvable') {
-        return '绑定策略无法解析，运行时回退 STANDARD 标准清洗'
-      }
-      return PIPELINE_CLEAN_FALLBACK_HINT
-    }
-  }
+  const bindingWarning = cleanBindingWarning(extractCleanBinding(r))
+  if (bindingWarning) return bindingWarning
+  const fromWarnings = warningFromCleanWarnings(collectCleanWarnings(r))
+  if (fromWarnings) return fromWarnings
   const direct = pick(r, [
-    'cleanFallbackReason', 'clean_fallback_reason', 'cleanFallbackWarning', 'clean_fallback_warning',
-    'cleanFallback', 'clean_fallback', 'strategyFallbackReason', 'strategy_fallback_reason',
+    'cleanFallbackReason', 'cleanFallbackWarning', 'cleanWarning', 'fallbackWarning',
   ])
   if (typeof direct === 'string' && direct.trim()) return direct.trim()
-  const cfg = asObj(pick(r, ['cleanConfig', 'clean_config']))
-  const nested = pick(cfg, [
-    'fallbackReason', 'fallback_reason', 'fallbackWarning', 'fallback_warning',
-    'warning', 'fallback',
-  ])
-  if (typeof nested === 'string' && nested.trim()) return nested.trim()
-  if (nested === true) return PIPELINE_CLEAN_FALLBACK_HINT
-  const warnings = pick(cfg, ['warnings']) ?? pick(r, ['warnings'])
-  if (Array.isArray(warnings)) {
-    const hit = warnings.map((w) => str(w)).find((w) => /清洗|策略|clean|STANDARD/i.test(w))
-    if (hit) return hit
-  }
-  const fb = str(pick(r, ['fallbackReason', 'fallback_reason', 'fallbackWarning', 'fallback_warning']))
+  const fb = str(pick(r, ['fallbackReason']))
   if (fb && /清洗|策略|clean|STANDARD/i.test(fb)) return fb
   return ''
 }
@@ -1823,7 +1890,15 @@ export function buildCleanView(input: unknown, library: PipelineCleanLibraryItem
       : undefined
   const strategyName = cfg.strategyName || hit?.name || ''
   const stepSummary = cfg.stepSummary || hit?.stepSummary || ''
-  let fallbackWarning = extractCleanFallbackWarning(src) || extractCleanFallbackWarning(rawClean)
+  const binding = extractCleanBinding(src)
+  let fallbackWarning =
+    cleanBindingWarning(binding) ||
+    warningFromCleanWarnings([
+      ...collectCleanWarnings(src),
+      ...collectCleanWarnings(rawClean),
+    ]) ||
+    extractCleanFallbackWarning(rawClean) ||
+    extractCleanFallbackWarning(src)
   if (!fallbackWarning && cfg.strategy === 'STRATEGY') {
     if (hit && hit.status !== 'ACTIVE') {
       fallbackWarning = `绑定策略「${hit.name}」已${hit.status === 'DISABLED' ? '停用' : '不可用'}，运行时回退 STANDARD 标准清洗`
@@ -1881,14 +1956,37 @@ export function buildRunCleanView(run: unknown, library: PipelineCleanLibraryIte
       excludePatterns: pick(r, ['excludePatterns', 'exclude_patterns']),
     }
   }
+  const binding =
+    [r, rawDecision, base, applied, cleanRaw]
+      .map((item) => extractCleanBinding(item))
+      .find((b) => Object.keys(b).length) ?? {}
+  const effectiveFromBinding = str(
+    pick(binding, ['effectiveStrategy', 'effective_strategy', 'appliedStrategy', 'applied_strategy']),
+  ).toUpperCase()
+  if (cleanRaw === undefined && effectiveFromBinding) {
+    cleanRaw = { strategy: effectiveFromBinding }
+  }
+  const warnings = Array.from(
+    new Set([
+      ...collectCleanWarnings(r),
+      ...collectCleanWarnings(rawDecision),
+      ...collectCleanWarnings(base),
+      ...collectCleanWarnings(applied),
+      ...collectCleanWarnings(cleanRaw),
+    ]),
+  )
   const fallbackReason =
-    extractCleanFallbackWarning(r) ||
-    extractCleanFallbackWarning(applied) ||
-    extractCleanFallbackWarning(base) ||
-    extractCleanFallbackWarning(rawDecision) ||
+    cleanBindingWarning(binding) ||
+    warningFromCleanWarnings(warnings) ||
     extractCleanFallbackWarning(cleanRaw)
   return buildCleanView(
-    { cleanConfig: cleanRaw, fallbackReason, present: cleanRaw !== undefined && cleanRaw !== null },
+    {
+      cleanConfig: cleanRaw,
+      cleanConfigBinding: binding,
+      warnings,
+      fallbackReason,
+      present: cleanRaw !== undefined && cleanRaw !== null,
+    },
     library,
   )
 }

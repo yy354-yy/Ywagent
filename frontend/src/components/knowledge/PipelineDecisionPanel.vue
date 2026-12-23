@@ -21,7 +21,7 @@ const cleanView = computed<PipelineCleanView>(
     props.clean ??
     buildCleanView({
       cleanConfig: d.value.cleanConfig,
-      fallbackReason: d.value.cleanFallbackReason,
+      cleanFallbackReason: d.value.cleanFallbackReason,
     }),
 )
 const sourceText = computed(() => {

@@ -16,6 +16,7 @@ import {
   hydratePipelineForm,
   isRunActive,
   mapPipelineErrorField,
+  modeAdjustmentWarning,
   modeDescription,
   modeLabel,
   modelRouteSelectOptions,
@@ -282,7 +283,8 @@ test('policy: 兼容扁平 default_* 与嵌套 defaults，并保留未知字段'
   assert.equal(finalPayload.policy.bounds.parentSizeMax, 32768)
   assert.equal(finalPayload.policy.bounds.overlapMaxRatio, 0.5)
   assert.equal(finalPayload.policy.bounds.separatorMaxLength, 8)
-  assert.equal(finalPayload.policy.allowedModes, undefined)
+  assert.equal(finalPayload.policy.policySchemaVersion, 2)
+  assert.deepEqual(finalPayload.policy.allowedModes, ['PARENT_CHILD', 'GENERAL'])
 })
 
 test('hydrate: 空模板使用选项默认值；已有模板回填字段与边界百分比', () => {
@@ -853,6 +855,34 @@ test('phase2 options：清洗策略库/内置策略选项与 HEADING/SEMANTIC/QA
   assert.equal(backend.cleanLibrary[0].revision, 3)
   assert.equal(backend.cleanStrategyOptions.find((o) => o.value === 'NONE')?.label, '不清洗（后端）')
   assert.equal(backend.cleanStrategyOptions.find((o) => o.value === 'STRATEGY')?.label, '自定义策略库')
+
+  // v3 options：policy_schema_version=2、clean_config_default 与 clean_strategies 默认模板开箱 5 模式
+  const v3 = normalizePipelineOptions({
+    policy_schema_version: 2,
+    modes: [
+      { value: 'GENERAL', label: '通用分段' },
+      { value: 'PARENT_CHILD', label: '父子分段' },
+      { value: 'HEADING', label: '按标题分段' },
+      { value: 'SEMANTIC', label: '按语义分段' },
+      { value: 'QA', label: '按问答分段' },
+    ],
+    clean_config_default: { strategy: 'STANDARD' },
+    clean_strategies: {
+      builtin: [{ value: 'STANDARD', label: '标准清洗' }],
+      strategies: [
+        { id: 7, strategy_id: 7, name: '合同清洗', step_summary: '基础归一化 → 排除页眉', revision: 3 },
+      ],
+      default: { strategy: 'STANDARD' },
+    },
+  })
+  assert.equal(v3.defaults.cleanStrategy, 'STANDARD')
+  assert.equal(v3.defaults.mode, 'PARENT_CHILD')
+  assert.deepEqual(v3.modes.map((m) => m.value), ['GENERAL', 'PARENT_CHILD', 'HEADING', 'SEMANTIC', 'QA'])
+  assert.equal(v3.cleanLibrary.length, 1)
+  assert.equal(v3.cleanLibrary[0].status, 'ACTIVE')
+  // clean_config_default 也接受字符串形式
+  const v3String = normalizePipelineOptions({ clean_config_default: 'standard' })
+  assert.equal(v3String.defaults.cleanStrategy, 'STANDARD')
 })
 
 test('phase2 clean_config：hydrate/validate/payload/0422 字段映射（内置、CUSTOM、STRATEGY 与禁用回退）', () => {
@@ -910,6 +940,8 @@ test('phase2 clean_config：hydrate/validate/payload/0422 字段映射（内置�
   assert.equal(strategyForm.defaultMode, 'HEADING')
   assert.deepEqual(validatePipelineForm(strategyForm, baseOptions), {})
   const strategyPayload = buildPipelinePayload(strategyForm, baseOptions, policy, 4)
+  // v3：模板读写固定 policy_schema_version=2
+  assert.equal(strategyPayload.policy.policySchemaVersion, 2)
   // 与后端 normalize_pipeline_clean_config 严格对齐：STRATEGY 只携带 strategy + strategyId
   assert.deepEqual(strategyPayload.policy.cleanConfig, { strategy: 'STRATEGY', strategyId: 7 })
   // 选中新 mode 且旧 allowedModes 不含该 mode 时补充，避免后端 allowed_modes 0422
@@ -1019,19 +1051,27 @@ test('phase2 clean_config：hydrate/validate/payload/0422 字段映射（内置�
   assert.equal(buildCleanConfigPayload(customForm, baseOptions, existingClean).strategy, 'CUSTOM')
 })
 
-test('phase2 run/decision：实际 mode 标签、模式回退原因、清洗策略名称/步骤与回退警告', () => {
+test('phase2 v3 run/decision：adjustments 回退原因、semantic_layout 不泄露、清洗绑定与告警', () => {
   const library = normalizeCleanStrategyLibrary([
     { id: 7, name: '合同清洗', step_summary: '基础归一化 → 排除页眉', status: 'ACTIVE', revision: 3 },
     { id: 8, name: '旧策略', step_summary: 'HTML/Markdown 清理', status: 'DISABLED', revision: 1 },
   ])
 
-  // HEADING 无标题 → GENERAL 运行时回退
+  // v3：run SUCCEEDED，仅 decision.adjustments 记录 mode_runtime_fallback；requested_config 不参与判断
   const headingRun = {
     runId: 21,
-    status: 'FALLBACK',
+    status: 'SUCCEEDED',
     decision: {
+      source: 'LLM',
       fallback: false,
-      requested_config: { mode: 'HEADING' },
+      adjustments: [
+        {
+          type: 'mode_runtime_fallback',
+          from_mode: 'HEADING',
+          to_mode: 'GENERAL',
+          reason: 'heading_structure_unavailable',
+        },
+      ],
       applied_config: { mode: 'GENERAL', separator_preset: 'PARAGRAPH', separator: '\n\n', chunk_size: 128, overlap: 0, parent_size: 512 },
       clean_config: { strategy: 'STRATEGY', strategy_id: 7, strategy_name: '合同清洗', step_summary: '基础归一化 → 排除页眉' },
       evidence: { doc_type: 'MD', section_count: 3, raw_output: 'SECRET_RAW', summary: 'SECRET_BODY' },
@@ -1041,98 +1081,178 @@ test('phase2 run/decision：实际 mode 标签、模式回退原因、清洗策�
   assert.equal(headingView.appliedConfig.mode, 'GENERAL')
   assert.equal(headingView.requestedMode, 'HEADING')
   assert.equal(headingView.modeFallback, true)
-  assert.ok(headingView.modeFallbackReason.includes('标题') || headingView.modeFallbackReason.includes('HEADING'))
+  assert.ok(headingView.modeFallbackReason.includes('标题'))
+  assert.ok(headingView.modeFallbackReason.includes('GENERAL'))
+  assert.ok(!headingView.modeFallbackReason.includes('heading_structure_unavailable'))
+  // mode_runtime_fallback 不进入边界收敛调整列表
+  assert.deepEqual(headingView.adjustments, [])
   assert.equal(headingView.cleanConfig.strategy, 'STRATEGY')
   assert.equal(headingView.cleanConfig.strategyId, 7)
   assert.equal(headingView.cleanConfig.strategyName, '合同清洗')
   assert.equal(JSON.stringify(headingView).includes('SECRET'), false)
 
-  // SEMANTIC 失败 / QA 无问答 回退 GENERAL（derived 原因）
-  const semanticView = buildDecisionView({
+  // QA 无问答结构 → GENERAL
+  const qaRun = {
+    runId: 27,
     status: 'SUCCEEDED',
-    decision: { requested_config: { mode: 'SEMANTIC' }, applied_config: { mode: 'GENERAL', chunk_size: 128 } },
-  })
-  assert.equal(semanticView.modeFallback, true)
-  assert.ok(semanticView.modeFallbackReason.includes('语义'))
-  const qaView = buildDecisionView({
-    status: 'SUCCEEDED',
-    decision: { requested_config: { mode: 'QA' }, applied_config: { mode: 'GENERAL', chunk_size: 128 } },
-  })
+    decision: {
+      fallback: false,
+      adjustments: [{ type: 'mode_runtime_fallback', from_mode: 'QA', to_mode: 'GENERAL', reason: 'qa_structure_unavailable' }],
+      applied_config: { mode: 'GENERAL', chunk_size: 128 },
+    },
+  }
+  const qaView = buildDecisionView(qaRun)
   assert.equal(qaView.modeFallback, true)
   assert.ok(qaView.modeFallbackReason.includes('问答'))
+  assert.ok(qaView.modeFallbackReason.includes('GENERAL'))
+  assert.equal(qaView.requestedMode, 'QA')
+
+  // SEMANTIC 成功写 semantic_layout：前端只展示模式，不泄露 raw/布局内容
+  const semanticOk = buildDecisionView({
+    status: 'SUCCEEDED',
+    decision: {
+      source: 'LLM',
+      fallback: false,
+      requested_config: { mode: 'SEMANTIC' },
+      applied_config: { mode: 'SEMANTIC', chunk_size: 128 },
+      semantic_layout: { raw: 'SECRET_LAYOUT', chunks: ['SECRET_RAW'] },
+    },
+  })
+  assert.equal(semanticOk.modeFallback, false)
+  assert.equal(semanticOk.appliedConfig.mode, 'SEMANTIC')
+  assert.equal(JSON.stringify(semanticOk).includes('SECRET'), false)
+
+  // 合同精确 reason 代码逐项映射中文，不暴露原始 code
+  const reasonCases = {
+    heading_structure_unavailable: ['HEADING', '标题'],
+    qa_structure_unavailable: ['QA', '问答'],
+    semantic_model_unavailable: ['SEMANTIC', '模型'],
+    semantic_input_too_short: ['SEMANTIC', '过短'],
+    semantic_input_too_long: ['SEMANTIC', '长度'],
+    semantic_budget_exceeded: ['SEMANTIC', '预算'],
+    semantic_timeout: ['SEMANTIC', '超时'],
+    semantic_no_boundary: ['SEMANTIC', '边界'],
+    semantic_output_too_short: ['SEMANTIC', '过短'],
+    semantic_output_expanded: ['SEMANTIC', '原文'],
+    semantic_invalid_output: ['SEMANTIC', '不合法'],
+    semantic_model_error: ['SEMANTIC', '调用失败'],
+    semantic_layout_missing: ['SEMANTIC', '布局'],
+  }
+  for (const [code, [fromMode, keyword]] of Object.entries(reasonCases)) {
+    const view = buildDecisionView({
+      status: 'SUCCEEDED',
+      decision: {
+        adjustments: [{ type: 'mode_runtime_fallback', from_mode: fromMode, to_mode: 'GENERAL', reason: code }],
+        applied_config: { mode: 'GENERAL', chunk_size: 128 },
+      },
+    })
+    assert.equal(view.modeFallback, true, code)
+    assert.ok(view.modeFallbackReason.includes(keyword), code)
+    assert.ok(view.modeFallbackReason.includes('GENERAL'), code)
+    assert.ok(!view.modeFallbackReason.includes(code), code)
+  }
   assert.ok(defaultModeFallbackReason('HEADING', 'GENERAL').includes('标题'))
   assert.ok(defaultModeFallbackReason('SEMANTIC', 'GENERAL').includes('语义'))
   assert.ok(defaultModeFallbackReason('QA', 'GENERAL').includes('问答'))
-  // 后端 Runtime Fallback 投影形态：requested_config 被清空，但保留 runtime_fallback_* 与 requested_mode
-  const runtimeHeading = buildDecisionView({
-    status: 'FALLBACK',
-    decision: {
-      source: 'FALLBACK',
-      fallback: true,
-      fallback_reason: 'runtime_fallback:no_headings_detected',
-      applied_config: { mode: 'GENERAL', chunk_size: 128, separator_preset: 'PARAGRAPH', separator: '\n\n', overlap: 0, parent_size: 512 },
-      requested_config: null,
-      requested_mode: null,
-      runtime_fallback: true,
-      runtime_fallback_reason: 'no_headings_detected',
-      runtime_fallback_from_mode: 'HEADING',
-      clean_config: { strategy: 'STRATEGY', strategy_id: 7, strategy_name: '合同清洗', steps: [{ type: 'NORMALIZE' }] },
-    },
-  })
-  assert.equal(runtimeHeading.modeFallback, true)
-  assert.equal(runtimeHeading.requestedMode, 'HEADING')
-  assert.equal(runtimeHeading.appliedConfig.mode, 'GENERAL')
-  assert.ok(runtimeHeading.modeFallbackReason.includes('标题'))
-  assert.ok(runtimeHeading.modeFallbackReason.includes('GENERAL'))
-  assert.equal(runtimeHeading.cleanConfig.strategyId, 7)
-  assert.equal(runtimeHeading.cleanConfig.strategyName, '合同清洗')
-  const runtimeSemantic = buildDecisionView({
-    status: 'FALLBACK',
-    decision: {
-      fallback: true,
-      applied_config: { mode: 'GENERAL' },
-      runtime_fallback: true,
-      runtime_fallback_reason: 'semantic_unavailable',
-      runtime_fallback_from_mode: 'SEMANTIC',
-    },
-  })
-  assert.ok(runtimeSemantic.modeFallbackReason.includes('语义'))
-  assert.ok(runtimeSemantic.modeFallbackReason.includes('不可用'))
-  const runtimeQa = buildDecisionView({
-    status: 'FALLBACK',
-    decision: {
-      fallback: true,
-      applied_config: { mode: 'GENERAL' },
-      runtime_fallback: true,
-      runtime_fallback_reason: 'no_qa_pairs_detected',
-      runtime_fallback_from_mode: 'QA',
-    },
-  })
-  assert.ok(runtimeQa.modeFallbackReason.includes('问答'))
-  // 后端同时给出 mode_fallback_reason=原始代码时转为中文原因
-  const codeReasonView = buildDecisionView({
-    status: 'FALLBACK',
-    decision: {
-      source: 'FALLBACK',
-      fallback: true,
-      applied_config: { mode: 'GENERAL' },
-      requested_mode: 'SEMANTIC',
-      mode_fallback: true,
-      mode_fallback_reason: 'semantic_budget_exceeded',
-      runtime_fallback: true,
-      runtime_fallback_reason: 'semantic_budget_exceeded',
-      runtime_fallback_from_mode: 'SEMANTIC',
-    },
-  })
-  assert.equal(codeReasonView.modeFallback, true)
-  assert.ok(codeReasonView.modeFallbackReason.includes('语义'))
-  assert.ok(codeReasonView.modeFallbackReason.includes('预算'))
-  assert.ok(!codeReasonView.modeFallbackReason.includes('semantic_budget_exceeded'))
 
-  // 清洗回退审计 meta（clean_config_fallback）映射为可读告警
-  const metaFallbackView = buildRunCleanView(
+  // 非回退：HEADING 实际生效
+  const headingOk = buildDecisionView({
+    status: 'SUCCEEDED',
+    decision: { requested_config: { mode: 'HEADING' }, applied_config: { mode: 'HEADING', chunk_size: 128 } },
+  })
+  assert.equal(headingOk.modeFallback, false)
+  assert.equal(headingOk.appliedConfig.mode, 'HEADING')
+  assert.equal(modeLabel(headingOk.appliedConfig.mode), '按标题')
+
+  // 手工上传路径：parse_meta_json.chunk_adjustment（无 decision）
+  const manualAdjustment = {
+    chunk_adjustment: { type: 'mode_runtime_fallback', from_mode: 'QA', to_mode: 'GENERAL', reason: 'qa_structure_unavailable' },
+    applied_config: { mode: 'GENERAL', chunk_size: 128 },
+  }
+  assert.ok(modeAdjustmentWarning(manualAdjustment).includes('问答'))
+  assert.ok(modeAdjustmentWarning(manualAdjustment).includes('GENERAL'))
+  const manualView = buildDecisionView({ status: 'SUCCEEDED', ...manualAdjustment })
+  assert.equal(manualView.modeFallback, true)
+  assert.ok(manualView.modeFallbackReason.includes('问答'))
+
+  // v3 清洗回退审计：parse_meta_json.clean_config_binding（非旧 clean_config_fallback）
+  const bindingFallbackView = buildRunCleanView(
     {
       runId: 26,
+      status: 'SUCCEEDED',
+      clean_config: { strategy: 'STANDARD' },
+      clean_config_binding: {
+        source: 'PIPELINE',
+        pipeline_id: 3,
+        requested_strategy: 'STRATEGY',
+        strategy_id: 8,
+        effective_strategy: 'STANDARD',
+        fallback: true,
+        reason: 'strategy_disabled',
+        resolved_at: '2026-12-24T02:00:00+08:00',
+      },
+    },
+    library,
+  )
+  assert.equal(bindingFallbackView.isFallback, true)
+  assert.ok(bindingFallbackView.fallbackWarning.includes('停用'))
+  assert.ok(bindingFallbackView.fallbackWarning.includes('STANDARD'))
+  assert.ok(bindingFallbackView.fallbackWarning.includes('8'))
+  assert.equal(bindingFallbackView.strategy, 'STANDARD')
+
+  // clean-config 响应直接携带 cleanConfigBinding 亦可展示
+  const responseBindingView = buildCleanView(
+    {
+      docVersionId: 11,
+      status: 'READY',
+      cleanConfig: { strategy: 'STANDARD' },
+      cleanConfigBinding: {
+        source: 'PIPELINE',
+        pipeline_id: 3,
+        requested_strategy: 'STRATEGY',
+        strategy_id: 8,
+        effective_strategy: 'STANDARD',
+        fallback: true,
+        reason: 'strategy_missing',
+      },
+    },
+    library,
+  )
+  assert.equal(responseBindingView.isFallback, true)
+  assert.ok(responseBindingView.fallbackWarning.includes('缺失'))
+  assert.ok(responseBindingView.fallbackWarning.includes('STANDARD'))
+
+  // clean_result.warnings 中的回退告警
+  const warningsView = buildCleanView(
+    { strategy: 'STANDARD', warnings: ['绑定策略已停用，已回退 STANDARD 标准清洗'] },
+    library,
+  )
+  assert.equal(warningsView.isFallback, true)
+  assert.ok(warningsView.fallbackWarning.includes('STANDARD'))
+
+  // 非回退绑定：fallback=false 且策略一致，不产生告警
+  const bindingOkView = buildRunCleanView(
+    {
+      runId: 28,
+      status: 'SUCCEEDED',
+      clean_config: { strategy: 'STRATEGY', strategy_id: 7, strategy_name: '合同清洗' },
+      clean_config_binding: {
+        requested_strategy: 'STRATEGY',
+        strategy_id: 7,
+        effective_strategy: 'STRATEGY',
+        fallback: false,
+        reason: null,
+      },
+    },
+    library,
+  )
+  assert.equal(bindingOkView.isFallback, false)
+  assert.equal(bindingOkView.fallbackWarning, '')
+
+  // 旧字段 clean_config_fallback 不再作为回退依据（v3 只认 clean_config_binding/warnings）
+  const legacyMetaView = buildRunCleanView(
+    {
+      runId: 29,
       status: 'SUCCEEDED',
       clean_config: { strategy: 'STANDARD' },
       clean_config_fallback: {
@@ -1144,18 +1264,7 @@ test('phase2 run/decision：实际 mode 标签、模式回退原因、清洗策�
     },
     library,
   )
-  assert.equal(metaFallbackView.isFallback, true)
-  assert.ok(metaFallbackView.fallbackWarning.includes('停用'))
-  assert.ok(metaFallbackView.fallbackWarning.includes('STANDARD'))
-
-  // 非回退：HEADING 实际生效
-  const headingOk = buildDecisionView({
-    status: 'SUCCEEDED',
-    decision: { requested_config: { mode: 'HEADING' }, applied_config: { mode: 'HEADING', chunk_size: 128 } },
-  })
-  assert.equal(headingOk.modeFallback, false)
-  assert.equal(headingOk.appliedConfig.mode, 'HEADING')
-  assert.equal(modeLabel(headingOk.appliedConfig.mode), '按标题')
+  assert.equal(legacyMetaView.isFallback, false)
 
   // 运行实际清洗策略：策略库名称 + 步骤摘要
   const cleanView = buildRunCleanView(headingRun, library)
@@ -1167,7 +1276,7 @@ test('phase2 run/decision：实际 mode 标签、模式回退原因、清洗策�
   assert.ok(cleanView.displayText.includes('基础归一化 → 排除页眉'))
   assert.equal(cleanView.isFallback, false)
 
-  // 绑定策略已禁用 → 回退警告（即使后端未给出显式告警）
+  // 模板/运行仅有策略库绑定且库中已停用 → 前端库状态推导告警
   const disabledRun = {
     runId: 22,
     status: 'SUCCEEDED',
@@ -1177,18 +1286,6 @@ test('phase2 run/decision：实际 mode 标签、模式回退原因、清洗策�
   assert.equal(disabledView.isFallback, true)
   assert.ok(disabledView.fallbackWarning.includes('停用'))
   assert.ok(disabledView.fallbackWarning.includes('STANDARD'))
-
-  // 后端显式回退告警（canonical snake）
-  const fallbackRun = {
-    runId: 23,
-    status: 'FALLBACK',
-    clean_fallback_reason: '绑定策略已停用，运行回退 STANDARD 标准清洗',
-    clean_config: { strategy: 'STANDARD' },
-  }
-  const fallbackView = buildRunCleanView(fallbackRun, library)
-  assert.equal(fallbackView.isFallback, true)
-  assert.ok(fallbackView.fallbackWarning.includes('STANDARD'))
-  assert.equal(fallbackView.strategy, 'STANDARD')
 
   // CUSTOM 展示规则数量；无清洗记录按默认口径并标记 present=false
   const customView = buildRunCleanView(
@@ -1323,4 +1420,19 @@ test('静态检查：入口路由/导航/权限、上传 pipeline_id、2 秒轮�
   assert.ok(knowledgeView.includes('fetchDocumentCleanConfig'))
   assert.ok(knowledgeView.includes('cleanResultView'))
   assert.ok(knowledgeView.includes('chunkModeLabel'))
+  // v3 契约静态守卫：旧回退字段不再使用；读取 clean_config_binding / clean_result.warnings / adjustments / chunk_adjustment
+  assert.ok(!util.includes('clean_config_fallback'))
+  assert.ok(!util.includes('runtime_fallback_reason'))
+  assert.ok(!util.includes('mode_fallback_reason'))
+  assert.ok(!util.includes('no_headings_detected'))
+  assert.ok(util.includes('clean_config_binding'))
+  assert.ok(util.includes('policySchemaVersion = 2'))
+  assert.ok(util.includes('semantic_layout_missing'))
+  assert.ok(util.includes('export function modeAdjustmentWarning'))
+  assert.ok(util.includes('extractModeRuntimeFallback'))
+  assert.ok(runDrawer.includes('fetchDocumentCleanResult'))
+  assert.ok(runDrawer.includes('chunkAdjustmentText'))
+  assert.ok(knowledgeView.includes('chunkAdjustmentText'))
+  assert.ok(knowledgeView.includes('cleanConfigBinding'))
+  assert.ok(view.includes('runModeFallbackText'))
 })

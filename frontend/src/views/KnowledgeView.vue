@@ -73,7 +73,11 @@ import type {
   KnowledgeSetPolicyFieldDto,
   VectorIndexStatusDto,
 } from '@/api/types'
-import { buildCleanView, normalizeCleanStrategyLibrary } from '@/utils/knowledgePipeline'
+import {
+  buildCleanView,
+  modeAdjustmentWarning,
+  normalizeCleanStrategyLibrary,
+} from '@/utils/knowledgePipeline'
 
 import { useActionConfirm } from '@/composables/useActionConfirm'
 
@@ -958,17 +962,35 @@ const cleanResultView = computed(() => {
   const cfg = cfgRaw
     ? { ...cfgRaw, stepSummary: cfgRaw.stepSummary || detail?.stepSummary || result.stepSummary || '' }
     : { strategy: result.strategy, strategyId: result.strategyId, stepSummary: result.stepSummary }
-  const fallbackMeta =
-    (detail as { cleanConfigFallback?: Record<string, unknown> } | null)?.cleanConfigFallback ??
-    (result as { cleanConfigFallback?: Record<string, unknown> }).cleanConfigFallback
+  const binding =
+    detail?.cleanConfigBinding ??
+    detail?.clean_config_binding ??
+    result.cleanConfigBinding ??
+    result.clean_config_binding ??
+    null
+  const warnings = Array.from(
+    new Set([
+      ...(result.warnings ?? []),
+      ...((detail?.warnings as string[] | undefined) ?? []),
+    ]),
+  )
   return buildCleanView(
     {
       cleanConfig: cfg,
-      ...(fallbackMeta ? { cleanConfigFallback: fallbackMeta } : {}),
+      cleanConfigBinding: binding,
+      warnings,
     },
     normalizeCleanStrategyLibrary(cleanLibrary.value),
   )
 })
+
+const cleanResultWarnings = computed(() => {
+  const list = cleanResult.value?.warnings ?? []
+  const fallback = cleanResultView.value?.fallbackWarning?.trim() ?? ''
+  return fallback ? list.filter((w) => String(w).trim() !== fallback) : list
+})
+
+const chunkAdjustmentText = computed(() => modeAdjustmentWarning(chunkDetail.value))
 
 const CHUNK_MODE_NAMES: Record<string, string> = {
   GENERAL: '通用分段',
@@ -2003,8 +2025,8 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
           <p v-if="cleanResult.truncated" class="hint">
             正文超过快照上限（约 120 万字），此处只展示前部；检索仍使用完整分段。
           </p>
-          <p v-if="cleanResult.warnings.length" class="clean-warn">
-            清洗告警：{{ cleanResult.warnings.join('；') }}
+          <p v-if="cleanResultWarnings.length" class="clean-warn">
+            清洗告警：{{ cleanResultWarnings.join('；') }}
           </p>
 
           <section v-if="cleanResult.stepTrace?.length" class="clean-trace">
@@ -2056,6 +2078,9 @@ async function downloadAttachment(docVersionId: number, title?: string): Promise
               · 每段 ≤ {{ chunkDetail.chunkConfig.chunkSize }} 字
             </dd>
           </dl>
+          <p v-if="chunkAdjustmentText" class="clean-warn" role="status">
+            分段模式回退：{{ chunkAdjustmentText }}
+          </p>
 
           <section class="chunk-section">
             <header class="chunk-head">

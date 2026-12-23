@@ -618,6 +618,10 @@ export interface DocumentCleanConfigDto {
     [key: string]: unknown
   } | null
   stepSummary?: string | null
+  /** v3 清洗策略绑定/回退审计（parse_meta_json.clean_config_binding） */
+  cleanConfigBinding?: Record<string, unknown> | null
+  clean_config_binding?: Record<string, unknown> | null
+  warnings?: string[] | null
   [key: string]: unknown
 }
 

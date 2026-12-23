@@ -236,6 +236,11 @@ function runModeText(runInput: unknown): string {
   return mode ? `${modeLabel(mode)}（${mode}）` : ''
 }
 
+function runModeFallbackText(runInput: unknown): string {
+  const d = buildDecisionView(runInput)
+  return d.modeFallback ? d.modeFallbackReason || '分段模式运行期回退' : ''
+}
+
 function runCleanViewOf(runInput: unknown) {
   return buildRunCleanView(runInput, options.value.cleanLibrary)
 }
@@ -889,6 +894,9 @@ function gotoKnowledge(): void {
             <StatusTag :tone="runStatusTone(row)" :text="runStatusText(row)" />
             <StatusTag v-if="runFallback(row) && runStatusUpper(row) !== 'FALLBACK'" tone="warning" text="已回退" />
             <span v-if="runModeText(row)" class="row-meta">实际分段：{{ runModeText(row) }}</span>
+            <span v-if="runModeFallbackText(row)" class="warn-line" role="status">
+              分段模式回退：{{ runModeFallbackText(row) }}
+            </span>
             <span v-if="runCleanViewOf(row).present" class="row-meta">清洗：{{ runCleanViewOf(row).displayText }}</span>
             <span v-if="runCleanViewOf(row).fallbackWarning" class="warn-line">
               {{ runCleanViewOf(row).fallbackWarning }}

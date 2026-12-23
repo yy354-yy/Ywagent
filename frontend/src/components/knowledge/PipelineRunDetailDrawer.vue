@@ -11,21 +11,19 @@ import {
   fetchDocumentChunkConfig,
   fetchDocumentChunkGroups,
   fetchDocumentCleanConfig,
-  fetchKnowledgePipeline,
+  fetchDocumentCleanResult,
 } from '@/api/endpoints'
 import type { ChunkConfigDetailDto, KnowledgeChunkGroupPageDto } from '@/api/types'
 import type { DocumentCleanConfigDto } from '@/api/endpoints'
 import {
+  buildCleanView,
   buildDecisionView,
   buildRunCleanView,
-  extractPipelinePolicy,
   formatDuration,
   formatTime,
   isRunActive,
+  modeAdjustmentWarning,
   modeLabel,
-  normalizeCleanConfig,
-  normalizePipelinePolicy,
-  normalizePipelineOptions,
   pipelineStageItems,
   runDocumentTitle,
   runIdOf,
@@ -66,72 +64,87 @@ const documentId = computed(() => {
   const n = Number(run.value.documentId ?? run.value.document_id ?? 0)
   return Number.isFinite(n) && n > 0 ? n : 0
 })
-const pipelineId = computed(() => {
-  const n = Number(run.value.pipelineId ?? run.value.pipeline_id ?? 0)
-  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
-})
 const rid = computed(() => runIdOf(run.value))
 const status = computed(() => String(run.value.status ?? '').toUpperCase())
 const active = computed(() => isRunActive(run.value))
 const stages = computed<PipelineStageItem[]>(() => pipelineStageItems(run.value))
 const decision = computed(() => buildDecisionView(run.value))
 const fetchedClean = ref<DocumentCleanConfigDto | null>(null)
-const fetchedCleanFallback = ref('')
 const cleanLoading = ref(false)
 let cleanReqVersion = 0
 const runCleanView = computed(() => buildRunCleanView(run.value, props.cleanLibrary ?? []))
 const cleanView = computed(() => {
   const fetched = fetchedClean.value
-  const cfg = fetched?.cleanConfig
-  if (!fetched || !cfg) return runCleanView.value
-  const baseCfg = {
-    ...cfg,
-    stepSummary: cfg.stepSummary || fetched.stepSummary || '',
-  }
-  return buildRunCleanView(
+  if (!fetched) return runCleanView.value
+  const cfgRaw = fetched.cleanConfig
+  const binding = fetched.cleanConfigBinding ?? fetched.clean_config_binding ?? null
+  const bindingEffective = String(
+    binding?.effectiveStrategy ?? binding?.effective_strategy ?? '',
+  ).toUpperCase()
+  const cfg = cfgRaw
+    ? { ...cfgRaw, stepSummary: cfgRaw.stepSummary || fetched.stepSummary || '' }
+    : runCleanView.value.present
+      ? {
+          strategy: runCleanView.value.strategy,
+          strategyId: runCleanView.value.strategyId,
+          strategyName: runCleanView.value.strategyName,
+          stepSummary: runCleanView.value.stepSummary,
+        }
+      : bindingEffective
+        ? { strategy: bindingEffective }
+        : undefined
+  return buildCleanView(
     {
-      cleanConfig: baseCfg,
-      cleanFallbackReason: fetchedCleanFallback.value || runCleanView.value.fallbackWarning || '',
+      cleanConfig: cfg,
+      cleanConfigBinding: fetched.cleanConfigBinding ?? fetched.clean_config_binding ?? null,
+      warnings: fetched.warnings ?? [],
+      present: Boolean(cfg),
     },
     props.cleanLibrary ?? [],
   )
 })
+const chunkAdjustmentText = computed(
+  () => modeAdjustmentWarning(chunkConfig.value) || modeAdjustmentWarning(chunkConfig.value?.chunkConfig),
+)
 
 async function loadRunClean(): Promise<void> {
   const version = ++cleanReqVersion
   fetchedClean.value = null
-  fetchedCleanFallback.value = ''
   if (!docVersionId.value) return
   cleanLoading.value = true
   try {
-    const [cleanRes, tplRes] = await Promise.allSettled([
+    // v3：绑定回退读版本 clean-config 的 clean_config_binding；同时合并 clean-result.warnings
+    const [cfgRes, resultRes] = await Promise.allSettled([
       fetchDocumentCleanConfig(docVersionId.value),
-      pipelineId.value ? fetchKnowledgePipeline(pipelineId.value) : Promise.reject(new Error('no pipeline')),
+      fetchDocumentCleanResult(docVersionId.value),
     ])
     if (version !== cleanReqVersion) return
-    let cleanData: DocumentCleanConfigDto | null = null
-    if (cleanRes.status === 'fulfilled' && cleanRes.value?.cleanConfig) {
-      cleanData = cleanRes.value
-      fetchedClean.value = cleanData
-      const actual = normalizeCleanConfig(cleanData.cleanConfig)
-      if (tplRes.status === 'fulfilled') {
-        try {
-          const policy = normalizePipelinePolicy(
-            extractPipelinePolicy(tplRes.value),
-            normalizePipelineOptions({}),
-          )
-          const binding = policy.cleanConfig
-          if (
-            binding.strategy === 'STRATEGY' &&
-            (actual.strategy !== 'STRATEGY' || (binding.strategyId && actual.strategyId !== binding.strategyId))
-          ) {
-            const hit = (props.cleanLibrary ?? []).find((s) => s.id === binding.strategyId)
-            const name = hit?.name || binding.strategyName || (binding.strategyId ? `策略 #${binding.strategyId}` : '')
-            fetchedCleanFallback.value = `模板绑定策略${name ? `「${name}」` : ''}已停用或不可用，运行时回退 STANDARD 标准清洗`
+    const cfg = cfgRes.status === 'fulfilled' ? cfgRes.value : null
+    const result = resultRes.status === 'fulfilled' ? resultRes.value : null
+    const cfgRaw = cfg?.cleanConfig
+    const cleanConfig = cfgRaw
+      ? { ...cfgRaw, stepSummary: cfgRaw.stepSummary || cfg?.stepSummary || result?.stepSummary || '' }
+      : result
+        ? {
+            strategy: result.strategy,
+            strategyId: result.strategyId,
+            stepSummary: result.stepSummary,
           }
-        } catch {
-          /* 模板绑定读取失败时仅展示版本实际清洗配置 */
-        }
+        : null
+    const binding = cfg?.cleanConfigBinding ?? cfg?.clean_config_binding ?? result?.cleanConfigBinding ?? result?.clean_config_binding ?? null
+    const warnings = Array.from(
+      new Set([
+        ...(cfg?.warnings ?? []),
+        ...(result?.warnings ?? []),
+      ]),
+    )
+    if (cleanConfig || binding || warnings.length) {
+      fetchedClean.value = {
+        docVersionId: docVersionId.value,
+        status: cfg?.status ?? result?.status ?? null,
+        cleanConfig,
+        cleanConfigBinding: binding,
+        warnings,
       }
     }
   } catch {
@@ -348,6 +361,10 @@ watch(
           </dl>
           <p style="margin: 6px 0 0; font-size: 11.5px; color: var(--txt-3); line-height: 1.55">
             已知限制：父段参数当前仅校验/记录，切分仍按章节，不按 parent_size 截断。
+          </p>
+          <p v-if="chunkAdjustmentText" class="clean-warn" role="status">
+            <strong>分段模式回退</strong>
+            <span>{{ chunkAdjustmentText }}</span>
           </p>
           <div class="chunk-search">
             <input

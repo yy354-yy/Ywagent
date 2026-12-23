@@ -893,6 +893,33 @@ export interface ChunkOptionsDto {
   }
 }
 
+export interface PipelineModeRuntimeFallbackDto {
+  type?: 'mode_runtime_fallback' | 'chunk_adjustment' | string
+  fromMode?: string | null
+  from_mode?: string | null
+  toMode?: string | null
+  to_mode?: string | null
+  reason?: string | null
+  [key: string]: unknown
+}
+
+export interface PipelineCleanConfigBindingDto {
+  source?: string | null
+  pipelineId?: number | null
+  pipeline_id?: number | null
+  requestedStrategy?: string | null
+  requested_strategy?: string | null
+  strategyId?: number | null
+  strategy_id?: number | null
+  effectiveStrategy?: string | null
+  effective_strategy?: string | null
+  fallback?: boolean
+  reason?: string | null
+  resolvedAt?: string | null
+  resolved_at?: string | null
+  [key: string]: unknown
+}
+
 export interface ChunkConfigDetailDto {
   docVersionId: number
   status: string
@@ -900,6 +927,9 @@ export interface ChunkConfigDetailDto {
   chunkTotal: number
   parentChunks: number
   childChunks: number
+  /** v3 手工上传路径运行时模式回退记录（parse_meta_json.chunk_adjustment） */
+  chunkAdjustment?: PipelineModeRuntimeFallbackDto | null
+  chunk_adjustment?: PipelineModeRuntimeFallbackDto | null
 }
 
 /** 清洗结果回看（GET /knowledge/documents/{id}/clean-result） */
@@ -925,6 +955,9 @@ export interface CleanResultDto {
   cleanChars: number
   sectionCount: number
   warnings: string[]
+  /** v3 清洗策略绑定/回退审计（parse_meta_json.clean_config_binding），可能仅在 clean-result 或 clean-config 返回 */
+  cleanConfigBinding?: PipelineCleanConfigBindingDto | null
+  clean_config_binding?: PipelineCleanConfigBindingDto | null
   /** 正文超过快照上限被截断（检索仍使用完整分段） */
   truncated: boolean
   savedAt: string | null
@@ -1473,6 +1506,9 @@ export interface PipelineCleanStrategyOptionDto {
 }
 
 export interface PipelinePolicyDto {
+  /** v3 策略结构版本，模板读写固定为 2 */
+  policySchemaVersion?: number | null
+  policy_schema_version?: number | null
   defaultMode: string
   defaultSeparatorPreset: string
   defaultSeparator: string
@@ -1543,6 +1579,11 @@ export interface PipelineOptionsDto {
   cleanStrategyOptions?: PipelineCleanStrategyOptionDto[] | null
   defaultCleanStrategy?: string | null
   cleanConfig?: PipelineCleanConfigDto | null
+  /** v3 options 默认清洗配置（clean_config_default） */
+  cleanConfigDefault?: PipelineCleanConfigDto | string | null
+  clean_config_default?: PipelineCleanConfigDto | string | null
+  policySchemaVersion?: number | null
+  policy_schema_version?: number | null
   clean?: Record<string, unknown> | null
   [key: string]: unknown
 }
@@ -1571,11 +1612,6 @@ export interface PipelineDecisionDto {
   mode?: string
   requestedMode?: string | null
   requestedConfig?: Record<string, unknown> | null
-  modeFallback?: boolean
-  modeFallbackReason?: string | null
-  runtimeFallback?: boolean
-  runtimeFallbackReason?: string | null
-  runtimeFallbackFromMode?: string | null
   separatorPreset?: string
   separator?: string
   chunkSize?: number
@@ -1583,7 +1619,8 @@ export interface PipelineDecisionDto {
   parentSize?: number
   reason?: string | null
   confidence?: number | null
-  adjustments?: string[] | null
+  /** v3 调整记录：含 {type:'mode_runtime_fallback',from_mode,to_mode,reason} */
+  adjustments?: (string | PipelineModeRuntimeFallbackDto)[] | null
   tokens?: number | null
   promptTokens?: number | null
   completionTokens?: number | null
@@ -1610,10 +1647,10 @@ export interface PipelineRunDto {
   decision?: PipelineDecisionDto | Record<string, unknown> | null
   decisionJson?: PipelineDecisionDto | Record<string, unknown> | string | null
   cleanConfig?: PipelineCleanConfigDto | null
-  cleanConfigFallback?: Record<string, unknown> | null
-  cleanFallbackReason?: string | null
-  modeFallbackReason?: string | null
-  fallbackReason?: string | null
+  cleanConfigBinding?: PipelineCleanConfigBindingDto | null
+  chunkAdjustment?: PipelineModeRuntimeFallbackDto | null
+  chunk_adjustment?: PipelineModeRuntimeFallbackDto | null
+  policySchemaVersion?: number | null
   errorCode?: string | null
   errorSummary?: string | null
   startedAt?: string | null
