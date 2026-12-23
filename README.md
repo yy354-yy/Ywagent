@@ -24,7 +24,7 @@
 - **前端**：Node.js 22（CI 使用 Node 22）或更高版本；`frontend/tests` 的 `node --test` 用例要求 Node 22.15+（本机为 v24.16.0）；包管理使用 pnpm。
 - **依赖安装**：后端 `pip install -e ".[dev]"`；前端 `cd frontend && pnpm install`。
 - **数据库**：金仓 KingbaseES（兼容 PostgreSQL 协议；迁移位于 `backend/core/migrations/versions/`，当前迁移链 head 为 `m4_0032_free_query_global_policy`）。主库与 Redis 为生产必需组件：未配置 `OPS_DB_DSN` / `OPS_REDIS_URL` 时按 `degraded` 启动；已配置但连接失败时启动抛 `FatalBootstrapError` 并非零退出。
-- **自主查询全局开关**：智能体自主查询默认开启（全局策略 `assistant_global_config.config_key='free_query'`，默认 `max_rows=200`、`timeout_s=10`，上限 500/30）；旧数据源 `params_json.free_query.enabled` 运行期忽略，旧 `blocked_tables` 与全局取并集、旧行数/超时仅取较小值。当前业务库仍为 `m4_0031_builtin_roles`，`m4_0032` 迁移脚本已创建但**尚未执行**，需先完成备份并经架构师/审计只读确认、负责人批准后再执行。
+- **自主查询全局开关**：智能体自主查询默认开启（全局策略 `assistant_global_config.config_key='free_query'`，默认 `max_rows=200`、`timeout_s=10`，上限 500/30）；旧数据源 `params_json.free_query.enabled` 运行期忽略，旧 `blocked_tables` 与全局取并集、旧行数/超时仅取较小值。当前业务库已于 2026-12-23 按负责人批准并完成备份后执行 `m4_0032`（`alembic_version=m4_0032_free_query_global_policy`），后续升级仍须先备份+审批。
 - **外部组件**：Redis、MinIO、Neo4j、Milvus、LLM/Embedding/Rerank 模型路由按 `.env` 与页面配置接入；MinIO/Milvus/Neo4j/LLM 不可用时平台可启动并在 `/healthz` 标记 `degraded`，相关能力降级（如向量通道 `vector:milvus_unavailable`、关键词通道回落 `chunk_term`，精确通道不受影响）。
 
 ## 配置说明
@@ -83,6 +83,6 @@ pnpm run build
 
 - 本机仅有 Python 3.14.6，Python 3.11 下的测试未在本地实测（CI 使用 3.11-slim）；本机无可用本地金仓测试库，DB 集成用例需在隔离测试库上验证。
 - 本机无 bash/WSL 发行版，`deploy/install.sh` 的 `bash -n` 未在本地执行。
-- 当前库 `alembic_version` 已为 `m4_0031_builtin_roles`，无需且禁止重放/upgrade/stamp；当前角色/授权为管理员后续扩展状态。
-- `m4_0032_free_query_global_policy` 脚本已创建但**尚未执行**（未写远程库、未 upgrade/stamp）；须先按备份方案备份并由架构师/审计只读确认迁移与回滚脚本、负责人批准后，再执行备份→迁移→只读核验→重启端到端验证。
+- 当前库 `alembic_version` 已为 `m4_0032_free_query_global_policy`（2026-12-23 经负责人批准并完成备份后升级）；`m4_0031_builtin_roles` 不再重放/upgrade/stamp；后续任何升级须先备份+审批。
+- `m4_0032_free_query_global_policy` 已于 2026-12-23 执行并核验：备份文件 `D:\Backup\yw_agent\m4_0031_pre_m4_0032_20261223_213656.dump`（3,462,923 字节，SHA-256 `1c919971c1e8341f4f738ef116d55d6cc3b4f6fa1ec1975e402d896d4035ceb5`；Python psycopg2 等价 public 业务 schema 逻辑备份，已做结构解析、对象计数、逐表行数与 SHA-256 校验），随后 `alembic upgrade head` + 只读核验新表/种子行/既有表数据不变，并完成重启与全局开关 E2E；未做隔离恢复演练（本机无 Kingbase 客户端工具且未批准临时恢复库）。
 - 发布范围、密钥治理与外部依赖降级记录见 [docs/5.0-release-notes.md](docs/5.0-release-notes.md)。

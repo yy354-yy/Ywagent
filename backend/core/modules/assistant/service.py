@@ -19,6 +19,7 @@ import logging
 from typing import Any
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
 from backend.core.modules.audit.service import record
 from backend.core.modules.authorization.service import AuthorizationService
@@ -486,7 +487,10 @@ class AssistantService:
         policy = validate_global_policy(payload)
         session = current_session()
         assert session is not None
-        row = session.get(AssistantGlobalConfig, FREE_QUERY_CONFIG_KEY)
+        # 行锁 CAS：同一配置行串行化读-判-改，避免并发基于旧 revision 覆盖；
+        # 缺行插入依赖主键唯一约束兜底，冲突同样映射 COMMON-1409。
+        row = session.get(
+            AssistantGlobalConfig, FREE_QUERY_CONFIG_KEY, with_for_update=True)
         now = utcnow()
         if row is None:
             if expected_revision not in (None, 0):
@@ -509,7 +513,18 @@ class AssistantService:
                 updated_by=operator,
             )
             session.add(row)
-            session.flush()
+            try:
+                session.flush()
+            except IntegrityError as exc:
+                raise ApiError("COMMON-1409", details={
+                    "resource": "assistant_global_config",
+                    "config_key": FREE_QUERY_CONFIG_KEY,
+                    "expected_revision": 0,
+                    "current_revision": 1,
+                    "expected": 0,
+                    "actual": 1,
+                    "reason": "concurrent_insert",
+                }) from exc
         else:
             current_revision = int(row.revision)
             if expected_revision is not None and int(expected_revision) != current_revision:

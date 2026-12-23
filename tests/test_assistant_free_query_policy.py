@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from backend.core.modules.assistant import service as assistant_service_mod
 from backend.core.modules.assistant.models import AssistantGlobalConfig
@@ -65,14 +66,18 @@ def _global_on(**overrides):
 
 
 class _FakeSession:
-    """最小事务 session：支持 AssistantService 的 get/add/flush。"""
+    """最小事务 session：支持 AssistantService 的 get/add/flush 与并发插入冲突。"""
 
-    def __init__(self):
+    def __init__(self, *, fail_row_flush: bool = False):
         self.row = None
         self.added: list[object] = []
         self.flushes = 0
+        self.get_calls: list[tuple[object, bool]] = []
+        self.fail_row_flush = fail_row_flush
+        self._row_flush_failed = False
 
-    def get(self, model, key):  # noqa: ANN001, ANN201
+    def get(self, model, key, with_for_update=False):  # noqa: ANN001, ANN201
+        self.get_calls.append((key, with_for_update))
         return self.row if key == FREE_QUERY_CONFIG_KEY else None
 
     def add(self, obj):  # noqa: ANN001
@@ -80,6 +85,16 @@ class _FakeSession:
 
     def flush(self):
         self.flushes += 1
+        if (
+            self.fail_row_flush
+            and not self._row_flush_failed
+            and any(isinstance(o, AssistantGlobalConfig) for o in self.added)
+        ):
+            self._row_flush_failed = True
+            raise IntegrityError(
+                "INSERT INTO assistant_global_config ...", {},
+                Exception("duplicate key value violates unique constraint"),
+            )
 
 
 class _FakeScalars:
@@ -288,6 +303,8 @@ def test_update_missing_row_cas_then_create_and_audit(monkeypatch):
 
     result = svc.update_free_query_policy(_valid_payload(), operator=OPERATOR,
                                           expected_revision=0)
+    assert len(session.get_calls) == 2
+    assert all(call == (FREE_QUERY_CONFIG_KEY, True) for call in session.get_calls)
     assert result["revision"] == 1 and result["updated_by"] == OPERATOR
     assert result["updated_at"] is not None
     rows = [obj for obj in session.added if isinstance(obj, AssistantGlobalConfig)]
@@ -319,6 +336,7 @@ def test_update_existing_row_cas_conflict_and_success_audit(monkeypatch):
     assert exc.value.code == "COMMON-1409"
     assert exc.value.details["expected"] == 2 and exc.value.details["actual"] == 3
     assert session.row.revision == 3 and session.added == []
+    assert session.get_calls == [(FREE_QUERY_CONFIG_KEY, True)]  # CAS 行锁
 
     payload = _valid_payload(enabled=False,
                              blocked_tables=["PUBLIC.users", "public.USERS"],
@@ -340,6 +358,122 @@ def test_update_existing_row_cas_conflict_and_success_audit(monkeypatch):
     # expected_revision=None 不校验 CAS，仍正常递增。
     result2 = svc.update_free_query_policy(_valid_payload(), operator=OPERATOR)
     assert result2["revision"] == 5
+    assert all(locked for _key, locked in session.get_calls)
+
+
+@pytest.mark.parametrize("expected_revision", [0, None])
+def test_update_missing_row_concurrent_insert_conflict_maps_to_common_1409(
+    monkeypatch, expected_revision,
+):
+    svc = AssistantService()
+    session = _FakeSession(fail_row_flush=True)
+    monkeypatch.setattr(assistant_service_mod, "current_session", lambda: session)
+    with pytest.raises(ApiError) as exc:
+        svc.update_free_query_policy(
+            _valid_payload(), operator=OPERATOR, expected_revision=expected_revision)
+    assert exc.value.code == "COMMON-1409"
+    assert exc.value.details == {
+        "resource": "assistant_global_config",
+        "config_key": FREE_QUERY_CONFIG_KEY,
+        "expected_revision": 0,
+        "current_revision": 1,
+        "expected": 0,
+        "actual": 1,
+        "reason": "concurrent_insert",
+    }
+    assert session.get_calls == [(FREE_QUERY_CONFIG_KEY, True)]
+    audits = [obj for obj in session.added if obj.__class__.__name__ == "AuditLog"]
+    assert audits == []  # 插入冲突不得写审计/返回成功
+
+
+# ── PUT 请求契约：四字段必填 + 非对象拒绝（COMMON-0422） ─────────────────────
+def _policy_test_app(monkeypatch, called: list[str]):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+
+    import backend.shared.security.deps as deps
+    from backend.core.api.v1 import assistant as assistant_api_mod
+    from backend.shared.common.errors import ApiError as ErrorEnvelope
+
+    monkeypatch.setattr(
+        deps, "_resolve_request_identity",
+        lambda request: SimpleNamespace(
+            username="pytest-admin",
+            permission_codes=frozenset({"assistant:manage"}),
+        ),
+    )
+    monkeypatch.setattr(assistant_api_mod, "_svc", lambda: called.append("svc"))
+    app = FastAPI()
+
+    @app.exception_handler(ErrorEnvelope)
+    async def _handle(request, exc):  # noqa: ANN001, ANN202
+        return JSONResponse(status_code=exc.status_code, content=exc.envelope())
+
+    app.include_router(assistant_api_mod.router, prefix="/api/v1")
+    return app
+
+
+def test_policy_request_model_requires_all_four_fields_and_object():
+    from pydantic import ValidationError
+
+    from backend.core.api.v1.assistant import FreeQueryPolicyIn
+
+    body = FreeQueryPolicyIn.model_validate({
+        **_valid_payload(), "expected_revision": 1})
+    assert body.model_dump(exclude={"expected_revision"}) == DEFAULT_GLOBAL_FREE_QUERY
+    assert body.expected_revision == 1
+
+    for field in ("enabled", "blocked_tables", "max_rows", "timeout_s"):
+        missing = {key: value for key, value in _valid_payload().items()
+                   if key != field}
+        with pytest.raises(ApiError) as exc:
+            FreeQueryPolicyIn.model_validate(missing)
+        assert exc.value.code == "COMMON-0422"
+        assert exc.value.details == {"field": field, "reason": "required"}
+
+    for bad in ([], "not-object", 1, None):
+        with pytest.raises(ApiError) as exc:
+            FreeQueryPolicyIn.model_validate(bad)
+        assert exc.value.code == "COMMON-0422"
+        assert exc.value.details == {"field": "body", "reason": "required"}
+
+    with pytest.raises(ValidationError):
+        FreeQueryPolicyIn.model_validate({
+            **_valid_payload(), "expected_revision": "bad"})
+
+
+def test_policy_put_missing_fields_returns_common_0422_without_service_call(monkeypatch):
+    import json
+
+    from fastapi.testclient import TestClient
+
+    called: list[str] = []
+    app = _policy_test_app(monkeypatch, called)
+    client = TestClient(app, raise_server_exceptions=True)
+    path = "/api/v1/assistant/free-query-policy"
+
+    for field in ("enabled", "blocked_tables", "max_rows", "timeout_s"):
+        missing = {key: value for key, value in _valid_payload().items()
+                   if key != field}
+        missing["expected_revision"] = 1
+        resp = client.put(path, json=missing)
+        assert resp.status_code == 422, resp.text
+        payload = resp.json()
+        assert payload["code"] == "COMMON-0422"
+        assert payload["details"] == {"field": field, "reason": "required"}
+
+    for bad in ([], [{"enabled": True}], "not-object", None):
+        resp = client.put(
+            path, content=json.dumps(bad),
+            headers={"Content-Type": "application/json"})
+        assert resp.status_code == 422, resp.text
+        payload = resp.json()
+        assert payload["code"] == "COMMON-0422"
+        assert payload["details"] == {"field": "body", "reason": "required"}
+
+    assert called == []  # 校验失败不得调用 Service/更新配置版本
 
 
 # ── 数据源兼容：旧 enabled 忽略、阻断并集/上限取小、update 保留旧字段 ─────────

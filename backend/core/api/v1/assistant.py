@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from backend.shared.common.errors import ApiError
 from backend.shared.persistence.base import transactional
@@ -72,10 +72,24 @@ class FreeQueryPolicyIn(BaseModel):
     """智能体自主查询全局策略（m4_0032；默认开启）。"""
 
     enabled: bool
-    blocked_tables: list[str] = Field(default_factory=list)
+    blocked_tables: list[str]
     max_rows: int
     timeout_s: int
     expected_revision: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_object_and_fields(cls, data: Any) -> Any:
+        # 契约 COMMON-0422：请求体必须是对象且四个策略字段全部必填；
+        # 在 Pydantic 字段校验前直接抛业务错误信封，不回退 FastAPI 422。
+        if not isinstance(data, dict):
+            raise ApiError("COMMON-0422", message="自主查询全局策略校验失败",
+                           details={"field": "body", "reason": "required"})
+        for field in ("enabled", "blocked_tables", "max_rows", "timeout_s"):
+            if field not in data:
+                raise ApiError("COMMON-0422", message="自主查询全局策略校验失败",
+                               details={"field": field, "reason": "required"})
+        return data
 
     @field_validator("enabled", mode="before")
     @classmethod
