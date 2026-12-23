@@ -68,6 +68,12 @@ export const router = createRouter({
       component: () => import('@/views/KnowledgeCleanView.vue'),
     },
     {
+      path: '/knowledge-pipeline',
+      name: 'knowledge-pipeline',
+      component: () => import('@/views/KnowledgePipelineView.vue'),
+      meta: { title: '知识流水线' },
+    },
+    {
       path: '/knowledge-sets',
       redirect: '/knowledge',
     },

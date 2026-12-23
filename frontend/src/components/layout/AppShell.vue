@@ -79,6 +79,7 @@ const runtimeItems: NavItem[] = [
 const knowledgeItems: NavItem[] = [
   { label: '知识库', to: '/knowledge', icon: 'doc', routes: ['knowledge'] },
   { label: '知识加工', to: '/knowledge-clean', icon: 'git', routes: ['knowledge-clean'] },
+  { label: '知识流水线', to: '/knowledge-pipeline', icon: 'git', routes: ['knowledge-pipeline'] },
   { label: '模型配置', to: '/models', icon: 'brain', routes: ['models'] },
   { label: '智能体配置', to: '/assistant-config', icon: 'send', routes: ['assistant-config'] },
 ]
@@ -499,7 +500,10 @@ onMounted(() => {
   void fetchMenuNav()
     .then((rows) => {
       /* “新建对话”没有独立菜单行，始终对登录用户可见；其余按后端权限过滤。 */
-      allowedRoutes.value = new Set(['/', ...rows.map((r) => String(r.route))])
+      const allowed = new Set(['/', ...rows.map((r) => String(r.route))])
+      /* 兼容：后端菜单种子尚未包含 /knowledge-pipeline 时，能看知识库/知识加工即可进入知识流水线。 */
+      if (allowed.has('/knowledge') || allowed.has('/knowledge-clean')) allowed.add('/knowledge-pipeline')
+      allowedRoutes.value = allowed
       nextTick(() => syncThumb(true))
     })
     .catch(() => { allowedRoutes.value = null })
