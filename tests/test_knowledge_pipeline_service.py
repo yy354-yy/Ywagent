@@ -599,14 +599,17 @@ def test_upload_with_pipeline_creates_run_and_payload(service, upload_env, monke
     ks = KnowledgeSet(public_id="ks_0000000000000000000000001", name="测试集",
                       status="ACTIVE", created_by="seed", updated_by="seed")
     ks.ks_id = 9
-    session = _FakeSession(objects=[pipeline], scalars_rows=[[ks]])
+    session = _FakeSession(
+        objects=[pipeline], scalars_rows=[[ks]],
+        execute_results=[_FakeResult(scalar_value="平台运维部")])
     monkeypatch.setattr(
         service_mod.AuthorizationService, "granted_resource_ids",
         staticmethod(lambda session, user_id, resource, candidates: list(candidates)))
+    # 客户端显式伪造 owner_org 必须被忽略，落库值来自认证用户组织查询
     result = service.upload_document(
         session, filename="guide.md", data=b"# hello\n\nworld",
         title="指南", knowledge_set_ids=[9], created_by="tester",
-        pipeline_id=1, user_id=88)
+        pipeline_id=1, user_id=88, owner_org="客户端伪造")
     assert result["status"] == "UPLOADED"
     assert result["pipeline_id"] == 1
     assert result["run_id"] == result["pipeline_run_id"]
@@ -636,6 +639,8 @@ def test_upload_with_pipeline_creates_run_and_payload(service, upload_env, monke
     assert run_saved.chunk_config_json["parent_size"] == 512
     assert run_saved.document_id == result["doc_id"]
     assert run_saved.doc_version_id == result["doc_version_id"]
+    doc_saved = session.objects[(KnowledgeDocument, result["doc_id"])]
+    assert doc_saved.owner_org == "平台运维部"
     version = session.objects[(DocumentVersion, result["doc_version_id"])]
     assert "chunk_config" in version.parse_meta_json
     assert "clean_config" in version.parse_meta_json
