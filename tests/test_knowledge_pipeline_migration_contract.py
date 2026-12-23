@@ -158,7 +158,9 @@ def test_offline_alembic_sql_contains_full_seed_policy():
     previous = os.environ.get("OPS_DB_DSN")
     os.environ["OPS_DB_DSN"] = ""
     try:
-        cfg = Config(str(ROOT / "alembic.ini"))
+        # 不带 config_file_name：避免 env.py 的 fileConfig 关闭/重置全局 logger
+        # （否则后续 caplog 用例 test_secret_config 在整套测试中受顺序影响失败）。
+        cfg = Config()
         cfg.set_main_option("script_location", str(ROOT / "backend/core/migrations"))
         cfg.set_main_option("sqlalchemy.url", "postgresql://offline@localhost/offline")
         buf = io.StringIO()
