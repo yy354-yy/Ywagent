@@ -104,25 +104,25 @@ def test_pipeline_clean_config_normalize_accepts_canonical():
 
 
 @pytest.mark.parametrize("bad,field,reason", [
-    ("STANDARD", "clean_config", "must_be_object"),
-    ({"strategy": "BOGUS"}, "clean_config.strategy", "invalid_value"),
-    ({"strategy": "STRATEGY"}, "clean_config.strategy_id", "required"),
+    ("STANDARD", "policy.clean_config", "must_be_object"),
+    ({"strategy": "BOGUS"}, "policy.clean_config.strategy", "invalid_value"),
+    ({"strategy": "STRATEGY"}, "policy.clean_config.strategy_id", "required"),
     ({"strategy": "STRATEGY", "strategy_id": 0},
-     "clean_config.strategy_id", "must_be_positive_integer"),
+     "policy.clean_config.strategy_id", "must_be_positive_integer"),
     ({"strategy": "STRATEGY", "strategy_id": 1,
       "custom_rules": [{"pattern": "x"}]},
-     "clean_config.custom_rules", "not_allowed_for_strategy"),
+     "policy.clean_config.custom_rules", "not_allowed_for_strategy"),
     ({"strategy": "STANDARD", "strategy_id": 1},
-     "clean_config.strategy_id", "not_allowed_for_strategy"),
+     "policy.clean_config.strategy_id", "not_allowed_for_strategy"),
     ({"strategy": "STANDARD", "exclude_patterns": ["x"]},
-     "clean_config.exclude_patterns", "not_allowed_for_strategy"),
+     "policy.clean_config.exclude_patterns", "not_allowed_for_strategy"),
     ({"strategy": "CUSTOM", "custom_rules": [{"pattern": ""}]},
-     "clean_config.custom_rules.0.pattern", "required"),
+     "policy.clean_config.custom_rules.0.pattern", "required"),
     ({"strategy": "CUSTOM", "custom_rules": [{"pattern": "x", "bad": 1}]},
-     "clean_config.custom_rules.0.bad", "unknown_field"),
+     "policy.clean_config.custom_rules.0.bad", "unknown_field"),
     ({"strategy": "CUSTOM", "exclude_patterns": [""]},
-     "clean_config.exclude_patterns.0", "must_be_non_empty_string"),
-    ({"bogus": 1}, "clean_config.bogus", "unknown_field"),
+     "policy.clean_config.exclude_patterns.0", "must_be_non_empty_string"),
+    ({"bogus": 1}, "policy.clean_config.bogus", "unknown_field"),
 ])
 def test_pipeline_clean_config_normalize_rejects(bad, field, reason):
     with pytest.raises(ApiError) as err:
@@ -453,7 +453,7 @@ def test_pipeline_create_update_clean_config_binding():
         with pytest.raises(ApiError) as err:
             svc.create_pipeline(s2, name="坏绑定", clean_config=bad)
         assert err.value.code == "COMMON-0422"
-        assert err.value.details["field"] == "clean_config.strategy_id"
+        assert err.value.details["field"] == "policy.clean_config.strategy_id"
         assert err.value.details["reason"] == reason
 
     # 顶层 clean_config 与 policy.clean_config 冲突

@@ -267,9 +267,9 @@ def _ensure_empty_clean_list(data: dict[str, Any], key: str, strategy: str) -> N
         return
     value = data[key]
     if not isinstance(value, list):
-        raise _policy_error(f"clean_config.{key}", "must_be_list")
+        raise _policy_error(f"policy.clean_config.{key}", "must_be_list")
     if value:
-        raise _policy_error(f"clean_config.{key}", "not_allowed_for_strategy",
+        raise _policy_error(f"policy.clean_config.{key}", "not_allowed_for_strategy",
                             strategy=strategy)
 
 
@@ -287,7 +287,7 @@ def normalize_pipeline_clean_config(raw: Any) -> dict[str, Any]:
     if raw is None:
         return dict(DEFAULT_PIPELINE_CLEAN_CONFIG)
     if not isinstance(raw, dict):
-        raise _policy_error("clean_config", "must_be_object")
+        raise _policy_error("policy.clean_config", "must_be_object")
     data = _snake_keys(raw)
     allowed_top = {
         "strategy", "strategy_id", "custom_rules", "exclude_patterns",
@@ -295,47 +295,47 @@ def normalize_pipeline_clean_config(raw: Any) -> dict[str, Any]:
     }
     unknown = sorted(set(data) - allowed_top)
     if unknown:
-        raise _policy_error(f"clean_config.{unknown[0]}", "unknown_field")
+        raise _policy_error(f"policy.clean_config.{unknown[0]}", "unknown_field")
 
     raw_strategy = data.get("strategy", "STANDARD")
     if not isinstance(raw_strategy, str):
-        raise _policy_error("clean_config.strategy", "must_be_string")
+        raise _policy_error("policy.clean_config.strategy", "must_be_string")
     strategy = raw_strategy.strip().upper()
     if strategy not in CLEAN_BINDING_STRATEGIES:
-        raise _policy_error("clean_config.strategy", "invalid_value",
+        raise _policy_error("policy.clean_config.strategy", "invalid_value",
                             allowed=list(CLEAN_BINDING_STRATEGIES))
 
     # 只读快照字段：类型校验后归一化剥离（模板绑定只保存 canonical binding）。
     raw_name = data.get("strategy_name")
     if raw_name is not None and (not isinstance(raw_name, str)
                                  or len(raw_name) > 128):
-        raise _policy_error("clean_config.strategy_name", "invalid_value")
+        raise _policy_error("policy.clean_config.strategy_name", "invalid_value")
     raw_summary = data.get("step_summary")
     if raw_summary is not None and (not isinstance(raw_summary, str)
                                     or len(raw_summary) > 1000):
-        raise _policy_error("clean_config.step_summary", "invalid_value")
+        raise _policy_error("policy.clean_config.step_summary", "invalid_value")
     raw_steps = data.get("steps")
     if raw_steps is not None and not isinstance(raw_steps, list):
-        raise _policy_error("clean_config.steps", "must_be_list")
+        raise _policy_error("policy.clean_config.steps", "must_be_list")
     raw_llm_policy = data.get("llm_failure_policy")
     if raw_llm_policy is not None and (
             not isinstance(raw_llm_policy, str)
             or raw_llm_policy.strip().upper() not in ("FALLBACK", "FAIL")):
-        raise _policy_error("clean_config.llm_failure_policy", "invalid_value")
+        raise _policy_error("policy.clean_config.llm_failure_policy", "invalid_value")
 
     if strategy == CLEAN_STRATEGY_STRATEGY:
         for extra in ("custom_rules", "exclude_patterns"):
             _ensure_empty_clean_list(data, extra, strategy)
         sid = data.get("strategy_id")
         if sid is None:
-            raise _policy_error("clean_config.strategy_id", "required")
+            raise _policy_error("policy.clean_config.strategy_id", "required")
         if not _is_int(sid) or int(sid) < 1:
-            raise _policy_error("clean_config.strategy_id",
+            raise _policy_error("policy.clean_config.strategy_id",
                                 "must_be_positive_integer")
         return {"strategy": strategy, "strategy_id": int(sid)}
 
     if data.get("strategy_id") is not None:
-        raise _policy_error("clean_config.strategy_id", "not_allowed_for_strategy",
+        raise _policy_error("policy.clean_config.strategy_id", "not_allowed_for_strategy",
                             strategy=strategy)
     if strategy != "CUSTOM":
         for extra in ("custom_rules", "exclude_patterns"):
@@ -346,12 +346,12 @@ def normalize_pipeline_clean_config(raw: Any) -> dict[str, Any]:
     if raw_rules is None:
         raw_rules = []
     if not isinstance(raw_rules, list):
-        raise _policy_error("clean_config.custom_rules", "must_be_list")
+        raise _policy_error("policy.clean_config.custom_rules", "must_be_list")
     if len(raw_rules) > 100:
-        raise _policy_error("clean_config.custom_rules", "too_many", max=100)
+        raise _policy_error("policy.clean_config.custom_rules", "too_many", max=100)
     rules: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_rules):
-        prefix = f"clean_config.custom_rules.{idx}"
+        prefix = f"policy.clean_config.custom_rules.{idx}"
         if not isinstance(item, dict):
             raise _policy_error(prefix, "must_be_object")
         rule_unknown = sorted(set(item) - {"pattern", "replacement", "is_regex"})
@@ -376,17 +376,17 @@ def normalize_pipeline_clean_config(raw: Any) -> dict[str, Any]:
     if raw_excludes is None:
         raw_excludes = []
     if not isinstance(raw_excludes, list):
-        raise _policy_error("clean_config.exclude_patterns", "must_be_list")
+        raise _policy_error("policy.clean_config.exclude_patterns", "must_be_list")
     if len(raw_excludes) > 100:
-        raise _policy_error("clean_config.exclude_patterns", "too_many", max=100)
+        raise _policy_error("policy.clean_config.exclude_patterns", "too_many", max=100)
     excludes: list[str] = []
     for idx, item in enumerate(raw_excludes):
         if not isinstance(item, str) or not item:
             raise _policy_error(
-                f"clean_config.exclude_patterns.{idx}", "must_be_non_empty_string")
+                f"policy.clean_config.exclude_patterns.{idx}", "must_be_non_empty_string")
         if len(item) > 512:
             raise _policy_error(
-                f"clean_config.exclude_patterns.{idx}", "too_long", max=512)
+                f"policy.clean_config.exclude_patterns.{idx}", "too_long", max=512)
         excludes.append(item)
     return {"strategy": strategy, "custom_rules": rules,
             "exclude_patterns": excludes}

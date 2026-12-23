@@ -589,12 +589,12 @@ class KnowledgeService:
         row = session.get(KnowledgeCleanStrategy, strategy_id)
         if row is None:
             raise ApiError("COMMON-0422", details={
-                "field": "clean_config.strategy_id",
+                "field": "policy.clean_config.strategy_id",
                 "reason": "strategy_not_found",
                 "strategy_id": strategy_id})
         if row.status != "ACTIVE":
             raise ApiError("COMMON-0422", details={
-                "field": "clean_config.strategy_id",
+                "field": "policy.clean_config.strategy_id",
                 "reason": "strategy_disabled",
                 "strategy_id": strategy_id})
 
@@ -613,7 +613,7 @@ class KnowledgeService:
             if (normalize_pipeline_clean_config(existing)
                     != normalize_pipeline_clean_config(clean_config)):
                 raise ApiError("COMMON-0422", details={
-                    "field": "clean_config",
+                    "field": "policy.clean_config",
                     "reason": "conflict_with_policy"})
         base.pop("cleanConfig", None)
         base["clean_config"] = clean_config
