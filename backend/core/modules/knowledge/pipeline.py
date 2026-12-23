@@ -1012,11 +1012,9 @@ def semantic_llm_chunk_fn(
         raw_parts = content.split(LLM_SPLIT_MARKER)
         if len(raw_parts) < 2:
             raise SemanticChunkFallback("semantic_no_boundary")
-        if any(not p.strip() for p in raw_parts):
-            raise SemanticChunkFallback("semantic_invalid_output")
-        parts = [p.strip() for p in raw_parts]
-        if len(parts) < 2:
-            raise SemanticChunkFallback("semantic_no_boundary")
+        parts = [p.strip() for p in raw_parts if p.strip()]
+        if not parts:
+            raise SemanticChunkFallback("semantic_output_too_short")
         src_norm = "".join(text.split())
         out_norm = "".join("".join(parts).split())
         if not out_norm:
@@ -1026,6 +1024,10 @@ def semantic_llm_chunk_fn(
             raise SemanticChunkFallback("semantic_output_too_short")
         if ratio > SEMANTIC_KEEP_RATIO_MAX:
             raise SemanticChunkFallback("semantic_output_expanded")
+        if any(not p.strip() for p in raw_parts):
+            raise SemanticChunkFallback("semantic_invalid_output")
+        if len(parts) < 2:
+            raise SemanticChunkFallback("semantic_no_boundary")
         pieces: list[str] = []
         for part in parts:
             if len(part) > target:
