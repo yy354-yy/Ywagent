@@ -1970,7 +1970,7 @@ class KnowledgeService:
                 func.count(Chunk.chunk_id).filter(Chunk.parent_chunk_id.is_not(None)),
             ).where(Chunk.document_version_id == int(doc_version_id))
         ).one()
-        return {
+        result = {
             "doc_version_id": int(doc_version_id),
             "status": version.status,
             "chunk_config": cfg,
@@ -1978,6 +1978,10 @@ class KnowledgeService:
             "parent_chunks": int(counts[1] or 0),
             "child_chunks": int(counts[2] or 0),
         }
+        adjustment = meta.get("chunk_adjustment")
+        if isinstance(adjustment, dict):
+            result["chunk_adjustment"] = adjustment
+        return result
 
     def list_chunks(
         self, session: Any, doc_version_id: int, *, page: int = 1,
@@ -2337,13 +2341,17 @@ class KnowledgeService:
             raise ApiError(ERR_DOC_NOT_FOUND, details={"doc_version_id": doc_version_id})
         meta = version.parse_meta_json if isinstance(version.parse_meta_json, dict) else {}
         cfg = normalize_clean_config(meta.get("clean_config"))
-        return {
+        result = {
             "doc_version_id": int(doc_version_id),
             "status": version.status,
             "clean_config": cfg,
             "step_summary": (clean_steps_summary(cfg.get("steps"))
                              if cfg["strategy"] == CLEAN_STRATEGY_STRATEGY else ""),
         }
+        binding = meta.get("clean_config_binding")
+        if isinstance(binding, dict):
+            result["clean_config_binding"] = binding
+        return result
 
     def update_clean_config(
         self, session: Any, doc_version_id: int, clean_config: Any,

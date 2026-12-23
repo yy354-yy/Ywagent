@@ -586,3 +586,62 @@ def test_delete_clean_strategy_rejects_pipeline_reference():
     assert err.value.details["reason"] == "referenced_by_pipelines"
     assert err.value.details["pipeline_ids"] == [1]
     assert s.objects[(KnowledgeCleanStrategy, 12)] is strategy
+
+
+def test_query_endpoints_expose_chunk_adjustment_and_clean_config_binding():
+    from types import SimpleNamespace
+
+    from backend.core.modules.knowledge.service import KnowledgeService
+
+    adjustment = {
+        "type": "mode_runtime_fallback",
+        "from_mode": "HEADING",
+        "to_mode": "GENERAL",
+        "reason": "heading_structure_unavailable",
+    }
+    binding = {
+        "source": "PIPELINE", "pipeline_id": 2,
+        "requested_strategy": "STRATEGY", "strategy_id": 9,
+        "effective_strategy": "STANDARD", "fallback": True,
+        "reason": "strategy_disabled", "resolved_at": "2026-12-24T01:00:00",
+    }
+
+    class _QuerySession:
+        def __init__(self, meta):
+            self.version = SimpleNamespace(
+                status="PUBLISHED", parse_meta_json=meta)
+            self.objects = {7: self.version}
+
+        def get(self, model, key, with_for_update=False):
+            return self.objects.get(int(key))
+
+        def execute(self, stmt, params=None):
+            return SimpleNamespace(one=lambda: (0, 0, 0))
+
+    svc = KnowledgeService()
+    meta = {
+        "chunk_config": {
+            "mode": "GENERAL", "separator_preset": "PARAGRAPH",
+            "separator": "\n\n", "chunk_size": 128, "overlap": 0,
+            "parent_size": 512,
+        },
+        "chunk_adjustment": adjustment,
+        "clean_config": {"strategy": "STANDARD"},
+        "clean_config_binding": binding,
+    }
+    got_chunk = svc.get_chunk_config(_QuerySession(meta), 7)
+    assert got_chunk["chunk_config"]["mode"] == "GENERAL"
+    assert got_chunk["chunk_adjustment"] == adjustment
+    got_clean = svc.get_clean_config(_QuerySession(meta), 7)
+    assert got_clean["clean_config"]["strategy"] == "STANDARD"
+    assert got_clean["clean_config_binding"] == binding
+
+    # 无调整/无绑定（例如正常规划成功）不返回空字段
+    plain = {
+        "chunk_config": meta["chunk_config"],
+        "clean_config": {"strategy": "STANDARD"},
+    }
+    got_plain_chunk = svc.get_chunk_config(_QuerySession(plain), 7)
+    assert "chunk_adjustment" not in got_plain_chunk
+    got_plain_clean = svc.get_clean_config(_QuerySession(plain), 7)
+    assert "clean_config_binding" not in got_plain_clean

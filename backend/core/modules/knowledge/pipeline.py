@@ -1127,33 +1127,33 @@ def semantic_layout_chunk_fn(
         raise SemanticChunkFallback("semantic_layout_missing")
     chapters = layout.get("chapters")
     if not isinstance(chapters, list):
-        raise SemanticChunkFallback("semantic_layout_invalid")
+        raise SemanticChunkFallback("semantic_layout_missing")
     nonempty = [sec for sec in sections if (sec.text or "").strip()]
     if len(chapters) != len(nonempty):
-        raise SemanticChunkFallback("semantic_layout_invalid")
+        raise SemanticChunkFallback("semantic_layout_missing")
     out: list[dict[str, Any]] = []
     for idx, (sec, chapter) in enumerate(zip(nonempty, chapters)):
         text = sec.text or ""
         if not isinstance(chapter, dict):
-            raise SemanticChunkFallback("semantic_layout_invalid")
+            raise SemanticChunkFallback("semantic_layout_missing")
         if chapter.get("source_hash") != _semantic_section_hash(text):
-            raise SemanticChunkFallback("semantic_layout_invalid")
+            raise SemanticChunkFallback("semantic_layout_missing")
         offsets = chapter.get("offsets")
         if not isinstance(offsets, list) or not offsets:
-            raise SemanticChunkFallback("semantic_layout_invalid")
+            raise SemanticChunkFallback("semantic_layout_missing")
         pieces: list[str] = []
         last_end = 0
         for pair in offsets:
             if (not isinstance(pair, (list, tuple)) or len(pair) != 2
                     or not all(isinstance(v, int) and not isinstance(v, bool)
                                for v in pair)):
-                raise SemanticChunkFallback("semantic_layout_invalid")
+                raise SemanticChunkFallback("semantic_layout_missing")
             start, end = int(pair[0]), int(pair[1])
             if start < 0 or end <= start or end > len(text) or start < last_end:
-                raise SemanticChunkFallback("semantic_layout_invalid")
+                raise SemanticChunkFallback("semantic_layout_missing")
             piece = text[start:end].strip()
             if not piece:
-                raise SemanticChunkFallback("semantic_layout_invalid")
+                raise SemanticChunkFallback("semantic_layout_missing")
             pieces.append(piece)
             last_end = end
         base_path = sec.section_path or "SEMANTIC"

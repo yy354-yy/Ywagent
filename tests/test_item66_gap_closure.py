@@ -300,7 +300,7 @@ def test_semantic_layout_build_and_replay_without_llm():
     changed = [Section(section_path="第1章", text=s1.text + "新增", page_no=1), s2]
     with pytest.raises(SemanticChunkFallback) as invalid:
         semantic_layout_chunk_fn(changed, layout)
-    assert invalid.value.reason == "semantic_layout_invalid"
+    assert invalid.value.reason == "semantic_layout_missing"
 
 
 def test_semantic_layout_missing_decision_falls_back_general_with_reason():
