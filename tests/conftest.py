@@ -5,14 +5,41 @@ DSN 取 OPS_DB_DSN；不可达时相关测试 skip（本地无库不阻塞单测
 
 from __future__ import annotations
 
+import logging
 import os
 
 import pytest
 
+logger = logging.getLogger(__name__)
+
 # 环境默认值（ENV-05：套件自足）：必须在任何 get_settings() 首次调用前设好，
 # 否则 lru_cache 快照缺 MinIO/Milvus/Redis 导致后续知识域用例假失败。
-os.environ.setdefault("OPS_DB_DSN",
-                      "kingbase+psycopg2://ywops:ywops-kingbase-2026@192.168.27.129:54321/yw_agent")
+#
+# P0-2 测试隔离门禁：测试默认不得连接/写入业务库（含迁移执行、业务行 DELETE、
+# Neo4j 清理）。只有显式设置 OPS_TEST_ALLOW_DB_WRITE=1 才启用金仓测试库；
+# 且必须由测试者显式提供 OPS_DB_DSN（不再默认回落远程库）；DSN 指向非本地主机时
+# 还需显式设置 OPS_TEST_ALLOW_REMOTE_DB_WRITE=1（且需负责人批准）。
+# Neo4j 残留清理另有独立门禁：DB 写门禁通过，且 OPS_NEO4J_URI 主机为本地
+# （127.0.0.1/localhost/::1）或显式设置 OPS_TEST_ALLOW_REMOTE_NEO4J_WRITE=1
+# （需负责人批准）时才执行。
+# 本地隔离测试库示例：
+#   OPS_TEST_ALLOW_DB_WRITE=1 OPS_DB_DSN=kingbase+psycopg2://user:pass@127.0.0.1:54321/test_db
+_LOCAL_DB_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+# 无论是否开启写开关，都避免从 .env 回落到远程 DSN：
+# - 未开启写开关：强制置空；
+# - 已开启写开关：未显式提供 OPS_DB_DSN 时也置空（保持为空 → _db_gate_reason 跳过），
+#   只有测试者显式传入的 OPS_DB_DSN 才会保留。
+if not _env_flag("OPS_TEST_ALLOW_DB_WRITE"):
+    os.environ["OPS_DB_DSN"] = ""
+else:
+    os.environ.setdefault("OPS_DB_DSN", "")
+
 os.environ.setdefault("OPS_REDIS_URL", "redis://192.168.27.129:16379/0")
 os.environ.setdefault("OPS_MINIO_ENDPOINT", "http://192.168.27.129:19000")
 os.environ.setdefault("OPS_MINIO_ACCESS_KEY", "ywops")
@@ -21,10 +48,62 @@ os.environ.setdefault("OPS_MILVUS_URI", "http://192.168.27.129:19530")
 os.environ.setdefault("OPS_NEO4J_URI", "bolt://192.168.27.129:17687")
 os.environ.setdefault("OPS_NEO4J_PASSWORD", "ywops-neo4j-2026")
 
-DSN = os.environ.get(
-    "OPS_DB_DSN",
-    "kingbase+psycopg2://ywops:ywops-kingbase-2026@192.168.27.129:54321/yw_agent",
-)
+DSN = os.environ.get("OPS_DB_DSN", "")
+
+
+def _db_target_host(dsn: str) -> str:
+    try:
+        from sqlalchemy.engine import make_url
+
+        return (make_url(dsn).host or "").strip().lower()
+    except Exception:  # noqa: BLE001 —— DSN 无法解析时按非本地处理
+        return ""
+
+
+def _db_gate_reason() -> str | None:
+    """返回测试库不可用的原因；None 表示允许连接并写入测试库。"""
+    if not _env_flag("OPS_TEST_ALLOW_DB_WRITE"):
+        return "未开启 OPS_TEST_ALLOW_DB_WRITE=1（默认禁止连接/写入业务库）"
+    if not DSN:
+        return (
+            "OPS_DB_DSN 为空（需显式设置 OPS_DB_DSN 指向隔离测试库；"
+            "不再默认回落远程库）"
+        )
+    host = _db_target_host(DSN)
+    if host not in _LOCAL_DB_HOSTS and not _env_flag("OPS_TEST_ALLOW_REMOTE_DB_WRITE"):
+        return (
+            f"OPS_DB_DSN 指向非本地主机 {host or 'unknown'}；"
+            "默认拒绝连接/写入远程库，确需远程测试库请显式设置 OPS_TEST_ALLOW_REMOTE_DB_WRITE=1"
+        )
+    return None
+
+
+def _neo4j_target_host(uri: str) -> str:
+    try:
+        from urllib.parse import urlsplit
+
+        return (urlsplit(uri).hostname or "").strip().lower()
+    except Exception:  # noqa: BLE001 —— URI 无法解析时按非本地处理
+        return ""
+
+
+def _neo4j_gate_reason() -> str | None:
+    """返回 Neo4j 清理不可用的原因；None 表示允许执行残留节点清理。"""
+    db_reason = _db_gate_reason()
+    if db_reason is not None:
+        return f"DB 写门禁未通过（{db_reason}）"
+    uri = os.environ.get("OPS_NEO4J_URI", "").strip()
+    if not uri:
+        return "OPS_NEO4J_URI 为空"
+    host = _neo4j_target_host(uri)
+    if host not in _LOCAL_DB_HOSTS and not _env_flag("OPS_TEST_ALLOW_REMOTE_NEO4J_WRITE"):
+        return (
+            f"OPS_NEO4J_URI 指向非本地主机 {host or 'unknown'}；"
+            "默认禁止清理远程 Neo4j，确需时请显式设置 "
+            "OPS_TEST_ALLOW_REMOTE_NEO4J_WRITE=1（需负责人批准）"
+        )
+    return None
+
 
 # Neo4j 实测环境默认值（get_settings 进程级缓存，须在任何用例前注入）
 os.environ.setdefault("OPS_NEO4J_URI", "bolt://192.168.27.129:17687")
@@ -54,6 +133,9 @@ def _no_external_rerank(monkeypatch):
 
 @pytest.fixture(scope="session")
 def kingbase_engine():
+    reason = _db_gate_reason()
+    if reason:
+        pytest.skip(f"跳过金仓持久层集成测试：{reason}")
     from sqlalchemy import create_engine, text
 
     import backend.shared.persistence.dialects.kingbase.dialect  # noqa: F401
@@ -77,8 +159,15 @@ def sessionmaker_(kingbase_engine):
 
 
 @pytest.fixture(autouse=True)
-def _default_sessionmaker_binding(sessionmaker_):
-    """让 @transactional 使用测试 sessionmaker（session 级，仅金仓用例生效）。"""
+def _default_sessionmaker_binding(request):
+    """让 @transactional 使用测试 sessionmaker（session 级，仅金仓用例生效）。
+
+    P0-2：未开启测试库写开关时直接跳过绑定，不触发远程库连接。
+    """
+    if _db_gate_reason() is not None:
+        yield
+        return
+    sessionmaker_ = request.getfixturevalue("sessionmaker_")
     from backend.shared.persistence import base as persistence_base
 
     persistence_base.set_default_sessionmaker(sessionmaker_)
@@ -87,12 +176,21 @@ def _default_sessionmaker_binding(sessionmaker_):
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _neo4j_stale_batch_purge(kingbase_engine):
+def _neo4j_stale_batch_purge(request):
     """会话启动清理：删除业务库已无 graph_build 行引用的 Neo4j 残留批次节点。
 
     背景：conftest 每例清理 biz_no_seq(BLD) → build_id 跨会话复用，历史中断
     会话遗留的同 build_id 节点会造成 count_mismatch 串扰（E2E 验收发现）。
+    P0-2：受 DB 写门禁与 Neo4j 独立门禁保护，默认不连接业务库/Neo4j；
+    DB 门禁通过但 Neo4j 门禁未通过时仅跳过清理，不连接远程 Neo4j。
     """
+    reason = _neo4j_gate_reason()
+    if reason is not None:
+        if _db_gate_reason() is None:
+            logger.warning("跳过 Neo4j 残留清理：%s", reason)
+        yield
+        return
+    kingbase_engine = request.getfixturevalue("kingbase_engine")
     try:
         from neo4j import GraphDatabase
         from sqlalchemy import text
@@ -144,8 +242,15 @@ def _no_broker_dispatch(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_test_rows(kingbase_engine):
-    """用例后清理本测试写入的数据行（按测试标识前缀）；表缺失时静默跳过。"""
+def _cleanup_test_rows(request):
+    """用例后清理本测试写入的数据行（按测试标识前缀）；表缺失时静默跳过。
+
+    P0-2：受 OPS_TEST_ALLOW_DB_WRITE 门禁保护，默认不连接/不写业务库。
+    """
+    if _db_gate_reason() is not None:
+        yield
+        return
+    kingbase_engine = request.getfixturevalue("kingbase_engine")
     yield
     from sqlalchemy import text
 

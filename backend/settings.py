@@ -7,9 +7,18 @@ OPS_* 环境变量 → Pydantic Settings；全部字段可选、带默认值，
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+# 仅供本地开发/测试的默认密钥；非 dev 环境启动时会被拒绝（P0-2）。
+DEV_JWT_SECRET = "dev-only-jwt-secret-NOT-FOR-PRODUCTION"
+DEV_MASTER_KEY = "dev-only-master-key-NOT-FOR-PRODUCTION"
+_DEV_ENVS = frozenset({"dev", "development", "local", "test"})
 
 
 class Settings(BaseSettings):
@@ -53,15 +62,19 @@ class Settings(BaseSettings):
     # 模型输出护栏（决策层改造）：route.max_tokens 未配置时的兜底输出上限，
     # 防止上游无界输出（审计 P1-11；chat/chat_stream 四通道统一生效）。
     llm_max_tokens_default: int = 2048   # OPS_LLM_MAX_TOKENS_DEFAULT
+    # --- 运行环境与密钥策略（P0-2）---
+    # OPS_ENV：dev/development/local/test 视为本地开发模式；其余（prod/staging 等）为非 dev，
+    # 检测到开发默认 OPS_JWT_SECRET / OPS_MASTER_KEY 时配置校验直接失败（拒绝启动）。
+    env: str = "dev"
     # --- 安全（M0-ID-03/04/05）---
     # JWT 签名密钥（OPS_JWT_SECRET）。默认值仅供本地开发/测试，不可用于生产环境。
-    jwt_secret: str = "dev-only-jwt-secret-NOT-FOR-PRODUCTION"
+    jwt_secret: str = DEV_JWT_SECRET
     jwt_algorithm: str = "HS256"
     access_token_expire_min: int = 15            # 访问令牌有效期（03 §12）
     access_token_renew_threshold_min: int = 5    # OPS_ACCESS_TOKEN_RENEW_THRESHOLD_MIN；剩余低于该值时滑动续期
     # 凭据加密主密钥（OPS_MASTER_KEY）。默认值仅供本地开发/测试，不可用于生产环境；
     # 生产从环境受保护文件/现场密钥服务注入（03 §12），不与业务库同存。
-    master_key: str = "dev-only-master-key-NOT-FOR-PRODUCTION"
+    master_key: str = DEV_MASTER_KEY
     login_lock_threshold: int = 5                # 连续失败锁定阈值（03 §12）
     login_lock_minutes: int = 15                 # 锁定时长（03 §12）
     # --- 知识检索（M2-KN；02 §4）---
@@ -103,6 +116,31 @@ class Settings(BaseSettings):
     # --- 生成边界（M2-AG-09；02 §1.7）---
     # 解释文本禁用短语（逗号分隔，子串匹配）；命中即回退结构化摘要。
     output_guard_banned_phrases: str = "根因准确率,置信度,已确认根因是,根因就是"
+
+    @model_validator(mode="after")
+    def _validate_secret_policy(self) -> "Settings":
+        """密钥策略（P0-2）：本地 dev 允许默认密钥并显式告警；非 dev 禁止 dev 默认密钥。"""
+        env_name = (self.env or "dev").strip().lower()
+        jwt_secret = (self.jwt_secret or "").strip()
+        master_key = (self.master_key or "").strip()
+        if env_name in _DEV_ENVS:
+            if master_key == DEV_MASTER_KEY:
+                logger.warning(
+                    "OPS_MASTER_KEY 仍为开发默认值：仅限本地开发/测试；"
+                    "非 dev 环境将拒绝启动，现存密文需重加密后再轮换"
+                )
+            return self
+        if not jwt_secret or jwt_secret == DEV_JWT_SECRET:
+            raise ValueError(
+                f"非 dev 环境（OPS_ENV={self.env}）禁止使用开发默认 OPS_JWT_SECRET，"
+                "请配置随机密钥"
+            )
+        if not master_key or master_key == DEV_MASTER_KEY:
+            raise ValueError(
+                f"非 dev 环境（OPS_ENV={self.env}）禁止使用开发默认 OPS_MASTER_KEY，"
+                "请配置受保护主密钥"
+            )
+        return self
 
 
 @lru_cache(maxsize=1)

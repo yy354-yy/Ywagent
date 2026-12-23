@@ -340,7 +340,7 @@ OPS_NEO4J_PASSWORD=${NEO4J_PASSWORD}"
   master_key="$(gen_secret)"
 
   if [ "${DRY_RUN}" = "1" ]; then
-    printf '[dry-run] 写入 .env（OPS_JWT_SECRET/OPS_MASTER_KEY 随机生成）\n'
+    printf '[dry-run] 写入 .env（OPS_ENV=prod；OPS_JWT_SECRET/OPS_MASTER_KEY 随机生成）\n'
     return 0
   fi
 
@@ -355,6 +355,8 @@ OPS_NEO4J_PASSWORD=${NEO4J_PASSWORD}"
   cat > "${APP_DIR}/.env" <<EOF
 # 由 deploy/install.sh 生成于 $(date '+%Y-%m-%d %H:%M:%S')
 # 修改后需重启 ywops-api / ywops-worker；OPS_MASTER_KEY 变更会使已存密文无法解密。
+# 部署模式：生产安装默认非 dev（禁止开发默认密钥）；本地开发不设或设 dev。
+OPS_ENV=prod
 OPS_DB_DSN=${DB_DSN}
 OPS_REDIS_URL=${REDIS_URL}
 OPS_MINIO_ENDPOINT=${MINIO_ENDPOINT}
@@ -371,7 +373,7 @@ OPS_LOG_LEVEL=INFO
 EOF
   umask "${old_umask}"
   chmod 600 "${APP_DIR}/.env"
-  log "已写入 .env（JWT/MASTER_KEY 为随机值；未打印）"
+  log "已写入 .env（OPS_ENV=prod；JWT/MASTER_KEY 为随机值；未打印）"
 }
 
 # ---- 6. 后端依赖 ------------------------------------------------------------

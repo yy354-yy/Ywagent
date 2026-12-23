@@ -41,6 +41,9 @@ test:pytest:
   image: python:3.11-slim
   variables:
     OPS_DB_DSN: "$OPS_DB_DSN"   # 占位：CI 变量注入金仓 DSN；缺省时相关测试 skip
+    # 仅当 CI 注入 OPS_DB_DSN 时启用 DB 用例；远程测试库还需显式提供
+    # OPS_TEST_ALLOW_REMOTE_DB_WRITE=1（不得默认开启）
+    OPS_TEST_ALLOW_DB_WRITE: "1"
   script:
     - pip install -e ".[dev]"
     - pytest tests/ probe/tests/ -q
