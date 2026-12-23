@@ -369,6 +369,21 @@ def test_config_test_params_probes_single_model_without_persisting(monkeypatch) 
     assert missing.value.code == "COMMON-0404"
 
 
+def test_probe_error_detail_timeout_is_friendly() -> None:
+    """传输层读超时转成可读中文原因，不暴露 socket 英文原文。"""
+    from backend.core.engines.model_gateway.engine import (
+        ERR_UNAVAILABLE,
+        _probe_error_detail,
+    )
+
+    exc = ApiError(ERR_UNAVAILABLE, details={
+        "op": "/embeddings", "reason": "The read operation timed out"})
+    detail = _probe_error_detail(exc, timeout_s=30.0)
+    assert detail.startswith("请求超时（30 秒）"), detail
+    assert "上游模型未在限定时间内响应" in detail, detail
+    assert "read operation timed out" not in detail, detail
+
+
 # ---- 5. 启动探测读取库内默认 CHAT 路由 ---------------------------------------
 def test_db_chat_endpoint_matches_default_route() -> None:
     svc = ModelCatalogService()

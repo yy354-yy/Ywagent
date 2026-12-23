@@ -103,15 +103,41 @@ export function setToken(token: string | null): void {
 
 /** 会话失效码：401 或 AUTH-1002（令牌无效）/ AUTH-1003（会话已撤销） */
 const SESSION_EXPIRED_CODES = new Set(['AUTH-1002', 'AUTH-1003'])
+/** 会话失效时给用户看的统一提示（后端 AUTH-1002 原文「令牌无效或已过期」偏技术，用户看不懂） */
+const SESSION_EXPIRED_MESSAGE = '登录已过期，请重新登录'
+const SESSION_EXPIRED_FLAG = 'ops_session_expired'
 
 function handleSessionExpired(): void {
   setToken(null)
+  try {
+    sessionStorage.setItem(SESSION_EXPIRED_FLAG, '1')
+  } catch {
+    /* sessionStorage 不可用时仅跳转登录页 */
+  }
   // 动态引入避免循环依赖；当前已在登录页则不重复跳转
   void import('@/router').then(({ router }) => {
     if (router.currentRoute.value.path !== '/login') {
       void router.push('/login')
     }
   })
+}
+
+/** 登录页读取并清除「登录已过期」标记，用于提示用户为何被带回登录页 */
+export function consumeSessionExpired(): boolean {
+  try {
+    if (sessionStorage.getItem(SESSION_EXPIRED_FLAG) !== '1') return false
+    sessionStorage.removeItem(SESSION_EXPIRED_FLAG)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 会话失效（AUTH-1002/1003 或非账号密码错误的 401）时，替换成用户能看懂的提示 */
+function friendlySessionError(status: number, envelope: ApiError): ApiError {
+  const sessionExpired =
+    SESSION_EXPIRED_CODES.has(envelope.code) || (status === 401 && envelope.code !== 'AUTH-1001')
+  return sessionExpired ? { ...envelope, message: SESSION_EXPIRED_MESSAGE } : envelope
 }
 
 interface RequestOptions {
@@ -162,6 +188,7 @@ export async function requestForm<T>(path: string, form: FormData): Promise<T> {
     }
     if (res.status === 401 || SESSION_EXPIRED_CODES.has(envelope.code)) {
       handleSessionExpired()
+      envelope = friendlySessionError(res.status, envelope)
     }
     throw new ApiClientError(res.status, envelope)
   }
@@ -201,6 +228,7 @@ export async function downloadFile(path: string, fallbackName = 'attachment'): P
     }
     if (res.status === 401 || SESSION_EXPIRED_CODES.has(envelope.code)) {
       handleSessionExpired()
+      envelope = friendlySessionError(res.status, envelope)
     }
     throw new ApiClientError(res.status, envelope)
   }
@@ -261,6 +289,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     }
     if (res.status === 401 || SESSION_EXPIRED_CODES.has(envelope.code)) {
       handleSessionExpired()
+      envelope = friendlySessionError(res.status, envelope)
     }
     throw new ApiClientError(res.status, envelope)
   }
