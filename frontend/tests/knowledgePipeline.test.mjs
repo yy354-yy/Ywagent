@@ -214,6 +214,67 @@ test('policy: 兼容扁平 default_* 与嵌套 defaults，并保留未知字段'
   assert.equal(canonicalPayload.policy.defaults, undefined)
   assert.equal(canonicalPayload.policy.bounds.chunkSizeMin, 32)
   assert.equal(canonicalPayload.policy.llmFailurePolicy, 'FALLBACK')
+
+  // 后端 014e544 最终响应：nested canonical（客户端 camel 化后）→ 读取正确、保存仍为 nested 且字段齐全
+  const finalResponsePolicy = normalizePipelinePolicy(
+    {
+      allowedModes: ['PARENT_CHILD', 'GENERAL'],
+      defaults: {
+        mode: 'PARENT_CHILD',
+        separatorPreset: 'PARAGRAPH',
+        separator: '\n\n',
+        chunkSize: 128,
+        overlap: 0,
+        parentSize: 512,
+      },
+      bounds: {
+        chunkSizeMin: 32,
+        chunkSizeMax: 4096,
+        parentSizeMin: 32,
+        parentSizeMax: 32768,
+        overlapMaxRatio: 0.5,
+        separatorMaxLength: 8,
+      },
+      llmFailurePolicy: 'FALLBACK',
+      maxInputChars: 8000,
+      sampleMaxSections: 20,
+      sectionSampleChars: 300,
+    },
+    DEFAULT_OPTIONS,
+  )
+  assert.equal(finalResponsePolicy.shape, 'nested')
+  assert.deepEqual(finalResponsePolicy.bounds, {
+    chunkSizeMin: 32,
+    chunkSizeMax: 4096,
+    overlapMaxRatio: 0.5,
+    parentSizeMin: 32,
+    parentSizeMax: 32768,
+    separatorMaxLength: 8,
+  })
+  assert.deepEqual(finalResponsePolicy.extra, {})
+  const finalPayload = buildPipelinePayload(
+    validForm({ name: '最终契约', defaultMode: 'PARENT_CHILD', defaultChunkSize: '128', defaultOverlap: '0', defaultParentSize: '512' }),
+    DEFAULT_OPTIONS,
+    finalResponsePolicy,
+    3,
+  )
+  assert.equal(finalPayload.expectedRevision, 3)
+  assert.equal(finalPayload.policy.defaults.chunkSize, 128)
+  assert.equal(finalPayload.policy.defaults.parentSize, 512)
+  assert.deepEqual(finalPayload.policy.defaults, {
+    mode: 'PARENT_CHILD',
+    separatorPreset: 'PARAGRAPH',
+    separator: '\n\n',
+    chunkSize: 128,
+    overlap: 0,
+    parentSize: 512,
+  })
+  assert.equal(finalPayload.policy.llmFailurePolicy, 'FALLBACK')
+  assert.equal(finalPayload.policy.bounds.parentSizeMin, 32)
+  assert.equal(finalPayload.policy.bounds.parentSizeMax, 32768)
+  assert.equal(finalPayload.policy.bounds.overlapMaxRatio, 0.5)
+  assert.equal(finalPayload.policy.bounds.separatorMaxLength, 8)
+  assert.equal(finalPayload.policy.allowedModes, undefined)
 })
 
 test('hydrate: 空模板使用选项默认值；已有模板回填字段与边界百分比', () => {
@@ -255,7 +316,8 @@ test('hydrate: 空模板使用选项默认值；已有模板回填字段与边�
   assert.equal(form.defaultSeparator, '||')
   assert.equal(form.defaultChunkSize, '300')
   assert.equal(form.defaultParentSize, '900')
-  assert.equal(form.llmFailurePolicy, 'FAIL')
+  // MVP 仅 FALLBACK：旧数据中的 FAIL 回填时收敛为受支持策略
+  assert.equal(form.llmFailurePolicy, 'FALLBACK')
   assert.equal(form.overlapMaxPercent, '20')
   assert.equal(form.separatorMaxLength, '4')
   assert.deepEqual(extractPipelinePolicy({ policy: { a: 1 } }), { a: 1 })
@@ -306,6 +368,26 @@ test('validate: 覆盖名称、模式、路由、分隔符与边界/重叠/父�
     DEFAULT_OPTIONS,
   )
   assert.ok(parentTooBig.defaultParentSize)
+
+  // 后端最终约束：PARENT_CHILD 下 parent_size >= chunk_size
+  const parentLtChunk = validatePipelineForm(
+    validForm({ defaultMode: 'PARENT_CHILD', defaultChunkSize: '512', defaultParentSize: '256' }),
+    DEFAULT_OPTIONS,
+  )
+  assert.ok(parentLtChunk.defaultParentSize)
+  assert.equal(
+    validatePipelineForm(
+      validForm({ defaultMode: 'GENERAL', defaultChunkSize: '512', defaultParentSize: '256' }),
+      DEFAULT_OPTIONS,
+    ).defaultParentSize,
+    undefined,
+  )
+  // 后端边界：chunk 32–4096、parent 32–32768、overlap ≤ 50%、分段符长度 ≤ 8
+  assert.ok(validatePipelineForm(validForm({ chunkSizeMin: '16' }), DEFAULT_OPTIONS).chunkSizeMin)
+  assert.ok(validatePipelineForm(validForm({ chunkSizeMax: '5000', defaultChunkSize: '128' }), DEFAULT_OPTIONS).chunkSizeMax)
+  assert.ok(validatePipelineForm(validForm({ parentSizeMin: '16' }), DEFAULT_OPTIONS).parentSizeMin)
+  assert.ok(validatePipelineForm(validForm({ overlapMaxPercent: '60' }), DEFAULT_OPTIONS).overlapMaxPercent)
+  assert.ok(validatePipelineForm(validForm({ separatorMaxLength: '9' }), DEFAULT_OPTIONS).separatorMaxLength)
 
   const overlapTooBig = validatePipelineForm(
     validForm({ defaultChunkSize: '100', overlapMaxPercent: '20', defaultOverlap: '30' }),
@@ -406,6 +488,12 @@ test('error mapping: COMMON-0422 字段路径（policy/bounds/default_*）映射
   assert.equal(mapPipelineErrorField('policy.default_chunk_size'), 'defaultChunkSize')
   assert.equal(mapPipelineErrorField('bounds.overlap_max_ratio'), 'overlapMaxPercent')
   assert.equal(mapPipelineErrorField('policy.bounds.parent_size_max'), 'parentSizeMax')
+  assert.equal(mapPipelineErrorField('defaults.parent_size'), 'defaultParentSize')
+  assert.equal(mapPipelineErrorField('default.chunk_size'), 'defaultChunkSize')
+  assert.equal(mapPipelineErrorField('defaults.separator'), 'defaultSeparator')
+  assert.equal(mapPipelineErrorField('bounds.chunk_size_min'), 'chunkSizeMin')
+  assert.equal(mapPipelineErrorField('bounds.parent_size_min'), 'parentSizeMin')
+  assert.equal(mapPipelineErrorField('llm_failure_policy'), 'llmFailurePolicy')
   assert.equal(mapPipelineErrorField('model_route_key'), 'modelRouteKey')
   assert.equal(mapPipelineErrorField('unknown'), null)
 

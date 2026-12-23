@@ -480,6 +480,10 @@ export function hydratePipelineForm(pipeline: unknown, options: PipelineOptions)
   const d = p ? policy.defaults : options.defaults
   const b = p ? policy.bounds : options.bounds
   const routeKey = p ? pick(p, ['modelRouteKey', 'model_route_key']) : undefined
+  const rawFailure = String(d.llmFailurePolicy ?? '').toUpperCase()
+  const failurePolicy = options.failurePolicies.some((f) => f.value === rawFailure)
+    ? rawFailure
+    : options.failurePolicies[0]?.value ?? 'FALLBACK'
   return {
     name: p ? str(p.name) : '',
     description: p ? str(p.description) : '',
@@ -492,7 +496,7 @@ export function hydratePipelineForm(pipeline: unknown, options: PipelineOptions)
     defaultChunkSize: String(d.chunkSize),
     defaultOverlap: String(d.overlap),
     defaultParentSize: String(d.parentSize),
-    llmFailurePolicy: d.llmFailurePolicy,
+    llmFailurePolicy: failurePolicy,
     chunkSizeMin: String(b.chunkSizeMin),
     chunkSizeMax: String(b.chunkSizeMax),
     overlapMaxPercent: ratioToPercent(b.overlapMaxRatio),
@@ -540,8 +544,8 @@ export function validatePipelineForm(form: PipelineForm, options?: PipelineOptio
   }
 
   const separatorsMax = intField(form.separatorMaxLength, '分段符最大长度', errors, 'separatorMaxLength')
-  if (separatorsMax !== null && (separatorsMax < 1 || separatorsMax > 32)) {
-    errors.separatorMaxLength = '分段符最大长度需在 1–32 之间'
+  if (separatorsMax !== null && (separatorsMax < 1 || separatorsMax > 8)) {
+    errors.separatorMaxLength = '分段符最大长度需在 1–8 之间'
   }
   const maxSepLen = separatorsMax !== null && separatorsMax >= 1 ? separatorsMax : 8
   const separator = String(form.defaultSeparator ?? '')
@@ -555,13 +559,21 @@ export function validatePipelineForm(form: PipelineForm, options?: PipelineOptio
   const chunkMax = intField(form.chunkSizeMax, '每段最大字数上限', errors, 'chunkSizeMax')
   const parentMin = intField(form.parentSizeMin, '父段最小字数', errors, 'parentSizeMin')
   const parentMax = intField(form.parentSizeMax, '父段最大字数上限', errors, 'parentSizeMax')
-  if (chunkMin !== null && chunkMin < 1) errors.chunkSizeMin = '每段最小字数必须 ≥ 1'
-  if (chunkMax !== null && chunkMax < 1) errors.chunkSizeMax = '每段最大字数上限必须 ≥ 1'
+  if (chunkMin !== null && (chunkMin < 32 || chunkMin > 4096)) {
+    errors.chunkSizeMin = '每段最小字数需在 32–4096 之间'
+  }
+  if (chunkMax !== null && (chunkMax < 32 || chunkMax > 4096)) {
+    errors.chunkSizeMax = '每段最大字数上限需在 32–4096 之间'
+  }
   if (chunkMin !== null && chunkMax !== null && chunkMin > chunkMax) {
     errors.chunkSizeMin = '每段最小字数不能大于最大字数上限'
   }
-  if (parentMin !== null && parentMin < 1) errors.parentSizeMin = '父段最小字数必须 ≥ 1'
-  if (parentMax !== null && parentMax < 1) errors.parentSizeMax = '父段最大字数上限必须 ≥ 1'
+  if (parentMin !== null && (parentMin < 32 || parentMin > 32768)) {
+    errors.parentSizeMin = '父段最小字数需在 32–32768 之间'
+  }
+  if (parentMax !== null && (parentMax < 32 || parentMax > 32768)) {
+    errors.parentSizeMax = '父段最大字数上限需在 32–32768 之间'
+  }
   if (parentMin !== null && parentMax !== null && parentMin > parentMax) {
     errors.parentSizeMin = '父段最小字数不能大于最大字数上限'
   }
@@ -572,8 +584,8 @@ export function validatePipelineForm(form: PipelineForm, options?: PipelineOptio
     errors.overlapMaxPercent = '重叠上限比例必须是数字'
   } else {
     ratio = Number(pctText) / 100
-    if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
-      errors.overlapMaxPercent = '重叠上限比例需在 0–100 之间'
+    if (!Number.isFinite(ratio) || ratio < 0 || ratio > 0.5) {
+      errors.overlapMaxPercent = '重叠上限比例需在 0–50 之间'
       ratio = null
     }
   }
@@ -592,11 +604,18 @@ export function validatePipelineForm(form: PipelineForm, options?: PipelineOptio
       errors.defaultParentSize = `默认父段最大字数需在 ${parentMin}–${parentMax} 之间`
     }
   }
+  // 后端约束：PARENT_CHILD 下 parent_size >= chunk_size
+  if (form.defaultMode === 'PARENT_CHILD' && parentSize !== null && chunkSize !== null && parentSize < chunkSize) {
+    errors.defaultParentSize = '父子分段下默认父段最大字数不能小于默认每段最大字数'
+  }
   if (overlap !== null && chunkSize !== null && chunkSize > 0) {
     if (overlap < 0) {
       errors.defaultOverlap = '默认相邻段重叠字数不能为负数'
     } else {
-      const cap = ratio !== null ? Math.floor(chunkSize * ratio) : Math.floor(chunkSize / 2)
+      const cap = Math.min(
+        Math.floor(chunkSize / 2),
+        ratio !== null ? Math.floor(chunkSize * ratio) : Math.floor(chunkSize / 2),
+      )
       if (overlap > cap) {
         errors.defaultOverlap =
           ratio !== null
@@ -738,6 +757,16 @@ const FIELD_ALIASES: Record<string, keyof PipelineForm> = {
   defaults: 'defaultMode',
   bounds: 'chunkSizeMin',
   policy: 'defaultMode',
+  // 后端 canonical 字段路径末段（defaults.parent_size / bounds.chunk_size_min / policy.xxx 等）
+  mode: 'defaultMode',
+  separator_preset: 'defaultSeparatorPreset',
+  separatorpreset: 'defaultSeparatorPreset',
+  separator: 'defaultSeparator',
+  chunk_size: 'defaultChunkSize',
+  overlap: 'defaultOverlap',
+  parent_size: 'defaultParentSize',
+  allowed_modes: 'defaultMode',
+  allowedmodes: 'defaultMode',
 }
 
 export function mapPipelineErrorField(field: string): keyof PipelineForm | null {
