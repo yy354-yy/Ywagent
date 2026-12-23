@@ -269,6 +269,23 @@ test('文件卡片组件包含三态、下载按钮与无障碍/动效降级静�
   assert.ok(aiText.includes("emit('downloadError'"))
 })
 
+test('用户上传附件卡有 serverId 时升级鉴权下载且保留预览/移除', () => {
+  const card = readFileSync(new URL('../src/components/chat/AttachmentCard.vue', import.meta.url), 'utf8')
+  for (const token of ['canDownload', 'downloading', "emit('download')", 'canPreview', "emit('preview')", "emit('remove')"]) {
+    assert.ok(card.includes(token), `AttachmentCard.vue 缺少 ${token}`)
+  }
+  const bubble = readFileSync(new URL('../src/components/chat/UserBubble.vue', import.meta.url), 'utf8')
+  for (const token of ['serverId', "inject<", "'chatDownload'", ':can-download="!!serverId && !!downloader"', '@download="download(index, name)"', '@preview="opener(index)?.()"']) {
+    assert.ok(bubble.includes(token), `UserBubble.vue 缺少 ${token}`)
+  }
+  const stream = readFileSync(new URL('../src/components/chat/MessageStream.vue', import.meta.url), 'utf8')
+  assert.ok(stream.includes(':server-id="rows[0].serverId"'))
+  const view = readFileSync(new URL('../src/views/ChatView.vue', import.meta.url), 'utf8')
+  assert.ok(view.includes("provide('chatDownload'"))
+  assert.ok(view.includes('downloadConversationAttachment'))
+  assert.ok(view.includes('serverId: result.messageId'))
+})
+
 test('正文 Markdown 产物下载链接只拦截鉴权下载路径', () => {
   assert.equal(isAgentArtifactDownloadHref('/api/v1/agent-artifacts/pub-1/download'), true)
   assert.equal(isAgentArtifactDownloadHref('/api/v1/agent-artifacts/art%205/download?x=1'), true)

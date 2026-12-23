@@ -63,7 +63,7 @@ watch([() => session.sessionId, () => session.messages.length], ([id], [old]) =>
   <div ref="stream" class="stream" :class="{ 'is-empty': !sending && !turns.length }" role="log" aria-live="polite" @scroll.passive="track">
     <div ref="content" class="stream-body">
       <template v-for="rows in turns" :key="rows[0].id">
-        <UserBubble v-if="rows[0].parts[0]?.kind === 'user'" :message-id="rows[0].id" v-bind="rows[0].parts[0]" />
+        <UserBubble v-if="rows[0].parts[0]?.kind === 'user'" :message-id="rows[0].id" :server-id="rows[0].serverId" v-bind="rows[0].parts[0]" />
         <article v-else class="assistant-turn">
           <img src="/ops-logo.png" alt="" width="38" height="38" />
           <div class="answer">

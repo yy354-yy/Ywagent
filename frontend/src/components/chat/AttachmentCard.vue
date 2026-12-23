@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { CircleAlert, Eye, FileImage, FileSpreadsheet, FileText, RotateCw, X } from 'lucide-vue-next'
+import { CircleAlert, Download, Eye, FileImage, FileSpreadsheet, FileText, LoaderCircle, RotateCw, X } from 'lucide-vue-next'
 
 const props = defineProps<{
   name: string
   size?: number
   canPreview?: boolean
+  canDownload?: boolean
+  downloading?: boolean
   removable?: boolean
   disabled?: boolean
   retryable?: boolean
@@ -15,7 +17,7 @@ const props = defineProps<{
   percent?: number
   truncated?: boolean
 }>()
-const emit = defineEmits<{ preview: []; retry: []; remove: [] }>()
+const emit = defineEmits<{ preview: []; download: []; retry: []; remove: [] }>()
 const ext = computed(() => /\.([^.]+)$/.exec(props.name)?.[1].toUpperCase() ?? '文件')
 const image = computed(() => ['PNG', 'JPG', 'JPEG', 'WEBP'].includes(ext.value))
 const excel = computed(() => ['XLSX', 'XLSM'].includes(ext.value))
@@ -42,6 +44,10 @@ const sizeText = computed(() => {
         </span>
       </span>
       <Eye v-if="canPreview && !removable" :size="16" aria-hidden="true" />
+    </button>
+    <button v-if="canDownload" class="action" type="button" :title="downloading ? '正在下载…' : `下载 ${name}`"
+      :aria-label="downloading ? `正在下载 ${name}` : `下载 ${name}`" :disabled="downloading" @click="emit('download')">
+      <LoaderCircle v-if="downloading" class="spin" :size="16" /><Download v-else :size="16" />
     </button>
     <button v-if="error && retryable" class="action" type="button" title="重试" :aria-label="`重试 ${name}`" :disabled="disabled" @click="emit('retry')"><RotateCw :size="16" /></button>
     <button v-if="removable" class="action" type="button" title="移除" :aria-label="`移除 ${name}`" :disabled="disabled" @click="emit('remove')"><X :size="16" /></button>
@@ -80,5 +86,7 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px }
 .meta, .reason { font-size: 12px; line-height: 17px }
 .reason { flex-basis: 100%; margin-top: 4px; overflow-wrap: anywhere }
 progress { position: absolute; bottom: 1px; width: calc(100% - 20px); height: 3px; accent-color: var(--brand) }
-@media (prefers-reduced-motion: reduce) { .attachment-card { transition: none } }
+.spin { animation: attachment-spin 0.9s linear infinite }
+@keyframes attachment-spin { to { transform: rotate(360deg) } }
+@media (prefers-reduced-motion: reduce) { .attachment-card { transition: none } .spin { animation: none } }
 </style>

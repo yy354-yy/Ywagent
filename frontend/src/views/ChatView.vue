@@ -2,7 +2,7 @@
 import { computed, inject, onUnmounted, provide, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
 import { useConversationFiles } from '@/composables/conversationFiles'
 import { makeRequestId, request } from '@/api/client'
-import { cancelRun as cancelRunApi, downloadChatFile, fetchConversationMessages, selectCandidateSet } from '@/api/endpoints'
+import { cancelRun as cancelRunApi, downloadChatFile, downloadConversationAttachment, fetchConversationMessages, selectCandidateSet } from '@/api/endpoints'
 import { MOCK_RUN_ID } from '@/api/mock'
 import type { PreparedAttachment } from '@/composables/attachmentQueue'
 import ContentDock from '@/components/chat/ContentDock.vue'
@@ -72,6 +72,18 @@ provide('chatAttachment', (id: string, index: number) => {
   if (historical) return () => dock.value?.openHistory(historical)
   const file = chatFile(id, index)
   if (file) return () => preview(file, getParts(id).find(a => a.file === file && a.text)?.text)
+})
+provide('chatDownload', (id: string, serverId: string | undefined, index: number, name: string) => {
+  const conversationId = session.sessionId
+  if (!conversationId || !serverId) return undefined
+  return async () => {
+    try {
+      error.value = ''
+      await downloadConversationAttachment(conversationId, serverId, index, name || 'attachment')
+    } catch (err) {
+      error.value = err instanceof Error ? err.message : '附件下载失败，请稍后重试'
+    }
+  }
 })
 const documents = computed(() => {
   const files = new Map<File, string>()
@@ -166,6 +178,7 @@ async function onSend(text: string, attachments: PreparedAttachment[], accepted:
       session.sessionId = result.conversationId
       if (fresh && !session.conversationTitle) session.conversationTitle = (text.trim() || files[0]?.name || '').slice(0, 40)
       session.sendUser(text, files.map(file => file.name))
+      Object.assign(session.messages.at(-1)!, { serverId: result.messageId })
       if (files.length) {
         sent.set(session.messages.at(-1)!.id, attachments)
         void archive.archive(result.conversationId, result.messageId, files)

@@ -1,20 +1,30 @@
 <script setup lang="ts">
-import { computed, inject } from 'vue'
+import { computed, inject, ref } from 'vue'
 import AttachmentCard from './AttachmentCard.vue'
 import { useAuthStore } from '@/stores/auth'
-const props = defineProps<{ who: string; text: string; attachments?: string[]; messageId?: string }>()
+const props = defineProps<{ who: string; text: string; attachments?: string[]; messageId?: string; serverId?: string }>()
 const lookup = inject<(id: string, index: number) => (() => void) | undefined>('chatAttachment')
+const downloader = inject<(id: string, serverId: string | undefined, index: number, name: string) => (() => Promise<void>) | undefined>('chatDownload')
 const file = inject<(id: string, index: number) => File | undefined>('chatFile')
 const auth = useAuthStore()
 const initial = computed(() => Array.from(auth.me?.displayName || auth.me?.username || props.who || '我')[0])
+const downloading = ref<number | null>(null)
 function opener(index: number) { return lookup?.(props.messageId ?? '', index) }
+async function download(index: number, name: string) {
+  if (downloading.value != null) return
+  const run = downloader?.(props.messageId ?? '', props.serverId, index, name)
+  if (!run) return
+  downloading.value = index
+  try { await run() } finally { if (downloading.value === index) downloading.value = null }
+}
 </script>
 <template>
   <article class="user-turn">
     <div class="request">
       <div v-if="text" class="question">{{ text }}</div>
       <AttachmentCard v-for="(name,index) in attachments" :key="index" :name="name" :size="file?.(messageId ?? '',index)?.size"
-        :can-preview="!!opener(index)" @preview="opener(index)?.()" />
+        :can-preview="!!opener(index)" :can-download="!!serverId && !!downloader" :downloading="downloading === index"
+        @preview="opener(index)?.()" @download="download(index, name)" />
     </div>
     <span class="user-icon" :aria-label="who">{{ initial }}</span>
   </article>
