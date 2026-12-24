@@ -1,6 +1,7 @@
-"""智能体生成文件产物 API（Item68）。
+"""智能体生成文件产物 API（Item68 / Item72）。
 
 - GET  /api/v1/agent-artifacts/{artifact_id}/download     鉴权下载（仅归属用户）
+- GET  /api/v1/agent-artifacts/{artifact_id}/preview      鉴权安全预览（docx 正文/表/图等，仅归属用户）
 - POST /api/v1/agent-artifacts/{artifact_id}/signed-url  鉴权后签发短时 MinIO 临时下载 URL
 - GET  /api/v1/agent-artifacts/{artifact_id}             产物元数据（仅归属用户）
 
@@ -10,6 +11,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, Response
+from fastapi.responses import JSONResponse
 
 from backend.core.modules.agent_artifact.service import AgentArtifactService
 from backend.shared.security.deps import AuthContext, require_permission
@@ -30,6 +32,21 @@ def get_artifact(
     svc = _service()
     row = svc.get_artifact(artifact_id, user.user_id)
     return {"data": svc.artifact_view(row)}
+
+
+@router.get("/{artifact_id}/preview")
+def preview_artifact(
+    artifact_id: str,
+    user: AuthContext = Depends(_chat),
+) -> JSONResponse:
+    data = _service().preview(artifact_id, user.user_id)
+    return JSONResponse(
+        {"data": data},
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/{artifact_id}/download")

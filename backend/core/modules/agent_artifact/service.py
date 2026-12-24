@@ -38,6 +38,7 @@ from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
 
 from .models import AgentArtifact
+from .preview import build_artifact_preview
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +422,23 @@ class AgentArtifactService:
             raise ApiError("COMMON-0500", details={
                 "resource": "agent_artifact", "reason": "storage_read_failed"}) from exc
         return row, data
+
+    def preview(self, artifact_id: str, user_id: int) -> dict[str, Any]:
+        """Item72：仅归属用户可读的安全预览；不返回对象存储公开链接。"""
+        row, data = self.download(artifact_id, user_id)
+        info = build_artifact_preview(
+            filename=row.filename,
+            extension=row.extension,
+            content_type=row.content_type,
+            data=data,
+        )
+        return {
+            "artifact_id": row.public_id,
+            "name": row.filename,
+            **info,
+            "download_url": f"/api/v1/agent-artifacts/{row.public_id}/download",
+            "preview_url": f"/api/v1/agent-artifacts/{row.public_id}/preview",
+        }
 
     def signed_url(self, artifact_id: str, user_id: int,
                    expires_s: int | None = None) -> dict[str, Any]:

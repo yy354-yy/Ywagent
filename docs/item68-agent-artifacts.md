@@ -44,7 +44,8 @@
 8. Item71：写码模型输出提取加固（剥离 think 块、解包 JSON/HTML 包装、兼容 ```/````/~~~ 与 python/python3 围栏、带说明文字与裸代码）；知识库上文 `[1]` 引用角标/参考资料仅作文字依据，禁止进入 Python 标识符/文件名，保留核心数值；无代码/截断/上游失败提示均明确要求只返回闭合 ```python 代码块且不夹带解释/引用/JSON/HTML；
    模型多轮仍无产物（含上游空响应/超时/HTTP 500）时，若目标为 Word/docx，按清洗后的上文确定性生成 docx 脚本（标题/正文/表格/数值/参考资料，matplotlib 图表写临时目录并 add_picture 内嵌），仍经同一 `ToolExecutor`/沙箱/产物契约落地，并标记 `ctx.state["artifact_fallback"]=true`；Compose 如实说明按上文生成、未编造，不出现“模型未返回可执行代码/生成失败”死文案或失败卡片。
 9. Item71 决策快路径与兜底：明确文件载体请求（Item69 语义）且 `artifact.python_generate` 未关闭时，在调用决策模型前直接产出 `action=TOOL_QUERY/tool=artifact.python_generate`（`decision_type=RULE_FASTPATH`、`fallback_reason=explicit_artifact_fastpath`、`params={instruction,title}`），不等待决策模型；普通“报告/图表/模拟数据”不命中。决策超时（`decision=None`）、模型不可用/无效 JSON 等失败兜底时，明确文件请求改走 ARTIFACT 并保留原因后缀 `+explicit_artifact_fallback`（如 `decision_timeout+explicit_artifact_fallback`）；助手显式关闭工具时不走 ARTIFACT。决策相位硬超时依据本地只读日志/用量证据（决策 CHAT 单次 17.8~20.5s，偶发重试总耗时更长）由 15s 适度放宽至 25s；Compose 与文字降级在输出前校验并拦截否认平台文件生成/导出能力的话术，替换为如实下载链接或可行动下一步。
-10. Item72 产物默认文件名语义化（`backend/shared/common/artifact_naming.py` + `ArtifactGenerateNode` + `AgentArtifactService`）：默认文件名主体按“显式业务 title → 本次用户请求主题 → 会话上文最新报告标题（H1/加粗/标题：/引号标题，过滤章节小标题）→ 带日期兜底 `智能整理_YYYYMMDD`”提炼；禁止裸 `报告/分析报告/新建文档` 等通用占位名与口误 `生策划给你`。写入文件名前执行 NFKC、去扩展名、去除 Windows 非法字符/控制字符/路径分隔符、去首尾点号空格、主体限长 60 字符、Windows 保留名规避；保留产物真实扩展名（docx/pdf/pptx/xlsx/csv/png/jpg/md/txt 等），同批重名大小写不敏感追加 `_2/_3`。已是语义化业务名（如 `数据库连接压力事件根因分析报告_模拟数据.docx`）保留原名；通用/口误/空名替换为语义主题。`ArtifactGenerateNode` 通过工具参数 `filename/title` 传递语义主题，`AgentArtifactService` 落库前统一改名，产物视图 `name/filename`、对象键、下载 `Content-Disposition` 使用同一文件名。
+10. Item72 产物默认文件名语义化（`backend/shared/common/artifact_naming.py` + `ArtifactGenerateNode` + `AgentArtifactService`）：默认文件名主体按“显式业务 title → 本次用户请求主题 → 会话上文最新报告标题（H1/加粗/标题：/引号标题，过滤章节小标题）→ 带日期兜底 `智能整理_YYYYMMDD`”提炼；禁止裸 `报告/分析报告/新建文档` 等通用占位名与口误 `生策划给你`。写入文件名前执行 NFKC、去扩展名、去除 Windows 非法字符/控制字符/路径分隔符、去首尾点号空格、主体限长 60 字符、Windows 保留名规避；保留产物真实扩展名（docx/pdf/pptx/xlsx/csv/png/jpg/md/txt 等），同批/同会话重名大小写不敏感追加 `_2/_3`。已是语义化业务名（如 `数据库连接压力事件根因分析报告_模拟数据.docx`）保留原名；通用/口误/空名替换为语义主题。`ArtifactGenerateNode` 通过工具参数 `filename/title` 传递语义主题，`AgentArtifactService` 落库前统一改名，产物视图 `name/filename`、对象键、下载 `Content-Disposition` 使用同一文件名。
+11. Item72 产物安全预览（`backend/core/modules/agent_artifact/preview.py` + `GET /api/v1/agent-artifacts/{artifact_id}/preview`）：仅归属用户可读（越权/不存在统一 404 `COMMON-0404`），不返回公开链接；`blocks` 与前端 `WordReader.vue` 对齐（`heading/paragraph:{type,text}`、`table:{type,rows}`、`image:{type,src:"data:image/...;base64,...",alt}`）。docx 按文档顺序解析正文/标题/表格/内嵌栅格图；图片转 data URL；md/txt/csv 文本预览；pdf/xlsx/pptx 返回 `previewable=false` 提示下载。仅读取 OOXML 文档 XML/rels/本地 `word/media` 栅格图，拒绝 DOCTYPE/ENTITY、外链/非栅格/宏，限制 XML 8MB、图片 24 张/单张 8MB/总 24MB、正文元素 10000，避免 zip bomb 与超大响应。
 
 工具权限沿用 `agent:chat`；`tool_enabled["artifact.python_generate"]` 显式 `false` 可关闭（旧发布快照无需重发即可默认启用）。
 
@@ -90,6 +91,7 @@
 
 - `GET /api/v1/agent-artifacts/{artifact_id}` → `{data: {artifact_id, name, filename, extension, content_type, size, size_bytes, sha256, status, download_url}}`
 - `GET /api/v1/agent-artifacts/{artifact_id}/download` → 文件字节；响应头 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`、RFC 5987 `Content-Disposition`
+- `GET /api/v1/agent-artifacts/{artifact_id}/preview` → `{data: {artifact_id, name, filename, extension, content_type, size, preview_type, previewable, blocks, truncated, message, download_url, preview_url}}`；仅归属用户可读，响应头 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`；docx/图片/文本返回 `blocks`，pdf/xlsx/pptx 返回 `previewable=false` + 下载提示
 - `POST /api/v1/agent-artifacts/{artifact_id}/signed-url`，请求体 `{"expiresS": 300}`（兼容 `expires_s`，缺省取配置 TTL，30–3600 钳制）
   → `{data: {artifact_id, filename, url, expires_in, expires_at}}`
 - 会话历史 `GET /api/v1/conversations/{id}/messages`：assistant 消息顶层带 `artifacts` 数组（同产物视图，`status=READY`）与 `artifact_result`（`{ok, rounds, error?}`，仅存在时返回；失败历史可读 `ok:false/error`，不返回失败 artifact 行），供刷新后文件卡片/下载。
@@ -132,6 +134,7 @@
 ## 6. 测试与验证命令
 
 ```powershell
+C:\Python314\python.exe -m pytest tests/test_item72_artifact_naming.py tests/test_item72_artifact_preview.py -q
 C:\Python314\python.exe -m pytest tests/test_item68_agent_artifact.py tests/test_item69_artifact_fixes.py -q
 C:\Python314\python.exe -m pytest tests/test_agent_decision.py tests/test_free_query.py tests/test_item66_phase2.py tests/test_conversation_delete.py tests/test_message_attachments.py tests/test_migrations.py -q
 C:\Python314\python.exe -m alembic -c alembic.ini heads
