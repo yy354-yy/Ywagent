@@ -194,6 +194,14 @@ def build_sandbox_env(workdir: str, tmpdir: str) -> dict[str, str]:
         "PYTHONDONTWRITEBYTECODE": "1",
         "MPLBACKEND": "Agg",
         "MPLCONFIGDIR": os.path.join(tmpdir, "matplotlib"),
+        # OpenBLAS 默认按宿主逻辑核数创建线程，沙箱 Job Object 下会因线程栈/内存
+        # 预留在导入 numpy/matplotlib 时随机失败（OpenBLAS error: Memory allocation）。
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "VECLIB_MAXIMUM_THREADS": "1",
+        "BLIS_NUM_THREADS": "1",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",

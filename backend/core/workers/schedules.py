@@ -55,6 +55,7 @@ BEAT_REGISTRY: list[BeatEntry] = [
     BeatEntry("absence_rule_evaluator", 0, "rule_version:{id}:asset:{id}:absence:{seq}", "同规则同资产单活", "backlog", "C", "M3"),
     BeatEntry("risk.forecast", 3600, "risk:{indicator}:{asset}:{hour}", "单活", "backlog", "C", "M4"),
     BeatEntry("risk.missed_scan", 3600, "risk:{indicator}:{asset}:{hour}", "单活", "backlog", "C", "M4"),
+    BeatEntry("agent_artifact.purge", 90 * 86400, "purge:agent_artifact:{date}", "单活", "latest", "C", "M4"),
 ]
 
 # 任务码 → 登记项（ContextTask 单活锁接入用，M0-TK-08）
@@ -75,7 +76,7 @@ def build_beat_schedule(stage: str = "M0") -> dict:
         "partition.maintainer", "probe.heartbeat_scan", "probe.offline_scan",
         "probe.credential_expire_scan", "alert.receive_log_purge",
         "alert.archive", "agent.archive", "document.index_consistency",
-        "graph.build_purge",
+        "graph.build_purge", "agent_artifact.purge",
     }
     schedule: dict = {}
     for entry in BEAT_REGISTRY:

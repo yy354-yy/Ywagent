@@ -41,6 +41,8 @@ from .decision import (
     capability_for_decision,
     context_reusable,
     decide,
+    explicit_artifact_decision,
+    explicit_artifact_fallback_decision,
 )
 from .graph import (
     Cancelled,
@@ -51,7 +53,12 @@ from .graph import (
 )
 
 TERMINAL_STATUSES = ("SUCCEEDED", "FAILED", "CANCELED", "INTERRUPTED")
-DECISION_TIMEOUT_S = 15          # 决策相位硬超时（超时降级 KNOWLEDGE_RETRIEVAL）
+# 决策相位硬超时（超时降级 KNOWLEDGE_RETRIEVAL）。Item71 只读证据：本地
+# _api.log/usage_log 显示 09:49:46、09:51:12、09:52:57 连续三次 decision_timeout，
+# 对应决策 CHAT 单次 latency 20.47s/17.8s（另有 13.4s 后重试再 13.8s，总 ~27s），
+# 属上游慢响应超过原 15s，非本地死锁；适度放宽至 25s，但根治仍是明确文件请求
+# 确定性快路径 + 超时/失败兜底改 ARTIFACT。
+DECISION_TIMEOUT_S = 25
 logger = logging.getLogger(__name__)
 
 
@@ -111,6 +118,39 @@ class AgentRuntime:
                 raise ApiError("AGENT-1401", details={"run_id": run_public_id})
             session.expunge(row)
             return row
+
+    def recover_orphan_runs(self, *, run_ids: list[int] | None = None) -> dict[str, int]:
+        """服务启动时收敛上一进程遗留的 RUNNING run/node（单 API 进程模型）。
+
+        - RUNNING/PENDING run → FAILED（error_json=AGENT-1420），写 finished_at；
+        - RUNNING node → FAILED，写 ended_at；含已终态 run 下残留的 RUNNING 节点；
+        - 不删除任何消息/产物/会话数据；run_ids 仅供测试限定范围。
+        """
+        now = utcnow()
+        err = {"code": "AGENT-1420", "message": "服务重启，运行已中断"}
+        with self._session() as session, session.begin():
+            run_q = select(AgentRun.run_id).where(AgentRun.status.in_(("RUNNING", "PENDING")))
+            node_q = select(AgentNodeRun.node_run_id).where(AgentNodeRun.status == "RUNNING")
+            if run_ids is not None:
+                run_q = run_q.where(AgentRun.run_id.in_(run_ids))
+                node_q = node_q.where(AgentNodeRun.run_id.in_(run_ids))
+            orphan_runs = list(session.scalars(run_q))
+            orphan_nodes = list(session.scalars(node_q))
+            if orphan_runs:
+                session.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id.in_(orphan_runs),
+                           AgentRun.status.in_(("RUNNING", "PENDING")))
+                    .values(status="FAILED", finished_at=now, updated_at=now,
+                            lease_owner=None, lease_until=None, error_json=err))
+            if orphan_nodes:
+                session.execute(
+                    update(AgentNodeRun)
+                    .where(AgentNodeRun.node_run_id.in_(orphan_nodes),
+                           AgentNodeRun.status == "RUNNING")
+                    .values(status="FAILED", ended_at=now, updated_at=now,
+                            error_json=err))
+        return {"runs": len(orphan_runs), "nodes": len(orphan_nodes)}
 
     # ---- 事件发射（07 §4：受限事件先 Guard；seq 落库再 publish） -------------
 
@@ -469,16 +509,25 @@ class AgentRuntime:
 
             return asyncio.run(_inner())
 
-        decision: dict[str, Any] | None = None
-        with anyio.move_on_after(DECISION_TIMEOUT_S):
-            # cancellable=True：超时立刻放弃等待（决策线程后台自然消亡），run 继续走降级链
-            decision = await anyio.to_thread.run_sync(_decide_sync, cancellable=True)
-        if decision is None:  # 超时放弃（决策线程后台继续/消亡，不阻塞本 run）
-            decision = {
-                "action": "KNOWLEDGE_RETRIEVAL", "decision_type": "FALLBACK",
-                "fallback_reason": "decision_timeout", "confidence": 0.0,
-                "duration_ms": DECISION_TIMEOUT_S * 1000,
-            }
+        # Item71 根因：明确文件请求不依赖决策模型，先走确定性 ARTIFACT 快路径，
+        # 避免决策模型偶发慢响应/超时被硬兜底成 KNOWLEDGE_RETRIEVAL 而绕过 Word 生成。
+        decision: dict[str, Any] | None = explicit_artifact_decision(
+            ctx.message_text, assistant)
+        if decision is None:
+            with anyio.move_on_after(DECISION_TIMEOUT_S):
+                # cancellable=True：超时立刻放弃等待（决策线程后台自然消亡），run 继续走降级链
+                decision = await anyio.to_thread.run_sync(_decide_sync, cancellable=True)
+            if decision is None:  # 超时放弃（决策线程后台继续/消亡，不阻塞本 run）
+                decision = {
+                    "action": "KNOWLEDGE_RETRIEVAL", "decision_type": "FALLBACK",
+                    "fallback_reason": "decision_timeout", "confidence": 0.0,
+                    "duration_ms": DECISION_TIMEOUT_S * 1000,
+                }
+            # 决策超时/模型异常等失败兜底也必须把明确文件请求改走 ARTIFACT。
+            fallback_decision = explicit_artifact_fallback_decision(
+                decision, ctx.message_text, assistant)
+            if fallback_decision is not None:
+                decision = fallback_decision
         action = str(decision.get("action") or "KNOWLEDGE_RETRIEVAL")
         # 动作 → 能力落点映射（CONTEXT_REUSE 先做时效+权限校验，过期回落检索）
         if action == "CONTEXT_REUSE":
@@ -504,7 +553,12 @@ class AgentRuntime:
         except Exception:  # noqa: BLE001 —— 诊断日志绝不阻断运行
             pass
         routes = assistant.get("capability_routes") or {}
-        ctx.state["route_key"] = routes.get(resolved) or routes.get(resolved.removeprefix("PLAN_")) or routes.get("QA")
+        if resolved == "ARTIFACT":
+            # 文件生成写码优先专用 ARTIFACT 路由，未单独配置时沿用 CHAT/QA 路由。
+            ctx.state["route_key"] = (
+                routes.get("ARTIFACT") or routes.get("CHAT") or routes.get("QA"))
+        else:
+            ctx.state["route_key"] = routes.get(resolved) or routes.get(resolved.removeprefix("PLAN_")) or routes.get("QA")
         decision["resolved_capability"] = resolved
         emit_lifecycle("node.completed", {
             "node_id": "decision", "status": "SUCCEEDED",
@@ -661,6 +715,13 @@ class AgentRuntime:
                 update(AgentRun)
                 .where(AgentRun.run_id == run_pk, AgentRun.status.notin_(TERMINAL_STATUSES))
                 .values(**values)
+            )
+            # 终态收尾时同步关闭残留 RUNNING 节点（如取消打断写码节点），避免审计抽屉长期转圈
+            session.execute(
+                update(AgentNodeRun)
+                .where(AgentNodeRun.run_id == run_pk, AgentNodeRun.status == "RUNNING")
+                .values(status="FAILED", ended_at=utcnow(), updated_at=utcnow(),
+                        error_json={"code": "AGENT-1420", "message": "运行已终止"})
             )
 
     def _append_assistant_message(

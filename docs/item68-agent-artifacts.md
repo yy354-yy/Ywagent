@@ -41,6 +41,11 @@
    模型文字也不可用时确定性兜底输出包含“需求要点/文字版说明/下一步”的可用文字整理（不输出“无法生成/生成失败”死文案）；
 7. 最终消息落库后调用 `ArtifactContract.bind_message(run_id, message_public_id)` 回填 `message_id/conversation_id`；
    工具成功时 `ToolExecutor` 调用 `link_invocation(run_id, invocation_id)` 回填 `tool_invocation_id`。
+8. Item71：写码模型输出提取加固（剥离 think 块、解包 JSON/HTML 包装、兼容 ```/````/~~~ 与 python/python3 围栏、带说明文字与裸代码）；知识库上文 `[1]` 引用角标/参考资料仅作文字依据，禁止进入 Python 标识符/文件名，保留核心数值；无代码/截断/上游失败提示均明确要求只返回闭合 ```python 代码块且不夹带解释/引用/JSON/HTML；
+   模型多轮仍无产物（含上游空响应/超时/HTTP 500）时，若目标为 Word/docx，按清洗后的上文确定性生成 docx 脚本（标题/正文/表格/数值/参考资料，matplotlib 图表写临时目录并 add_picture 内嵌），仍经同一 `ToolExecutor`/沙箱/产物契约落地，并标记 `ctx.state["artifact_fallback"]=true`；Compose 如实说明按上文生成、未编造，不出现“模型未返回可执行代码/生成失败”死文案或失败卡片。
+9. Item71 决策快路径与兜底：明确文件载体请求（Item69 语义）且 `artifact.python_generate` 未关闭时，在调用决策模型前直接产出 `action=TOOL_QUERY/tool=artifact.python_generate`（`decision_type=RULE_FASTPATH`、`fallback_reason=explicit_artifact_fastpath`、`params={instruction,title}`），不等待决策模型；普通“报告/图表/模拟数据”不命中。决策超时（`decision=None`）、模型不可用/无效 JSON 等失败兜底时，明确文件请求改走 ARTIFACT 并保留原因后缀 `+explicit_artifact_fallback`（如 `decision_timeout+explicit_artifact_fallback`）；助手显式关闭工具时不走 ARTIFACT。决策相位硬超时依据本地只读日志/用量证据（决策 CHAT 单次 17.8~20.5s，偶发重试总耗时更长）由 15s 适度放宽至 25s；Compose 与文字降级在输出前校验并拦截否认平台文件生成/导出能力的话术，替换为如实下载链接或可行动下一步。
+10. Item72 产物默认文件名语义化（`backend/shared/common/artifact_naming.py` + `ArtifactGenerateNode` + `AgentArtifactService`）：默认文件名主体按“显式业务 title → 本次用户请求主题 → 会话上文最新报告标题（H1/加粗/标题：/引号标题，过滤章节小标题）→ 带日期兜底 `智能整理_YYYYMMDD`”提炼；禁止裸 `报告/分析报告/新建文档` 等通用占位名与口误 `生策划给你`。写入文件名前执行 NFKC、去扩展名、去除 Windows 非法字符/控制字符/路径分隔符、去首尾点号空格、主体限长 60 字符、Windows 保留名规避；保留产物真实扩展名（docx/pdf/pptx/xlsx/csv/png/jpg/md/txt 等），同批/同会话重名大小写不敏感追加 `_2/_3`。已是语义化业务名（如 `数据库连接压力事件根因分析报告_模拟数据.docx`）保留原名；通用/口误/空名替换为语义主题。`ArtifactGenerateNode` 通过工具参数 `filename/title` 传递语义主题，`AgentArtifactService` 落库前统一改名，产物视图 `name/filename`、对象键、下载 `Content-Disposition` 使用同一文件名。
+11. Item72 产物安全预览（`backend/core/modules/agent_artifact/preview.py` + `GET /api/v1/agent-artifacts/{artifact_id}/preview`）：仅归属用户可读（越权/不存在统一 404 `COMMON-0404`），不返回公开链接；`blocks` 与前端 `WordReader.vue` 对齐（`heading/paragraph:{type,text}`、`table:{type,rows}`、`image:{type,src:"data:image/...;base64,...",alt}`）。docx 按文档顺序解析正文/标题/表格/内嵌栅格图；图片转 data URL；md/txt/csv 文本预览；pdf/xlsx/pptx 返回 `previewable=false` 提示下载。仅读取 OOXML 文档 XML/rels/本地 `word/media` 栅格图，拒绝 DOCTYPE/ENTITY、外链/非栅格/宏，限制 XML 8MB、图片 24 张/单张 8MB/总 24MB、正文元素 10000，避免 zip bomb 与超大响应。
 
 工具权限沿用 `agent:chat`；`tool_enabled["artifact.python_generate"]` 显式 `false` 可关闭（旧发布快照无需重发即可默认启用）。
 
@@ -71,6 +76,8 @@
 | --- | --- | --- |
 | `OPS_AGENT_ARTIFACT_BUCKET` | `agent-artifacts` | 产物 MinIO bucket（自动创建） |
 | `OPS_AGENT_ARTIFACT_SIGN_TTL_S` | `300` | 临时签名默认有效期秒（30–3600） |
+| `OPS_AGENT_ARTIFACT_RETENTION_DAYS` | `90` | 产物保留天数（1–3650）；beat 每 90 天执行一次清理任务 |
+| `OPS_AGENT_ARTIFACT_PURGE_BATCH` | `200` | 清理任务每批处理行数（1–1000） |
 | `OPS_AGENT_ARTIFACT_MAX_FILES` | `20` | 单次产物文件数上限（硬顶 100） |
 | `OPS_AGENT_ARTIFACT_MAX_FILE_BYTES` | `20971520` | 单文件上限（硬顶 200MB） |
 | `OPS_AGENT_ARTIFACT_MAX_TOTAL_BYTES` | `52428800` | 总大小上限（硬顶 500MB） |
@@ -86,6 +93,7 @@
 
 - `GET /api/v1/agent-artifacts/{artifact_id}` → `{data: {artifact_id, name, filename, extension, content_type, size, size_bytes, sha256, status, download_url}}`
 - `GET /api/v1/agent-artifacts/{artifact_id}/download` → 文件字节；响应头 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`、RFC 5987 `Content-Disposition`
+- `GET /api/v1/agent-artifacts/{artifact_id}/preview` → `{data: {artifact_id, name, filename, extension, content_type, size, preview_type, previewable, blocks, truncated, message, download_url, preview_url}}`；仅归属用户可读，响应头 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`；docx/图片/文本返回 `blocks`，pdf/xlsx/pptx 返回 `previewable=false` + 下载提示
 - `POST /api/v1/agent-artifacts/{artifact_id}/signed-url`，请求体 `{"expiresS": 300}`（兼容 `expires_s`，缺省取配置 TTL，30–3600 钳制）
   → `{data: {artifact_id, filename, url, expires_in, expires_at}}`
 - 会话历史 `GET /api/v1/conversations/{id}/messages`：assistant 消息顶层带 `artifacts` 数组（同产物视图，`status=READY`）与 `artifact_result`（`{ok, rounds, error?}`，仅存在时返回；失败历史可读 `ok:false/error`，不返回失败 artifact 行），供刷新后文件卡片/下载。
@@ -122,12 +130,13 @@
 3. **隔离门禁（P1 发布阻断，不可跳过）**：当前父进程（API/worker 内执行 run 的进程）与沙箱子进程同 OS 账号、持有 DB/MinIO/JWT/Redis 配置，开发 Windows 同账号属弱隔离；生产必须：Windows 使用独立低权限本地账号运行沙箱/父进程 + NTFS ACL 拒绝读取仓库、`config`、`.env`、密钥与备份目录 + 防火墙禁出站；或 Linux 使用专用低权限用户/独立容器（非 root、只读根文件系统、`--network=none` 或出站拒绝、cgroup v2 限内存/CPU/pids）+ 禁出站；禁止与 API 同账号/同权限运行。后续迭代迁独立执行 worker/队列。
 4. **权限与开关**：工具默认使用 `agent:chat`，旧助手（含已发布快照）未显式 `tool_enabled["artifact.python_generate"]=false` 时自动启用；生产仅向可信运维用户授予 `agent:chat`，不需要时显式关闭该工具；`signed-url` 返回短时 MinIO 预签名地址，MinIO 端点不得公网暴露/不得记录到日志或缓存，前端优先使用 Bearer 下载。
 5. **并发/超时/资源**：按容量设置 `OPS_AGENT_PY_TIMEOUT_S`（默认 120，上限 300）、`OPS_AGENT_PY_MAX_TIMEOUT_S=300`、`OPS_AGENT_PY_MAX_CONCURRENCY`（默认 1，最大 2）、`OPS_AGENT_CODE_MAX_ROUNDS`（默认 3，硬顶 5）、`OPS_AGENT_PY_MEMORY_MB`（默认 512，硬顶 4096）、`OPS_AGENT_PY_WORKSPACE_ROOT` 与 `OPS_AGENT_ARTIFACT_*` 限额；注意并发信号量仅进程内（多 API 实例不保证全局 1–2）、取消 run 不会立即杀子进程、Linux 正常退出不 killpg 后台子进程、Windows Job 缺 ActiveProcessLimit/JobMemory 且 Popen 后才 Assign、Linux rlimit 仅 AS/CPU（P1-2 遗留，上线前收口或书面接受）。
-6. **产物清理与生命周期**：当前无 `expires_at`/410/自动清理定时任务；运维需制定保留策略，定期按 `agent_artifact` 行与 MinIO `agent-artifacts` 对象清单清理过期/孤儿产物（精确 ID/对象键，保留 `audit_log` 不删），会话删除不会自动删除已生成产物；下载为整文件读入内存（单文件 ≤20MB），高并发场景需评估内存与限流。
+6. **产物清理与生命周期**：默认保留 90 天（`OPS_AGENT_ARTIFACT_RETENTION_DAYS` 可调，1–3650）；`agent_artifact.purge` 每 90 天由 beat 执行一次，仅扫描 `agent-artifact` 专用 bucket 且对象键以 `agent-artifacts/` 开头的过期记录，先严格删除 MinIO 对象、再删除 `agent_artifact` 行；明确排除知识库原件桶 `ops-originals`（键前缀 `knowledge/`），不会删除知识库源文件。对象删除失败时保留 DB 行由下一轮重试。清理不删除 `audit_log`，会话删除不会自动删除已生成产物；下载为整文件读入内存（单文件 ≤20MB），高并发场景需评估内存与限流。
 7. **验收与留证**：执行单轮真实 CHAT 冒烟（生成 docx/pptx/xlsx/中文图表、检查 SSE `files.ready`、历史 `artifacts`、鉴权下载与未认证 401/不存在 404），记录迁移/备份/清理/基线前后证据；本机已验证项与覆盖缺口（`signed-url`、失败重试/错误回传、非本人 token 404 仅单测覆盖，未做真实 E2E）见交付报告。
 
 ## 6. 测试与验证命令
 
 ```powershell
+C:\Python314\python.exe -m pytest tests/test_item72_artifact_naming.py tests/test_item72_artifact_preview.py -q
 C:\Python314\python.exe -m pytest tests/test_item68_agent_artifact.py tests/test_item69_artifact_fixes.py -q
 C:\Python314\python.exe -m pytest tests/test_agent_decision.py tests/test_free_query.py tests/test_item66_phase2.py tests/test_conversation_delete.py tests/test_message_attachments.py tests/test_migrations.py -q
 C:\Python314\python.exe -m alembic -c alembic.ini heads
@@ -141,3 +150,19 @@ lint-imports
 节点 stderr 回传重试/最大轮次/硬顶/缺失代码/files.ready/最终 Markdown 链接；决策路由与提示词开关；ToolExecutor `run_id` 传递与调用关联；API 下载与签名参数（`expiresS`）；会话历史 artifacts 透传；迁移链唯一 head。
 Item69 单测：原句（生成模拟数据用图表表示/给我个报告）误触发守卫降级 GENERATION、明确文件载体保留 artifact；决策提示词含明确载体规则与反例；fence/裸代码/带解释文字/空内容解析；空代码多轮提示与错误信息互异；先 `text.delta` 后 `files.ready`、历史正文前缀先于卡片；失败不发 `file.failed`、Compose 文字降级（模型文字/确定性安全说明均无“文件生成失败”死文案）。
 真实端到端已于 2026-12-24 负责人协调窗口、服务重启及迁移后执行：单轮真实 CHAT（现有模型路由，非 mock）4/4 PASS——生成 docx（35,683B）/pptx（29,645B）/xlsx（5,219B）/中文图表 docx（68,186B，内嵌 1080×675 PNG；同轮另产 1 张图表 PNG，共 5 产物/4 主卡片），验证卡片/SSE `files.ready`/历史 `artifacts`/鉴权下载 200 与响应头/sha256/size/未认证 401/不存在 404/`tool_invocation` 成功；清理两遍 `ok=true`、`residual=0`，DB/MinIO 恢复基线（`audit_log` 未删）。未做真实 E2E 的覆盖缺口：`signed-url` 签名链接、失败重试/错误回传（真实模型多轮）、非本人 token 越权 404（由 Item68 单测覆盖）；证据与完整交付报告见 E2E 证据目录（`ITEM68_FINAL_REPORT.md`、`*_report.json`、`*_cleanup_report.json`、`samples/`）。
+
+## 7. Item73：确定性 docx→PDF 与写码输出上限提升
+
+- **确定性转换**：用户说“把这个文件/这个报告/这份报告 生成 pdf / 转换成 pdf”且当前会话存在 ACTIVE docx 时，`ArtifactGenerateNode` 先调用 `artifact` 契约的 `convert_docx_to_pdf(args, run_token, run_id)`（不进入写码模型/沙箱）；`AgentArtifactService.convert_docx_to_pdf` 按当前 run 所属会话查最近 ACTIVE docx（校验 `user_id` 归属，显式 `source_artifact_id` 同样校验），经现有 MinIO/store 读取，`backend/core/modules/agent_artifact/pdf_convert.py` 用 python-docx 解析标题/正文/表格/内嵌图片，reportlab 5.2.0 在内存重建 A4 PDF（CJK 字体优先 `msyh.ttc`/`simhei.ttf`，Linux Noto/WQY，缺失回退 `STSong-Light`），再复用 `_persist` 落 MinIO/DB 与现有 `artifact_view`、`files.ready` 卡片/`bind_message` 绑定。
+- **文件名/鉴权**：沿用源 docx 语义 stem + `.pdf`（源名是通用占位时用请求语义主题，显式“命名/另存为/文件名”优先请求名），继续复用 Item72 的非法字符清洗/限长/同会话 `_2` 防重名；下载与预览仍走现有归属鉴权接口。普通“生成新 PDF/Word+PDF”请求不触发转换。
+- **失败兜底**：无可用源 docx、越权/非 docx、读取/解析/转换失败或超过 30s 保护时返回结构化失败并继续原写码 PDF 路径，不卡住请求。
+- **写码上限**：`decision.ARTIFACT_CODE_MAX_TOKENS_DEFAULT` 由 8192 提高到 16384（`OPS_AGENT_CODE_MAX_TOKENS` 可覆盖，钳制 1024~32768）；`AsyncModelGateway.chat_stream_trace` 保留 `finish_reason`，`_write_code` 检测 `finish_reason=length` 或未闭合围栏截断后，下一轮自动调用 `next_artifact_code_max_tokens` 升限（至少翻倍/加 4096，封顶 32768），重试提示明确要求精简/复用/完整闭合并标注本轮 `max_tokens`；PDF/长报告系统提示增加精简约束。
+- **孤儿恢复**：确认 5904448 已有启动 `recover_orphan_runs()`（RUNNING/PENDING run 及残留 RUNNING node → FAILED `AGENT-1420`，清理 `lease_owner/lease_until`，含 `tests/test_item71_orphan_recovery.py`）已覆盖单 API 进程重启场景，未重复实现；启动测试回归通过。
+- **依赖**：`pyproject.toml` dependencies 增补 `reportlab>=5.0,<6`（本地 5.2.0 已验证 `msyh.ttc` 中文字体注册）；当前仓库无 `requirements*.txt`，部署依赖以 `pyproject.toml` 为准。
+- **测试命令**：
+  ```powershell
+  C:\Python314\python.exe -m pytest tests/test_item73_pdf_conversion.py tests/test_item73_max_tokens.py tests/test_item71_orphan_recovery.py -q
+  C:\Python314\python.exe -m pytest tests/test_item72_artifact_naming.py tests/test_item72_artifact_preview.py tests/test_item69_artifact_fixes.py -q
+  C:\Python314\python.exe tests/check_contracts.py
+  ```
+

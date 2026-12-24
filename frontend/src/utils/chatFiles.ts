@@ -276,6 +276,19 @@ function buildAuthEndpoint(file: ChatFileItem, _ctx: ChatFileContext): string {
   return ''
 }
 
+/**
+ * Item72：生成文件预览只走鉴权下载端点，绝不使用临时签名/对象存储 URL。
+ * 无鉴权路径（仅有签名 URL 或非 READY 状态）返回空串，由调用方给出下载兜底。
+ */
+export function chatFilePreviewPath(file: ChatFileItem): string {
+  if (file.status !== 'ready' || !file.downloadable) return ''
+  if (file.fileId) return `/api/v1/agent-artifacts/${encodeURIComponent(file.fileId)}/download`
+  const authPath = /^\/api\/v1\/agent-artifacts\/[^/?#]+\/download(?:\?[^#]*)?$/
+  if (authPath.test(file.downloadPath)) return file.downloadPath
+  if (authPath.test(file.downloadUrl)) return file.downloadUrl
+  return ''
+}
+
 /** 解析下载方式：优先临时签名链接（过期即禁用），其次鉴权端点（带 Bearer 拉取）。 */
 export function resolveChatFileDownload(
   file: ChatFileItem,

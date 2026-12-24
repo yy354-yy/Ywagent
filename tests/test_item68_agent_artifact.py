@@ -675,8 +675,8 @@ def test_compose_success_appends_markdown_links_and_emits_delta(monkeypatch):
     anyio.run(ComposeNode().execute, ctx)
     text = ctx.state["text"]
     assert "报告已生成。" in text
-    assert "[巡检报告.docx](/api/v1/agent-artifacts/a1/download)" in text
-    assert any(e == "text.delta" and "巡检报告.docx" in p["text"] for e, p in events)
+    assert "/api/v1/agent-artifacts/a1/download" not in text
+    assert not any(e == "text.delta" and "生成的文件：" in p["text"] for e, p in events)
 
 
 # ---------------------------------------------------------------------------

@@ -6,8 +6,10 @@ const props = defineProps<{ file: File; text?: string; target?: ReaderTarget; ac
 const PdfReader = defineAsyncComponent(() => import('./FileReaderPdf.vue'))
 const kind = computed(() => fileKind(props.file))
 const WordReader = defineAsyncComponent(() => import('./WordReader.vue'))
+const ExcelReader = defineAsyncComponent(() => import('./ExcelReader.vue'))
 const isWord = computed(() => /\.docx$/i.test(props.file.name) || props.file.type.includes('wordprocessingml'))
-const isText = computed(() => !isWord.value && kind.value !== 'image' && kind.value !== 'pdf')
+const isExcel = computed(() => /\.xls[mx]$/i.test(props.file.name) || /spreadsheetml/i.test(props.file.type))
+const isText = computed(() => !isWord.value && !isExcel.value && kind.value !== 'image' && kind.value !== 'pdf')
 const viewport = ref<HTMLElement>()
 const lines = shallowRef<string[]>([])
 const loading = ref(false)
@@ -180,6 +182,7 @@ watch([() => props.file, () => kind.value === 'office' || kind.value === 'unknow
   <section class="file-reader" :aria-label="file.name">
     <PdfReader v-if="kind === 'pdf'" :file="file" :state="state" :target="target" :active="active" />
     <WordReader v-else-if="isWord" :file="file" :text="text" :state="state" :target="target" :active="active" />
+    <ExcelReader v-else-if="isExcel" :file="file" :text="text" :state="state" :target="target" :active="active" />
     <template v-else>
       <p v-if="kind === 'office' || kind === 'unknown'" class="reader-note">
         {{ kind === 'office' ? '暂不支持原版式预览。' : '此格式暂不支持原样预览。' }}

@@ -241,8 +241,30 @@ export async function downloadFile(path: string, fallbackName = 'attachment'): P
   const blob = await res.blob()
   let filename = fallbackName
   const disposition = res.headers.get('Content-Disposition') ?? ''
-  const match = /filename="?([^";]+)"?/i.exec(disposition)
-  if (match) filename = decodeURIComponent(match[1])
+  // RFC 5987 filename* 优先，避免 ASCII 回退文件名（如 2024________.docx）覆盖语义文件名
+  const star = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i.exec(disposition)
+  if (star) {
+    try {
+      filename = decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''))
+    } catch {
+      /* 非法百分号编码时保留 fallbackName */
+    }
+  } else {
+    const plain = /filename\s*=\s*"([^"]*)"|filename\s*=\s*([^;]+)/i.exec(disposition)
+    const raw = (plain?.[1] ?? plain?.[2] ?? '').trim()
+    if (raw) {
+      let decoded = raw
+      try {
+        decoded = decodeURIComponent(raw)
+      } catch {
+        decoded = raw
+      }
+      // 仅当 fallback 缺失/占位或服务端给出非 ASCII 名时才用 plain，避免 ASCII 回退覆盖调用方语义名
+      if (/[^\x00-\x7f]/.test(decoded) || !fallbackName || fallbackName === 'attachment') {
+        filename = decoded
+      }
+    }
+  }
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url

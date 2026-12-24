@@ -29,6 +29,13 @@ class ArtifactContractAdapter:
         return self._svc().generate_python(
             args, user_id=int(ctx.user_id), run_id=run_id)
 
+    def convert_docx_to_pdf(
+        self, args: dict[str, Any], run_token: str, run_id: int | None = None,
+    ) -> dict[str, Any]:
+        ctx = contracts_mod.resolve_auth_context(run_token)
+        return self._svc().convert_docx_to_pdf(
+            args, user_id=int(ctx.user_id), run_id=run_id)
+
     def link_invocation(self, run_id: int | None, invocation_id: int | None) -> None:
         self._svc().link_invocation(run_id, invocation_id)
 

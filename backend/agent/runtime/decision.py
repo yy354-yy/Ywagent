@@ -26,6 +26,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
+from backend.shared.common.artifact_naming import extract_topic_from_request
 from backend.shared.common.errors import ApiError
 
 from .graph import needs_retrieval
@@ -50,7 +51,7 @@ ACTIONS: tuple[str, ...] = (
 ARTIFACT_TOOL = "artifact.python_generate"
 ARTIFACT_MAX_ROUNDS_DEFAULT = 3
 ARTIFACT_MAX_ROUNDS_HARD = 5
-ARTIFACT_CODE_MAX_TOKENS_DEFAULT = 8192
+ARTIFACT_CODE_MAX_TOKENS_DEFAULT = 16384
 ARTIFACT_CODE_MAX_TOKENS_MIN = 1024
 ARTIFACT_CODE_MAX_TOKENS_HARD = 32768
 
@@ -71,6 +72,44 @@ def is_explicit_artifact_request(message_text: str) -> bool:
     return bool(_ARTIFACT_EXT_RE.search(text) or _ARTIFACT_CARRIER_RE.search(text))
 
 
+_FASTPATH_CLAUSE_RE = re.compile(r"[。！？；\n,，]+")
+_FASTPATH_NEGATION_RE = re.compile(
+    r"(?:不要|不得|不能|禁止|请勿|无需|不需要|不用|不必|勿|别|不调用|不生成|"
+    r"不导出|不保存|不下载|不输出|不要调用|不是)")
+_FASTPATH_REQUEST_RE = re.compile(
+    r"(?:生成|导出|下载|保存|另存|输出|转成|转为|转|做成|整理成|制作|写|给|发|"
+    r"提供|(?<!不)要|(?<!不)需要|来)"
+    r"[^。！？；\n，,]{0,24}?"
+    r"(?:word|ppt|excel|csv|pdf|markdown|document|file|presentation|slides?|"
+    r"文档|文件|幻灯片|演示文稿|下载链接|下载地址|下载文件)"
+    r"|\.(?:docx?|pptx?|xlsx?|csv|pdf|png|jpe?g|md|txt)(?![A-Za-z0-9])",
+    re.IGNORECASE)
+
+
+def is_explicit_artifact_fastpath_request(message_text: str) -> bool:
+    """Item71 快路径守卫：只识别“明确的文件生成/导出请求”。
+
+    与 is_explicit_artifact_request（Item69 事后守卫，任何载体词都命中）不同，
+    这里要求同一子句内出现请求动词+文件载体/扩展名，并排除否定子句
+    （如“不要生成任何文件”/“不要调用文件生成工具”），避免长知识库上文/
+    普通报告里的“文档/文件/导出/表格”把首轮报告误路由到 ARTIFACT。
+    """
+    text = str(message_text or "").strip()
+    if not text:
+        return False
+    for clause in _FASTPATH_CLAUSE_RE.split(text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        for match in _FASTPATH_REQUEST_RE.finditer(clause):
+            prefix = clause[max(0, match.start() - 16):match.start()]
+            if (_FASTPATH_NEGATION_RE.search(prefix)
+                    or prefix.rstrip().endswith(("不", "别", "勿", "未"))):
+                continue
+            return True
+    return False
+
+
 def _is_artifact_decision(decision: dict[str, Any]) -> bool:
     if decision.get("action") != "TOOL_QUERY":
         return False
@@ -78,6 +117,92 @@ def _is_artifact_decision(decision: dict[str, Any]) -> bool:
         return True
     return any(isinstance(step, dict) and step.get("tool") == ARTIFACT_TOOL
                for step in (decision.get("plan") or []))
+
+
+def artifact_tool_enabled(assistant: dict[str, Any] | None) -> bool:
+    """assistant 是否启用 artifact.python_generate（与 enabled_tools 语义一致）。"""
+    enabled = (assistant or {}).get("tool_enabled")
+    if enabled is None:
+        return True
+    if isinstance(enabled, dict):
+        return enabled.get(ARTIFACT_TOOL) is not False
+    if isinstance(enabled, (list, tuple, set, frozenset)):
+        return ARTIFACT_TOOL in enabled
+    return True
+
+
+def _artifact_title(message_text: str) -> str:
+    """Item72：从明确文件请求提炼语义主题；无法提炼时保留 Item71 的“分析报告”提示。
+
+    注意：该值只是决策阶段提示，运行期 ArtifactGenerateNode 会用主题/上文重新
+    派生语义文件名，通用占位名与口误不会作为最终产物文件名。
+    """
+    return extract_topic_from_request(str(message_text or "")) or "分析报告"
+
+
+def explicit_artifact_decision(
+    message_text: str,
+    assistant: dict[str, Any] | None,
+    *,
+    decision_type: str = "RULE_FASTPATH",
+    fallback_reason: str = "explicit_artifact_fastpath",
+    confidence: float = 1.0,
+    reason: str = "rule_fastpath:explicit_artifact",
+) -> dict[str, Any] | None:
+    """Item71：明确文件请求的确定性 ARTIFACT 决策（不依赖决策模型/15s超时）。
+
+    仅当用户明确要求可下载文件载体（Item69 语义）且 assistant 启用
+    artifact.python_generate 时返回；普通报告/图表/模拟数据仍返回 None。
+    """
+    text = str(message_text or "").strip()
+    if not text or not is_explicit_artifact_fastpath_request(text):
+        return None
+    if not artifact_tool_enabled(assistant):
+        return None
+    enabled_tools = (assistant or {}).get("tool_enabled")
+    if not isinstance(enabled_tools, dict):
+        enabled_tools = None
+    decision = validate_decision(
+        {"action": "TOOL_QUERY", "tool": ARTIFACT_TOOL,
+         "params": {"instruction": text, "title": _artifact_title(text)}},
+        enabled_tools=enabled_tools,
+    )
+    decision.update({
+        "decision_type": decision_type,
+        "fallback_reason": fallback_reason,
+        "confidence": confidence,
+        "reason": reason,
+        "duration_ms": 0,
+    })
+    return decision
+
+
+def explicit_artifact_fallback_decision(
+    decision: dict[str, Any] | None,
+    message_text: str,
+    assistant: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Item71：决策超时/模型异常等失败兜底时，明确文件请求强制改走 ARTIFACT。"""
+    if not isinstance(decision, dict):
+        return None
+    fallback_reason = str(decision.get("fallback_reason") or "")
+    decision_type = str(decision.get("decision_type") or "").upper()
+    is_failure_fallback = (
+        decision_type == "FALLBACK"
+        or fallback_reason.startswith(
+            ("decision_timeout", "model_unavailable", "decision_invalid", "no_gateway"))
+    )
+    if not is_failure_fallback:
+        return None
+    base = fallback_reason or "decision_fallback"
+    return explicit_artifact_decision(
+        message_text,
+        assistant,
+        decision_type="FALLBACK",
+        fallback_reason=f"{base}+explicit_artifact_fallback",
+        confidence=0.0,
+        reason="rule_fastpath:explicit_artifact_fallback",
+    )
 
 TOOL_WHITELIST: tuple[str, ...] = (
     "metric.query",
@@ -103,9 +228,10 @@ def artifact_max_rounds() -> int:
 
 
 def artifact_code_max_tokens() -> int:
-    """写码模型输出上限（OPS_AGENT_CODE_MAX_TOKENS，默认 8192，钳制 1024~32768）。
+    """写码模型输出上限（OPS_AGENT_CODE_MAX_TOKENS，默认 16384，钳制 1024~32768）。
 
-    Item69 根因：默认 4096 会把较长报告代码截断（未闭合围栏）。默认提高到 8192，
+    Item69 根因：默认 4096 会把较长报告代码截断（未闭合围栏），先提高到 8192；
+    Item73 继续提高到 16384，并配合截断/ finish_reason=length 后自动升限重试。
     允许按当前模型/部署能力通过环境变量调整，同时写码提示要求精简代码。
     """
     raw = os.environ.get("OPS_AGENT_CODE_MAX_TOKENS")
@@ -117,6 +243,18 @@ def artifact_code_max_tokens() -> int:
         return ARTIFACT_CODE_MAX_TOKENS_DEFAULT
     return max(ARTIFACT_CODE_MAX_TOKENS_MIN,
                min(value, ARTIFACT_CODE_MAX_TOKENS_HARD))
+
+
+def next_artifact_code_max_tokens(current: int | None = None) -> int:
+    """Item73：上一轮截断后下一轮升限，至少翻倍并留足余量，不超过硬上限。"""
+    base = artifact_code_max_tokens()
+    try:
+        cur = int(current) if current is not None else base
+    except (TypeError, ValueError):
+        cur = base
+    cur = max(ARTIFACT_CODE_MAX_TOKENS_MIN,
+              min(cur, ARTIFACT_CODE_MAX_TOKENS_HARD))
+    return min(max(cur * 2, cur + 4096), ARTIFACT_CODE_MAX_TOKENS_HARD)
 
 # 各工具必填参数提示（决策/续步提示词向模型说明；executor input_schema.required 的镜像）
 TOOL_PARAM_HINTS: dict[str, str] = {
@@ -550,6 +688,10 @@ async def decide(
     anyio：宿主传入 anyio 模块（避免本模块顶层依赖）。
     """
     started = time.monotonic()
+    artifact_fast = explicit_artifact_decision(message_text, assistant)
+    if artifact_fast is not None:
+        artifact_fast["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return artifact_fast
     fast = fast_path(message_text)
     if fast is not None and fast.get("action") == "DIRECT_ANSWER":
         fast["duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -630,11 +772,16 @@ async def decide(
             }
     except ApiError as exc:
         fallback["fallback_reason"] = f"decision_invalid:{exc.details.get('reason') if isinstance(exc.details, dict) else exc.code}"
-        return fallback
+        # Item71：即使在这里直接降级，明确文件请求仍应改走 ARTIFACT。
+        artifact_fallback = explicit_artifact_fallback_decision(
+            fallback, message_text, assistant)
+        return artifact_fallback or fallback
     except Exception as exc:  # noqa: BLE001 —— 模型/网络异常统一降级
         logger.debug("decision call failed: %s", exc, exc_info=True)
         fallback["fallback_reason"] = f"model_unavailable:{type(exc).__name__}"
-        return fallback
+        artifact_fallback = explicit_artifact_fallback_decision(
+            fallback, message_text, assistant)
+        return artifact_fallback or fallback
     decision["decision_type"] = "MODEL"
     decision["duration_ms"] = int((time.monotonic() - started) * 1000)
     return decision

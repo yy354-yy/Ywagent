@@ -345,6 +345,8 @@ def declare_default_tools(registry: ToolRegistry) -> None:
                 "code": {"type": "string",
                          "description": "完整可执行 Python 代码；用当前工作目录相对路径写最终文件"},
                 "title": {"type": "string", "description": "产物主题（可选）"},
+                "filename": {"type": "string",
+                             "description": "期望产物默认文件名/主题名（可选；服务端按真实扩展名安全清洗并去重）"},
                 "timeout_s": {"type": "number",
                               "description": "执行秒数（默认120，最大300）"},
             },

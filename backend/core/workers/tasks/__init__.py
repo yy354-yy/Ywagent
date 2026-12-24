@@ -2,6 +2,7 @@
 
 from backend.core.workers.tasks.absence_tasks import absence_rule_evaluator  # noqa: F401  # M3-06
 from backend.core.workers.tasks.alerts import delivery_rescan  # noqa: F401  # M1-AL delivery.rescan
+from backend.core.workers.tasks.artifact_tasks import agent_artifact_purge  # noqa: F401  # M4 文件到期清理
 from backend.core.workers.tasks.diagnosis import diagnosis_execute  # noqa: F401
 from backend.core.workers.tasks.document import (  # noqa: F401  # M2-KN-02/04 q.document
     document_index_consistency,

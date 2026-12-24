@@ -1523,6 +1523,74 @@ class AsyncModelGateway(ModelGateway):
         )
         self._breaker_success(route)
 
+    async def chat_stream_trace(
+        self, messages: list[dict], *, route_key: str | None = None,
+        usage_ctx: dict[str, Any] | None = None, **kw: Any,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Item73：流式增量 + 最终 finish_reason（保持 chat_stream 原接口兼容）。
+
+        yield {"type": "delta", "text": piece}；流正常结束后 yield
+        {"type": "finish", "finish_reason": "stop"|"length"|...}。
+        """
+        route = self.resolve(CAPABILITY_CHAT, route_key)
+        started = time.monotonic()
+        payload: dict[str, Any] = {"model": route.model_name, "messages": messages, "stream": True}
+        if route.max_tokens is not None:
+            payload["max_tokens"] = route.max_tokens
+        else:
+            payload["max_tokens"] = getattr(self._settings, "llm_max_tokens_default", 2048)
+        payload.update(kw)
+        self._breaker_check(route)
+        client = self._async_client_factory(route.base_url, "model")
+        completion_chars = 0
+        finish_reason: str | None = None
+        try:
+            async with client.stream(
+                "POST", f"{route.base_url.rstrip('/')}/chat/completions",
+                json=payload, headers=self._headers(route),
+            ) as resp:
+                if resp.status_code >= 300:
+                    self._breaker_fail(route)
+                    _raise_unavailable("chat_stream_trace", resp.status_code)
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[len("data:"):].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = json.loads(data)
+                    choice = ((chunk.get("choices") or [{}])[0] or {})
+                    if choice.get("finish_reason") is not None:
+                        finish_reason = str(choice.get("finish_reason"))
+                    delta_obj = choice.get("delta") or {}
+                    reasoning = delta_obj.get("reasoning_content") or ""
+                    if reasoning:
+                        completion_chars += len(reasoning)
+                        yield {"type": "reasoning", "text": reasoning}
+                    piece = delta_obj.get("content") or ""
+                    if piece:
+                        completion_chars += len(piece)
+                        yield {"type": "delta", "text": piece}
+        except ApiError:
+            self._breaker_fail(route)
+            self._record_usage(route, CAPABILITY_CHAT, None, None, started, True,
+                               failed=True, usage_ctx=usage_ctx)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._record_usage(route, CAPABILITY_CHAT, None, None, started, True,
+                               failed=True, usage_ctx=usage_ctx)
+            self._breaker_fail(route)
+            raise ApiError(ERR_UNAVAILABLE, details={
+                "op": "chat_stream_trace", "reason": str(exc)}) from exc
+        self._record_usage(
+            route, CAPABILITY_CHAT,
+            _estimate_messages_tokens(messages),
+            max(1, completion_chars // _ESTIMATED_CHARS_PER_TOKEN) if completion_chars else 0,
+            started, estimated=True, usage_ctx=usage_ctx,
+        )
+        self._breaker_success(route)
+        yield {"type": "finish", "finish_reason": finish_reason or "stop"}
+
     async def chat_stream_parts(
         self, messages: list[dict], *, route_key: str | None = None,
         usage_ctx: dict[str, Any] | None = None, **kw: Any,

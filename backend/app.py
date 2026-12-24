@@ -122,6 +122,17 @@ def create_app(settings: Any | None = None) -> FastAPI:
     container: EngineContainer = build_agent(register_engines(EngineContainer()))
     app.state.engines = container
 
+    # 服务重启后上一进程遗留的 RUNNING run/node 无执行者：启动即收敛为 FAILED，
+    # 前端重连 SSE 会收到 run.interrupted 并停止等待（不删除任何历史/产物数据）。
+    try:
+        from backend.agent.api.state import get_runtime
+
+        recovered = get_runtime().recover_orphan_runs()
+        if recovered.get("runs") or recovered.get("nodes"):
+            logger.warning("recovered orphan agent runs on startup: %s", recovered)
+    except Exception:  # noqa: BLE001 —— 恢复失败不阻断启动，健康检查仍可发现组件状态
+        logger.warning("recover orphan agent runs failed", exc_info=True)
+
     # ---- /healthz ----
     @app.get("/healthz")
     def healthz() -> dict:
