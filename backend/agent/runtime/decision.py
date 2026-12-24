@@ -79,6 +79,83 @@ def _is_artifact_decision(decision: dict[str, Any]) -> bool:
     return any(isinstance(step, dict) and step.get("tool") == ARTIFACT_TOOL
                for step in (decision.get("plan") or []))
 
+
+def artifact_tool_enabled(assistant: dict[str, Any] | None) -> bool:
+    """assistant 是否启用 artifact.python_generate（与 enabled_tools 语义一致）。"""
+    enabled = (assistant or {}).get("tool_enabled")
+    if enabled is None:
+        return True
+    if isinstance(enabled, dict):
+        return enabled.get(ARTIFACT_TOOL) is not False
+    if isinstance(enabled, (list, tuple, set, frozenset)):
+        return ARTIFACT_TOOL in enabled
+    return True
+
+
+def explicit_artifact_decision(
+    message_text: str,
+    assistant: dict[str, Any] | None,
+    *,
+    decision_type: str = "RULE_FASTPATH",
+    fallback_reason: str = "explicit_artifact_fastpath",
+    confidence: float = 1.0,
+    reason: str = "rule_fastpath:explicit_artifact",
+) -> dict[str, Any] | None:
+    """Item71：明确文件请求的确定性 ARTIFACT 决策（不依赖决策模型/15s超时）。
+
+    仅当用户明确要求可下载文件载体（Item69 语义）且 assistant 启用
+    artifact.python_generate 时返回；普通报告/图表/模拟数据仍返回 None。
+    """
+    text = str(message_text or "").strip()
+    if not text or not is_explicit_artifact_request(text):
+        return None
+    if not artifact_tool_enabled(assistant):
+        return None
+    enabled_tools = (assistant or {}).get("tool_enabled")
+    if not isinstance(enabled_tools, dict):
+        enabled_tools = None
+    decision = validate_decision(
+        {"action": "TOOL_QUERY", "tool": ARTIFACT_TOOL,
+         "params": {"instruction": text}},
+        enabled_tools=enabled_tools,
+    )
+    decision.update({
+        "decision_type": decision_type,
+        "fallback_reason": fallback_reason,
+        "confidence": confidence,
+        "reason": reason,
+        "duration_ms": 0,
+    })
+    return decision
+
+
+def explicit_artifact_fallback_decision(
+    decision: dict[str, Any] | None,
+    message_text: str,
+    assistant: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Item71：决策超时/模型异常等失败兜底时，明确文件请求强制改走 ARTIFACT。"""
+    if not isinstance(decision, dict):
+        return None
+    fallback_reason = str(decision.get("fallback_reason") or "")
+    decision_type = str(decision.get("decision_type") or "").upper()
+    is_failure_fallback = (
+        decision_type == "FALLBACK"
+        or fallback_reason.startswith(
+            ("decision_timeout", "model_unavailable", "decision_invalid", "no_gateway"))
+    )
+    if not is_failure_fallback:
+        return None
+    base = fallback_reason or "decision_fallback"
+    return explicit_artifact_decision(
+        message_text,
+        assistant,
+        decision_type="FALLBACK",
+        fallback_reason=f"{base}+explicit_artifact_fallback",
+        confidence=0.0,
+        reason="rule_fastpath:explicit_artifact_fallback",
+    )
+
 TOOL_WHITELIST: tuple[str, ...] = (
     "metric.query",
     "graph.query",
@@ -550,6 +627,10 @@ async def decide(
     anyio：宿主传入 anyio 模块（避免本模块顶层依赖）。
     """
     started = time.monotonic()
+    artifact_fast = explicit_artifact_decision(message_text, assistant)
+    if artifact_fast is not None:
+        artifact_fast["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return artifact_fast
     fast = fast_path(message_text)
     if fast is not None and fast.get("action") == "DIRECT_ANSWER":
         fast["duration_ms"] = int((time.monotonic() - started) * 1000)

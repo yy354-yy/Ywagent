@@ -41,6 +41,8 @@ from .decision import (
     capability_for_decision,
     context_reusable,
     decide,
+    explicit_artifact_decision,
+    explicit_artifact_fallback_decision,
 )
 from .graph import (
     Cancelled,
@@ -469,16 +471,25 @@ class AgentRuntime:
 
             return asyncio.run(_inner())
 
-        decision: dict[str, Any] | None = None
-        with anyio.move_on_after(DECISION_TIMEOUT_S):
-            # cancellable=True：超时立刻放弃等待（决策线程后台自然消亡），run 继续走降级链
-            decision = await anyio.to_thread.run_sync(_decide_sync, cancellable=True)
-        if decision is None:  # 超时放弃（决策线程后台继续/消亡，不阻塞本 run）
-            decision = {
-                "action": "KNOWLEDGE_RETRIEVAL", "decision_type": "FALLBACK",
-                "fallback_reason": "decision_timeout", "confidence": 0.0,
-                "duration_ms": DECISION_TIMEOUT_S * 1000,
-            }
+        # Item71 根因：明确文件请求不依赖决策模型，先走确定性 ARTIFACT 快路径，
+        # 避免决策模型偶发 >15s 超时被硬兜底成 KNOWLEDGE_RETRIEVAL 而绕过 Word 生成。
+        decision: dict[str, Any] | None = explicit_artifact_decision(
+            ctx.message_text, assistant)
+        if decision is None:
+            with anyio.move_on_after(DECISION_TIMEOUT_S):
+                # cancellable=True：超时立刻放弃等待（决策线程后台自然消亡），run 继续走降级链
+                decision = await anyio.to_thread.run_sync(_decide_sync, cancellable=True)
+            if decision is None:  # 超时放弃（决策线程后台继续/消亡，不阻塞本 run）
+                decision = {
+                    "action": "KNOWLEDGE_RETRIEVAL", "decision_type": "FALLBACK",
+                    "fallback_reason": "decision_timeout", "confidence": 0.0,
+                    "duration_ms": DECISION_TIMEOUT_S * 1000,
+                }
+            # 决策超时/模型异常等失败兜底也必须把明确文件请求改走 ARTIFACT。
+            fallback_decision = explicit_artifact_fallback_decision(
+                decision, ctx.message_text, assistant)
+            if fallback_decision is not None:
+                decision = fallback_decision
         action = str(decision.get("action") or "KNOWLEDGE_RETRIEVAL")
         # 动作 → 能力落点映射（CONTEXT_REUSE 先做时效+权限校验，过期回落检索）
         if action == "CONTEXT_REUSE":
