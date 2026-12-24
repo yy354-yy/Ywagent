@@ -23,8 +23,10 @@ const state = computed(() => {
   if (props.connection === 'offline') return '连接中断'
   if (props.connection === 'retrying') return '正在重连'
   if (props.canceling) return '正在停止'
-  if (props.run.answered) return '正在回答'
   const current = nodes.value.find(s => s.status === 'RUNNING' && !s.skipped)
+  // Item69：文件生成进行中即使已有前置引导文字，也优先展示“生成文件”阶段进度。
+  if (current?.node_id === 'artifact_generate') return label(current)
+  if (props.run.answered) return '正在回答'
   if (current) return label(current)
   return spent.value >= 30000 ? '仍在等待分析结果' : '等待响应'
 })

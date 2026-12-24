@@ -15,17 +15,9 @@ import {
   chatFileEventFromSse,
   chatFilesFromMessage,
   mergeChatFiles,
-  normalizeChatFile,
   removeGeneratingChatFiles,
   type ChatFileItem,
 } from '@/utils/chatFiles'
-
-/** 文件生成节点开始时的临时进度占位 id（真实文件事件/节点结束/运行终态后移除）。 */
-const GENERATING_FILE_ID = 'artifact-generating'
-/** 本地进度文案：不让界面停在静态“文件生成中”像卡住；最终失败由正文流式文案说明。 */
-const PROGRESS_PREPARING = '正在准备生成文件…'
-const PROGRESS_RETRY = '生成未完成，正在调整方案…'
-const PROGRESS_FINALIZING = '正在整理生成结果…'
 
 /** 常见运行失败码 → 值班可读文案（未知码不暴露内部细节） */
 const RUN_ERROR_TEXT: Record<string, string> = {
@@ -53,8 +45,6 @@ export const useSessionStore = defineStore('session', () => {
   const factCard = ref<FactCard | null>(null)
   const cancelRequested = ref(false)
   let runMessageStart = 0
-  /** 待展示的文件生成进度文案；仅在已有前置流式文字后才落成进度占位卡，避免占位卡早于文字出现。 */
-  let artifactProgress: string | null = null
 
   function ensureAiPart(): { msg: ChatMessage; part: Extract<MessagePart, { kind: 'ai' }> } {
     for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
@@ -100,7 +90,6 @@ export const useSessionStore = defineStore('session', () => {
     factCard.value = null
     candidateSet.value = null
     cancelRequested.value = false
-    artifactProgress = null
   }
 
   function setConnection(state: typeof connectionState.value) {
@@ -116,28 +105,13 @@ export const useSessionStore = defineStore('session', () => {
         (d.run_id !== undefined && d.run_id !== ev.runId) || (d.sequence !== undefined && d.sequence !== ev.id)) return
     lastSequence.value = ev.id
     updateTimeline(timeline, ev)
-    const nodeId = typeof d.node_id === 'string' ? d.node_id : ''
-    if (ev.event === 'node.started' && nodeId === 'artifact_generate' && d.skipped !== true) {
-      // Item69：节点开始只记录阶段进度；必须等后端前置 text.delta 到达（已有正文）后才展示进度占位，
-      // 避免占位卡早于文字出现。files.ready 替换为真实卡片，失败/终态直接清理，不留死卡片。
-      setArtifactProgress(PROGRESS_PREPARING)
-    }
-    if (ev.event === 'tool.completed' && d.tool_name === 'artifact.python_generate') {
-      const toolStatus = String(d.status ?? '').toUpperCase()
-      if (toolStatus === 'FAILED') setArtifactProgress(PROGRESS_RETRY)
-      else if (toolStatus === 'OK') setArtifactProgress(PROGRESS_FINALIZING)
-    }
-    if (ev.event === 'node.completed' && nodeId === 'artifact_generate') {
-      artifactProgress = null
-      removeGeneratingPlaceholder()
-    }
+    // Item69 最终契约：文件生成期间只通过后端前置文字流 + 运行时间线阶段状态体现，
+    // 前端不再提前创建“生成中”占位卡，files.ready 才插入真实文件卡片。
     const fileEvent = chatFileEventFromSse(ev.event, d)
     if (fileEvent) {
-      // Item69：失败/空代码/工具降级不展示“生成失败”死卡片（失败说明由正文内联文字承载），
-      // 同时清理本轮所有本地“生成中”占位。
-      artifactProgress = null
+      // 后端已不再发 file.failed；即使旧版事件到达也不生成“生成失败”死卡片，
+      // 仅清理历史兼容产生的生成中占位，失败说明由正文内联文字承载。
       if (fileEvent.files.some(file => file.status === 'failed')) clearRunGeneratingFiles()
-      else removeGeneratingPlaceholder()
       applyFileEvent(fileEvent.action, fileEvent.files.filter(file => file.status !== 'failed'))
       return
     }
@@ -158,8 +132,6 @@ export const useSessionStore = defineStore('session', () => {
       case 'text.delta': {
         const { part } = ensureAiPart()
         if (typeof d.text === 'string') part.text += d.text
-        // 前置文字已展示后，才把节点阶段进度落成占位卡（且始终排在正文之后）。
-        syncGeneratingPlaceholder()
         break
       }
       // Advance sequence for reasoning events without retaining any private content.
@@ -190,7 +162,6 @@ export const useSessionStore = defineStore('session', () => {
         connectionState.value = 'done'
         cancelRequested.value = false
         finishStreaming()
-        artifactProgress = null
         clearRunGeneratingFiles()
         break
       case 'run.failed': {
@@ -198,7 +169,6 @@ export const useSessionStore = defineStore('session', () => {
         connectionState.value = 'done'
         cancelRequested.value = false
         finishStreaming()
-        artifactProgress = null
         clearRunGeneratingFiles()
         const code = String(d.code ?? d.error_code ?? '')
         runNotice.value = Object.hasOwn(RUN_ERROR_TEXT, code) ? RUN_ERROR_TEXT[code] : '本次运行失败，请稍后重试'
@@ -209,7 +179,6 @@ export const useSessionStore = defineStore('session', () => {
         runStatus.value = 'failed'
         connectionState.value = 'done'
         finishStreaming()
-        artifactProgress = null
         clearRunGeneratingFiles()
         runNotice.value = d.error_code === 'AGENT-1420'
           ? '事件缓冲已过期，无法续传，请重新发送问题'
@@ -222,7 +191,6 @@ export const useSessionStore = defineStore('session', () => {
         connectionState.value = 'done'
         cancelRequested.value = false
         finishStreaming()
-        artifactProgress = null
         const reason = String(d.reason ?? '')
         if (reason === 'PERMISSION_REVOKED') {
           // 只清除本轮生成内容（runMessageStart 之后），保留用户提问
@@ -268,53 +236,7 @@ export const useSessionStore = defineStore('session', () => {
     pushPart({ kind: 'files', files: visible })
   }
 
-  /** 更新本地进度占位文案（只在占位存在时更新，不新建卡片）。 */
-  function updateGeneratingPlaceholder(name: string) {
-    for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
-      for (const part of messages.value[i].parts) {
-        if (part.kind !== 'files') continue
-        const placeholder = part.files.find(file => file.id === GENERATING_FILE_ID)
-        if (placeholder) placeholder.name = name
-      }
-    }
-  }
-
-  function hasRunAiText(): boolean {
-    for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
-      for (const part of messages.value[i].parts) {
-        if (part.kind === 'ai' && part.text.trim()) return true
-      }
-    }
-    return false
-  }
-
-  function hasGeneratingPlaceholder(): boolean {
-    for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
-      for (const part of messages.value[i].parts) {
-        if (part.kind === 'files' && part.files.some(file => file.id === GENERATING_FILE_ID)) return true
-      }
-    }
-    return false
-  }
-
-  /** 进度文案变化：已有占位则更新文案；仅当已有前置文字且尚无占位时才创建占位卡。 */
-  function setArtifactProgress(name: string) {
-    artifactProgress = name
-    syncGeneratingPlaceholder()
-  }
-
-  /** 同步进度占位：没有前置文字时不展示任何文件占位卡；有文字后占位卡始终排在正文之后。 */
-  function syncGeneratingPlaceholder() {
-    if (!artifactProgress || !hasRunAiText()) return
-    updateGeneratingPlaceholder(artifactProgress)
-    if (hasGeneratingPlaceholder()) return
-    const placeholder = normalizeChatFile({
-      id: GENERATING_FILE_ID, name: artifactProgress, status: 'generating',
-    })
-    if (placeholder) applyFileEvent('upsert', [placeholder])
-  }
-
-  /** 运行终态清理本轮仍为“生成中”的占位，不将其变成“生成失败”卡片。 */
+  /** 清理历史兼容/旧版事件可能产生的“生成中”占位，不将其变成“生成失败”死卡片。 */
   function clearRunGeneratingFiles() {
     for (let mi = messages.value.length - 1; mi >= runMessageStart; mi--) {
       const message = messages.value[mi]
@@ -322,22 +244,6 @@ export const useSessionStore = defineStore('session', () => {
         const part = message.parts[pi]
         if (part.kind !== 'files') continue
         part.files = removeGeneratingChatFiles(part.files)
-        if (part.files.length === 0) {
-          message.parts.splice(pi, 1)
-          if (message.parts.length === 0 && !message.timeline) messages.value.splice(mi, 1)
-        }
-      }
-    }
-  }
-
-  /** 移除本轮临时“生成中”占位卡片（真实 files.ready/file.failed 或节点结束时调用）。 */
-  function removeGeneratingPlaceholder() {
-    for (let mi = messages.value.length - 1; mi >= runMessageStart; mi--) {
-      const message = messages.value[mi]
-      for (let pi = message.parts.length - 1; pi >= 0; pi--) {
-        const part = message.parts[pi]
-        if (part.kind !== 'files') continue
-        part.files = part.files.filter(file => file.id !== GENERATING_FILE_ID)
         if (part.files.length === 0) {
           message.parts.splice(pi, 1)
           if (message.parts.length === 0 && !message.timeline) messages.value.splice(mi, 1)
@@ -412,7 +318,6 @@ export const useSessionStore = defineStore('session', () => {
     runNodes.value = []
     factCard.value = null
     cancelRequested.value = false
-    artifactProgress = null
     connectionState.value = 'idle'
     lastSequence.value = 0
     runStatus.value = 'idle'

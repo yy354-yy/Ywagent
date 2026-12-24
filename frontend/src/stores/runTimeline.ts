@@ -32,6 +32,7 @@ const labels: Record<string, string> = {
   decision: '理解问题', retrieve: '检索知识', compose: '生成回答', validate: '核验结论',
   factcard: '识别故障', format: '整理结果', plan_execute: '多路取证', tool_query: '查询数据',
   clarify: '澄清问题', controlled: '生成指引', tool_plan_exec: '执行取证计划',
+  artifact_generate: '生成文件',
   exact: '精确匹配', keyword: '关键词', vector: '语义', graph: '图谱',
 }
 export function label(stage: Stage) {
