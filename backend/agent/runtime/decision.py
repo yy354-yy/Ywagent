@@ -51,6 +51,31 @@ ARTIFACT_TOOL = "artifact.python_generate"
 ARTIFACT_MAX_ROUNDS_DEFAULT = 3
 ARTIFACT_MAX_ROUNDS_HARD = 5
 
+# Item69：明确文件载体识别（仅作误触发安全守卫，不代替模型语义路由）：
+# 只有用户明确要求可下载文件载体/导出下载时才允许 artifact；普通问答、分析报告、
+# 用图表表示、模拟数据正文展示等不得进入文件生成。
+_ARTIFACT_EXT_RE = re.compile(
+    r"\.(?:docx?|pptx?|xlsx?|csv|pdf|png|jpe?g|md|txt)(?![A-Za-z0-9])", re.IGNORECASE)
+_ARTIFACT_CARRIER_RE = re.compile(
+    r"(?<![A-Za-z])(?:word|ppt|excel|csv|pdf|markdown|document|file|presentation|slides?)"
+    r"(?![A-Za-z])|文档|文件|表格|幻灯片|演示文稿|下载|导出|保存为|另存为|"
+    r"生成文件|发我文件|给我文件", re.IGNORECASE)
+
+
+def is_explicit_artifact_request(message_text: str) -> bool:
+    """用户消息是否明确要求可下载文件载体（Item69 误触发守卫）。"""
+    text = str(message_text or "")
+    return bool(_ARTIFACT_EXT_RE.search(text) or _ARTIFACT_CARRIER_RE.search(text))
+
+
+def _is_artifact_decision(decision: dict[str, Any]) -> bool:
+    if decision.get("action") != "TOOL_QUERY":
+        return False
+    if decision.get("tool") == ARTIFACT_TOOL:
+        return True
+    return any(isinstance(step, dict) and step.get("tool") == ARTIFACT_TOOL
+               for step in (decision.get("plan") or []))
+
 TOOL_WHITELIST: tuple[str, ...] = (
     "metric.query",
     "graph.query",
@@ -397,12 +422,16 @@ def build_decision_messages(
         "（知识检索、图谱关系与影响面、指标、数据源表结构与只读 SQL 等），"
         "支持多步组合取证，由平台汇总证据统一作答；"
         "组合示例：需要手册和依赖关系时 = 先查知识手册、再查图谱影响面两步；"
-        + ("用户要求生成/导出/制作可下载文件（Word、PPT、Excel、CSV、PDF、"
-           "图片/图表、Markdown/TXT 文档）时也选 TOOL_QUERY，单工具调用 "
-           "artifact.python_generate，params 填 instruction（完整需求），"
-           "不要输出 plan 或 code；" if ARTIFACT_TOOL in tools else ""),
+        + ("仅当用户明确要求可下载文件载体（Word、PPT、Excel、CSV、PDF、文件、"
+           "文档、表格、幻灯片，或明确要求导出/下载/保存为文件）时也选 TOOL_QUERY，"
+           "单工具调用 artifact.python_generate，params 填 instruction（完整需求），"
+           "不要输出 plan 或 code；普通问答、分析建议、模拟数据、用图表表示、"
+           "给我个报告/总结等未要求文件载体的请求走 GENERATION（直接正文回答），"
+           "不要调用 artifact；意图不明确时绝不调用文件工具；"
+           if ARTIFACT_TOOL in tools else ""),
         "- RCA：用户明确要求分析某个事件/故障的根因；",
-        "- GENERATION：撰写/改写不依赖平台证据的文本；",
+        "- GENERATION：撰写/改写不依赖平台证据的文本，包括在正文中用文字、"
+        "Markdown 表格或图表围栏展示模拟数据/报告（不落文件）；",
         "- CLARIFY：缺少必要对象或范围且无法从上下文推断，clarify_question 给出追问；"
         "不得编造事实或引用；",
         "- CONTROLLED_OPERATION：用户要求执行生产写操作（重启/变更/发布/清理等），"
@@ -429,17 +458,26 @@ def build_decision_messages(
         if ARTIFACT_TOOL in tools:
             max_rounds = artifact_max_rounds()
             system.append(
-                "文件生成流程：用户要生成/下载 Word、PPT、Excel、CSV、PDF、PNG/JPG 图片、"
-                "Markdown/TXT 文件时，输出 action=TOOL_QUERY、tool=artifact.python_generate、"
+                "文件生成流程：仅当用户明确要求可下载文件载体（Word、PPT、Excel、CSV、PDF、"
+                "文件、文档、表格、幻灯片，或明确说导出/下载/保存为文件）时，输出 "
+                "action=TOOL_QUERY、tool=artifact.python_generate、"
                 "params={instruction: 完整需求, title: 主题}，不要输出 plan，也不要在决策 JSON "
                 "里写 Python 代码；平台会调用代码编写模型生成代码并在受控沙箱执行，"
-                f"失败时把 stderr 回传模型修正，最多 {max_rounds} 轮，成功后在最终回复展示文件卡片与下载链接。")
+                f"失败时把 stderr 回传模型修正，最多 {max_rounds} 轮，成功后在最终回复展示文件卡片与下载链接。"
+                "若用户只是要数据、图表展示、分析报告或总结，未明确要求文件/文档/表格/幻灯片/"
+                "Word/PPT/Excel/PDF/导出/下载，必须走 GENERATION（正文 Markdown/表格/图表围栏），"
+                "不要调用 artifact。")
             system.append(
                 '示例（文件）：用户说“帮我生成一份本周数据库巡检报告的 Word 文档”→ 输出 '
                 '{"action":"TOOL_QUERY","tool":"artifact.python_generate","params":'
                 '{"instruction":"生成一份本周数据库巡检报告 Word 文档，包含巡检概述、'
                 '关键指标表格、风险与建议","title":"本周数据库巡检报告"},"confidence":0.9,'
                 '"reason":"用户要求生成可下载的 Word 文件"}')
+            system.append(
+                '反例（不调用文件工具）：用户说“我生成一组模拟数据用图表也表示出来，给我个报告”'
+                '→ 输出 {"action":"GENERATION","confidence":0.9,'
+                '"reason":"用户未明确要求文件载体，正文用文字/Markdown 表格/图表围栏展示即可"}；'
+                '用户说“用图表表示出来”“给我个报告”同样走 GENERATION，不得选 artifact。')
     else:
         system.append("当前助手未启用任何查询工具。")
     if knowledge_sets:
@@ -560,6 +598,16 @@ async def decide(
                       "why": "检索处置手册与历史案例"}],
                     action="RCA", assistant=assistant)
             decision["action"] = "RCA"
+        # Item69 误触发守卫：模型把未明确要求文件载体的普通问答/报告/图表
+        # 判成 artifact 时，降级为普通文字回答（GENERATION），避免空代码死循环。
+        if _is_artifact_decision(decision) and not is_explicit_artifact_request(message_text):
+            decision = {
+                "action": "GENERATION",
+                "decision_type": decision.get("decision_type", "MODEL"),
+                "fallback_reason": "artifact_guard:not_explicit_file_request",
+                "reason": "用户未明确要求可下载文件载体，按普通对话文字回答",
+                **({"confidence": decision["confidence"]} if "confidence" in decision else {}),
+            }
     except ApiError as exc:
         fallback["fallback_reason"] = f"decision_invalid:{exc.details.get('reason') if isinstance(exc.details, dict) else exc.code}"
         return fallback

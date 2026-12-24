@@ -1,0 +1,255 @@
+"""Item69：artifact 误触发路由守卫、写码解析/提示与文字先行/失败降级契约。"""
+
+from __future__ import annotations
+
+import json
+
+import anyio
+
+from backend.agent.runtime import decision as D
+from backend.agent.runtime.graph import (
+    ArtifactGenerateNode,
+    ComposeNode,
+    RunContext,
+    extract_python_code,
+)
+
+
+class _CodeGateway:
+    def __init__(self, outputs: list[str]):
+        self.outputs = outputs
+        self.calls: list[list[dict]] = []
+
+    async def chat_stream(self, messages, *, route_key=None, max_tokens=None):
+        self.calls.append(messages)
+        yield self.outputs[min(len(self.calls) - 1, len(self.outputs) - 1)]
+
+
+class _Executor:
+    def __init__(self, responses: list[dict]):
+        self.responses = responses
+        self.calls: list[dict] = []
+
+    async def execute(self, name, args, run_token, run_id=None, *, enabled=True):
+        self.calls.append({"name": name, "args": args})
+        return self.responses[min(len(self.calls) - 1, len(self.responses) - 1)]
+
+
+class _TextGateway:
+    def __init__(self, pieces: list[str]):
+        self.pieces = pieces
+        self.calls: list[list[dict]] = []
+
+    async def chat_stream_parts(self, messages, *, route_key=None):
+        self.calls.append(messages)
+        for piece in self.pieces:
+            yield "text", piece
+
+    async def chat_stream(self, messages, *, route_key=None, max_tokens=None):
+        self.calls.append(messages)
+        yield "".join(self.pieces)
+
+
+def _bind_model(monkeypatch, gateway):
+    import backend.shared.contracts.contracts as cmod
+
+    monkeypatch.setitem(cmod._contract_impls, "model", gateway)
+
+
+def _ok_result(artifact_id: str = "art-1") -> dict:
+    return {
+        "status": "OK", "summary": "已生成 1 个文件", "duration_ms": 10,
+        "result": {
+            "ok": True, "message": "已生成 1 个文件", "exit_code": 0,
+            "timed_out": False, "stderr": "", "artifact_count": 1,
+            "artifacts": [{
+                "artifact_id": artifact_id, "name": "巡检报告.docx",
+                "filename": "巡检报告.docx", "size": 123,
+                "content_type": "application/vnd.openxmlformats-officedocument."
+                                "wordprocessingml.document",
+                "download_url": f"/api/v1/agent-artifacts/{artifact_id}/download",
+            }],
+        },
+    }
+
+
+def _fail_result() -> dict:
+    return {
+        "status": "OK", "summary": "文件生成：失败", "duration_ms": 10,
+        "result": {
+            "ok": False, "message": "文件生成脚本执行失败", "exit_code": 1,
+            "timed_out": False, "stderr": "ValueError: bad", "artifacts": [],
+            "artifact_count": 0,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. 路由误触发：原句归普通 CHAT/GENERATION，明确文件诉求才允许 artifact
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_artifact_request_guard_cases():
+    ambiguous = [
+        "我生成一组模拟数据用图表也表示出来，给我个报告",
+        "用图表表示出来",
+        "给我个报告",
+        "帮我生成一份本周巡检报告",
+        "画个折线图看看趋势",
+    ]
+    for text in ambiguous:
+        assert not D.is_explicit_artifact_request(text), text
+    explicit = [
+        "帮我生成一份本周数据库巡检报告的 Word 文档",
+        "帮我生成一份数据库巡检汇报 PPT",
+        "帮我生成一份数据库巡检指标 Excel 表格",
+        "导出成 PDF",
+        "给我下载链接",
+        "把结果保存为 CSV 文件",
+        "生成一份可下载的报告.docx",
+    ]
+    for text in explicit:
+        assert D.is_explicit_artifact_request(text), text
+
+
+def test_decision_guard_downgrades_ambiguous_phrase_to_generation(monkeypatch):
+    async def fake_model(_messages):
+        return json.dumps({
+            "action": "TOOL_QUERY", "tool": D.ARTIFACT_TOOL,
+            "params": {"instruction": "生成报告"}, "confidence": 0.9,
+            "reason": "误判为文件生成",
+        }, ensure_ascii=False)
+
+    async def run_decide(text: str) -> dict:
+        return await D.decide(
+            text, gateway_stream=None, route_key=None,
+            assistant={"tool_enabled": {D.ARTIFACT_TOOL: True}},
+            decision_fn=fake_model,
+        )
+
+    phrase = "我生成一组模拟数据用图表也表示出来，给我个报告"
+    downgraded = anyio.run(run_decide, phrase)
+    assert downgraded["action"] == "GENERATION"
+    assert "tool" not in downgraded and "params" not in downgraded
+    assert downgraded["fallback_reason"] == "artifact_guard:not_explicit_file_request"
+    assert D.capability_for_decision(downgraded) == "GENERATION"
+
+    explicit = anyio.run(run_decide, "帮我生成一份巡检报告 Word 文档")
+    assert explicit["action"] == "TOOL_QUERY"
+    assert explicit["tool"] == D.ARTIFACT_TOOL
+    assert D.capability_for_decision(explicit) == "ARTIFACT"
+
+
+def test_decision_prompt_excludes_ambiguous_chart_report():
+    msgs = D.build_decision_messages(
+        "我生成一组模拟数据用图表也表示出来，给我个报告",
+        assistant={"tool_enabled": {D.ARTIFACT_TOOL: True}})
+    system = msgs[0]["content"]
+    assert D.ARTIFACT_TOOL in system
+    assert "仅当用户明确要求可下载文件载体" in system
+    assert "不要调用 artifact" in system
+    assert "反例（不调用文件工具）" in system
+    assert "我生成一组模拟数据用图表也表示出来，给我个报告" in system
+    assert "图片/图表" not in system
+
+
+# ---------------------------------------------------------------------------
+# 2. 写码解析：fence / 裸代码 / 带说明文字 / 空内容
+# ---------------------------------------------------------------------------
+
+
+def test_extract_python_code_variants():
+    assert extract_python_code("```python\nprint(1)\n```") == "print(1)"
+    assert extract_python_code("说明\n```python\nx = 1\n```\n结束") == "x = 1"
+    assert extract_python_code("```python\nprint(1)") == "print(1)"
+    assert extract_python_code("```python print(1)```") == "print(1)"
+    assert extract_python_code("x = 1\nprint(x)") == "x = 1\nprint(x)"
+    assert extract_python_code("import os\nos.makedirs('.')") == "import os\nos.makedirs('.')"
+    assert extract_python_code(
+        "好的，下面是代码：\nx = 1\nprint(x)\n希望有帮助。"
+    ) == "x = 1\nprint(x)"
+    assert extract_python_code("没有代码块") == ""
+    assert extract_python_code("   ") == ""
+    assert extract_python_code("```python\n\n```") == ""
+
+
+# ---------------------------------------------------------------------------
+# 3. 先文字后文件卡片 + 历史正文前缀
+# ---------------------------------------------------------------------------
+
+
+def test_artifact_intro_text_precedes_files_ready_and_history(monkeypatch):
+    _bind_model(monkeypatch, _CodeGateway(["```python\nprint(1)\n```"]))
+    executor = _Executor([_ok_result()])
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(21, "run-pub", "sess", "AUTO", "ARTIFACT",
+                     "生成巡检报告 docx", run_token="tok")
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    ctx.state["decision"] = {"action": "TOOL_QUERY", "tool": D.ARTIFACT_TOOL,
+                             "params": {"instruction": "生成巡检报告", "title": "巡检报告"}}
+    ctx.state["assistant"] = {"tool_enabled": {D.ARTIFACT_TOOL: True}}
+    anyio.run(ArtifactGenerateNode(executor=executor).execute, ctx)
+
+    names = [e for e, _ in events]
+    intro_deltas = [(i, p) for i, (e, p) in enumerate(events)
+                    if e == "text.delta" and "巡检报告" in p["text"]]
+    ready_index = names.index("files.ready")
+    assert intro_deltas and intro_deltas[0][0] < ready_index
+    assert "file.failed" not in names
+    assert ctx.state["artifact_intro"].startswith("好的，我将为你生成")
+    assert ctx.state["artifacts"][0]["artifact_id"] == "art-1"
+
+    _bind_model(monkeypatch, _TextGateway(["报告已生成。"]))
+    compose_events: list[tuple[str, dict]] = []
+    ctx.emit = lambda event, payload, restricted=True: compose_events.append((event, payload))
+    anyio.run(ComposeNode().execute, ctx)
+    text = ctx.state["text"]
+    assert text.startswith(ctx.state["artifact_intro"])
+    assert "报告已生成。" in text
+    assert text.index("报告已生成。") < text.index("[巡检报告.docx]")
+    assert ctx.state["explanation_mode"] == "LLM"
+    assert any(e == "text.delta" and "巡检报告.docx" in p["text"]
+               for e, p in compose_events)
+    # 历史正文（content.text）以文字开头，artifacts 独立作为顶层卡片数据
+    assert text.strip() and ctx.state["artifacts"]
+
+
+# ---------------------------------------------------------------------------
+# 4. 空代码/无 fence 重试提示区分 + 失败优雅降级无失败卡片
+# ---------------------------------------------------------------------------
+
+
+def test_artifact_no_code_retries_distinct_prompts_and_text_fallback(monkeypatch):
+    monkeypatch.setenv("OPS_AGENT_CODE_MAX_ROUNDS", "3")
+    code_gateway = _CodeGateway(["没有代码块", "还是纯文字说明", "我无法提供代码"])
+    _bind_model(monkeypatch, code_gateway)
+    executor = _Executor([_fail_result()])
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(22, "r", "s", "AUTO", "ARTIFACT", "生成文件", run_token="tok")
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    ctx.state["decision"] = {"params": {"instruction": "生成一份文件", "title": "巡检表"}}
+    anyio.run(ArtifactGenerateNode(executor=executor).execute, ctx)
+
+    assert len(executor.calls) == 0
+    assert len(code_gateway.calls) == 3
+    prompts = [call[1]["content"] for call in code_gateway.calls]
+    assert "上一轮回复未包含可执行代码" in prompts[1]
+    assert "已连续 2 轮没有拿到可执行代码" in prompts[2]
+    assert prompts[1] != prompts[2]
+    errors = [a["error"] for a in ctx.state["artifact_attempts"]]
+    assert len(set(errors)) == 3
+    assert "模型未返回可执行代码" == errors[0]
+    assert not any(e == "file.failed" for e, _ in events)
+
+    # 失败后 Compose 走模型文字回答（可用文字，不出现失败卡片/死文案）
+    text_gateway = _TextGateway(["这是文字版报告：", "模拟数据与图表说明如下。"])
+    _bind_model(monkeypatch, text_gateway)
+    anyio.run(ComposeNode().execute, ctx)
+    assert text_gateway.calls, "失败降级应尝试文字回答模型"
+    text = ctx.state["text"]
+    assert text.startswith(ctx.state["artifact_intro"])
+    assert "这是文字版报告：" in text and "模拟数据与图表说明如下。" in text
+    assert "文件生成失败" not in text
+    assert "模型未返回可执行代码" not in text
+    assert ctx.state["artifacts"] == []
+    assert ctx.state["explanation_mode"] == "LLM"

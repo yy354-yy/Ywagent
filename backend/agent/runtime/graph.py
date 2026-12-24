@@ -229,19 +229,10 @@ class ComposeNode:
     memory: Any = None  # MemoryManager（可注入；None = 无历史，单轮兜底）
 
     async def execute(self, ctx: RunContext) -> None:
-        # 文件生成最终失败：确定性说明失败原因（不把内部错误码/堆栈暴露给用户），
-        # 成功时继续走模型解释并在末尾追加可点击下载链接。
+        # 文件生成最终失败（Item69）：不再发失败卡片，优雅降级为可用文字回答。
         artifact_result = ctx.state.get("artifact_result") or {}
         if artifact_result and not artifact_result.get("ok") and not (ctx.state.get("artifacts")):
-            msg = str(artifact_result.get("error") or "文件生成失败")
-            rounds = int(artifact_result.get("rounds") or 0)
-            text = f"文件生成失败：{msg}"
-            if rounds:
-                text += f"（已尝试 {rounds} 轮）"
-            text += "。请调整需求或稍后重试。"
-            ctx.state["text"] = text
-            ctx.state["explanation_mode"] = "FALLBACK_SUMMARY"
-            ctx.emit("text.delta", {"text": text})
+            await self._artifact_text_fallback(ctx)
             return
         # 工具不可用（参数异常/下游拒绝/超时）：确定性降级，绝不调模型补写，
         # 避免在缺证据时编造数值。
@@ -256,6 +247,7 @@ class ComposeNode:
         messages = await self._build_messages(ctx)
         # AC-01：capability → route_key（assistant_config 快照驱动；无映射 → 平台默认）
         route_key = ctx.state.get("route_key")
+        intro = str(ctx.state.get("artifact_intro") or "")
         # RCA 解释整段缓冲，先校验再发 text.delta（02 §1.3/§1.7，不逐字流式）。
         buffered = ctx.resolved_capability in {"RCA", "PLAN_RCA"}
         pieces: list[str] = []
@@ -282,17 +274,72 @@ class ComposeNode:
             # 模型解释不可用：事实卡照常返回，解释区走 FALLBACK_SUMMARY（02 §1.9）。
             if not buffered:
                 if ctx.state.get("artifacts"):
-                    ctx.state["text"] = "已生成以下文件，请点击下载："
+                    fallback_text = "已生成以下文件，请点击下载：" + _artifact_markdown_links(
+                        ctx.state.get("artifacts") or [])
+                    ctx.state["text"] = intro + fallback_text
                     ctx.state["explanation_mode"] = "FALLBACK_SUMMARY"
+                    ctx.emit("text.delta", {"text": fallback_text})
                     return
                 raise
             ctx.state["model_unavailable"] = True
         text = "".join(pieces)
         suffix = _artifact_markdown_links(ctx.state.get("artifacts") or [])
-        ctx.state["text"] = text + suffix
+        # Item69：历史正文以引导文字开头，随后才是产物卡片（顶层 artifacts）。
+        ctx.state["text"] = intro + text + suffix
         ctx.state["explanation_mode"] = "LLM"
         if suffix and not buffered:
             ctx.emit("text.delta", {"text": suffix})
+
+    async def _artifact_text_fallback(self, ctx: RunContext) -> None:
+        """文件生成失败后的文字降级（Item69）：优先模型文字回答，失败则安全中文说明。"""
+        intro = str(ctx.state.get("artifact_intro") or "")
+        gateway = None
+        try:
+            gateway = contracts.resolve_model_gateway()
+        except Exception:  # noqa: BLE001 —— 模型未绑定/不可用时走确定性降级
+            gateway = None
+        if gateway is not None and hasattr(gateway, "chat_stream_parts"):
+            try:
+                history = await self._history_messages(ctx)
+            except Exception:  # noqa: BLE001
+                history = []
+            system = (
+                "你是智能运维综合助手。本轮未能生成可下载文件，请直接用自然语言完整、有用地"
+                "回答用户需求：如果用户要数据、图表或报告，用 Markdown 表格、文字化要点或"
+                "图表说明给出；不要声称文件已生成或提供下载链接；不要提及工具名、错误码、"
+                "沙箱或内部失败细节；保持简洁友好，可用 Markdown。")
+            messages = [
+                {"role": "system", "content": system},
+                *history,
+                {"role": "user", "content": ctx.message_text},
+            ]
+            route_key = ((ctx.state.get("assistant") or {}).get("capability_routes") or {}).get(
+                "CHAT") or ctx.state.get("route_key")
+            pieces: list[str] = []
+            try:
+                async for kind, delta in gateway.chat_stream_parts(
+                        messages, route_key=route_key):
+                    if await ctx.check_cancel():
+                        raise Cancelled()
+                    if kind == "reasoning":
+                        continue
+                    pieces.append(delta)
+                    ctx.emit("text.delta", {"text": delta})
+            except (Cancelled, Revoked):
+                raise
+            except Exception:  # noqa: BLE001 —— 文字降级失败再退确定性说明
+                logger.warning("artifact text fallback model failed", exc_info=True)
+                pieces = []
+            if pieces:
+                ctx.state["text"] = intro + "".join(pieces)
+                ctx.state["explanation_mode"] = "LLM"
+                return
+        fallback = (
+            "这次未能生成可下载文件。请稍后重试，或直接告诉我你希望包含的数据项和格式，"
+            "我可以先在对话中用文字和表格为你整理。")
+        ctx.state["text"] = intro + fallback
+        ctx.state["explanation_mode"] = "FALLBACK_SUMMARY"
+        ctx.emit("text.delta", {"text": fallback})
 
     async def _history_messages(self, ctx: RunContext) -> list[dict[str, str]]:
         """会话短期窗口（多轮上下文；M2 §2.1）：剔除当前这条用户消息后按时间正序装配。"""
@@ -527,8 +574,60 @@ def _tool_failure(exc: ApiError) -> str:
 
 
 _ARTIFACT_CODE_FENCE_RE = re.compile(
-    r"```(?:python|py)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
-_ARTIFACT_ANY_FENCE_RE = re.compile(r"```[^\n]*\r?\n(.*?)```", re.DOTALL)
+    r"```(?:python|py)?[ \t]*\r?\n(.*?)(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+_ARTIFACT_ANY_FENCE_RE = re.compile(
+    r"```[^\n]*\r?\n(.*?)(?:```|\Z)", re.DOTALL)
+_ARTIFACT_INLINE_FENCE_RE = re.compile(
+    r"```(?:python|py)[ \t]+(.*?)(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+_CODE_START_PREFIXES = (
+    "import ", "from ", "def ", "async def ", "class ", "with ", "try:",
+    "except", "finally:", "for ", "while ", "if ", "elif ", "else:",
+    "return ", "print(", "raise ", "assert ", "@", '"""', "'''", "#",
+)
+_CODE_ASSIGN_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_\.]*\s*(?:=|:=|\+=|-=|\*=|/=|//=|%=)")
+_CODE_CALL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\.]*\s*\(")
+
+
+def _looks_like_code_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(_CODE_START_PREFIXES):
+        return True
+    return bool(_CODE_ASSIGN_RE.match(stripped) or _CODE_CALL_RE.match(stripped))
+
+
+def _extract_bare_code(raw: str) -> str:
+    """从带解释文字的模型输出里提取裸代码块（避免仅靠固定开头漏掉合法裸代码）。"""
+    lines = raw.splitlines()
+    start = -1
+    for idx, line in enumerate(lines):
+        if _looks_like_code_line(line):
+            start = idx
+            break
+    if start < 0:
+        return ""
+    block: list[str] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if not stripped:
+            block.append(line)
+            continue
+        if block and (
+            line[:1] in (" ", "\t")
+            or _looks_like_code_line(line)
+            or stripped.startswith((")", "]", "}", ",", "else", "elif", "except", "finally"))
+        ):
+            block.append(line)
+            continue
+        if not block:
+            block.append(line)
+            continue
+        break
+    while block and not block[-1].strip():
+        block.pop()
+    return "\n".join(block).strip()
 
 
 def extract_python_code(text: str) -> str:
@@ -536,14 +635,13 @@ def extract_python_code(text: str) -> str:
     raw = (text or "").strip()
     if not raw:
         return ""
-    for pattern in (_ARTIFACT_CODE_FENCE_RE, _ARTIFACT_ANY_FENCE_RE):
-        matches = [m.group(1).strip() for m in pattern.finditer(raw)]
-        matches = [m for m in matches if m]
-        if matches:
-            return matches[0]
-    if raw.startswith(("import ", "from ", "def ", "#", '"""', "'''", "with ", "class ")):
-        return raw
-    return ""
+    for pattern in (_ARTIFACT_CODE_FENCE_RE, _ARTIFACT_ANY_FENCE_RE,
+                    _ARTIFACT_INLINE_FENCE_RE):
+        for match in pattern.finditer(raw):
+            content = match.group(1).strip()
+            if content:
+                return content
+    return _extract_bare_code(raw)
 
 
 def _artifact_markdown_links(artifacts: list[dict[str, Any]]) -> str:
@@ -567,14 +665,22 @@ def _artifact_markdown_links(artifacts: list[dict[str, Any]]) -> str:
     return "\n".join(lines) if len(lines) > 3 else ""
 
 
+def _artifact_intro_text(title: str) -> str:
+    """Item69：文件生成前先流式输出的引导文字（也写入最终正文前缀与历史）。"""
+    subject = title.strip() if title else "所需文件"
+    return f"好的，我将为你生成「{subject}」，正在准备内容并执行生成，请稍候。\n\n"
+
+
 @dataclass
 class ArtifactGenerateNode:
-    """受控文件生成节点（Item68）：模型写码 → 沙箱执行 → stderr 回传修正（有界轮次）。
+    """受控文件生成节点（Item68/69）：模型写码 → 沙箱执行 → stderr 回传修正（有界轮次）。
 
     - 代码只在本轮内由模型生成；工具执行统一经 ToolExecutor（权限/审计/调用关联）；
     - 每次失败把 exit_code/stderr 尾部回传代码编写模型重试，最多
       OPS_AGENT_CODE_MAX_ROUNDS（默认 3，硬顶 5）轮；
-    - 成功产物写入 ctx.state["artifacts"] 并发射 files.ready；最终失败发射 file.failed；
+    - 写码前先发 text.delta 引导文字（并写入 ctx.state["artifact_intro"]），
+      成功产物写入 ctx.state["artifacts"] 后发射 files.ready；
+    - 最终失败不再发射失败卡片事件，交由 Compose 优雅降级为文字回答；
     - 不把原始代码/完整 stderr 写入消息持久化内容，避免泄露内部细节。
     """
 
@@ -603,6 +709,11 @@ class ArtifactGenerateNode:
                      .get("CHAT"))
         gateway = contracts.resolve_model_gateway()
 
+        # Item69：明确文件诉求时先文字流（说明将要生成什么），再执行生成与卡片。
+        intro = _artifact_intro_text(title)
+        ctx.state["artifact_intro"] = intro
+        ctx.emit("text.delta", {"text": intro})
+
         attempts: list[dict[str, Any]] = []
         artifacts: list[dict[str, Any]] = []
         last_error = ""
@@ -625,7 +736,13 @@ class ArtifactGenerateNode:
                                exc_info=True)
                 continue
             if not code:
-                last_error = "模型未返回可执行代码"
+                # Item69：区分空回复/无代码/连续失败，避免每轮都同一句提示。
+                if round_no == 1:
+                    last_error = "模型未返回可执行代码"
+                elif round_no == 2:
+                    last_error = "模型回复仍缺少可执行代码（未按代码块输出）"
+                else:
+                    last_error = f"模型连续 {round_no} 轮未提供可执行代码"
                 attempt.update({"error": last_error, "stderr": ""})
                 attempts.append(attempt)
                 continue
@@ -704,19 +821,12 @@ class ArtifactGenerateNode:
                 "files": [{**a, "status": "READY"} for a in artifacts],
             })
         else:
-            message = last_error or "文件生成失败"
+            message = last_error or "未能生成可执行代码"
             ctx.state["artifacts"] = []
             ctx.state["artifact_result"] = {
                 "ok": False, "rounds": rounds_used, "error": message,
             }
-            ctx.emit("file.failed", {
-                "files": [{
-                    "file_id": f"artifact-failed-{ctx.run_pk}",
-                    "name": title or "文件生成",
-                    "status": "FAILED",
-                    "error": message,
-                }],
-            })
+            # Item69：最终失败不发射 file.failed / 失败卡片；由 Compose 优雅降级为文字。
         ctx.state["artifact_attempts"] = sanitized
 
     async def _write_code(
@@ -770,17 +880,29 @@ class ArtifactGenerateNode:
                 f"文件标题/建议名称：{title or '按需求命名'}"]
         if attempts:
             last = attempts[-1]
-            user.append("\n上一轮生成的代码：\n```python\n"
-                        + str(last.get("code") or "")[-6000:] + "\n```")
-            details = {
-                "exit_code": last.get("exit_code"),
-                "timed_out": last.get("timed_out"),
-                "error": last.get("error"),
-                "stderr": str(last.get("stderr") or "")[-3000:],
-            }
-            user.append("上一轮执行结果（stderr 尾部）：\n"
-                        + json.dumps(details, ensure_ascii=False))
-            user.append("请根据错误信息修正代码并重新输出完整可执行代码块。")
+            if last.get("code"):
+                user.append("\n上一轮生成的代码：\n```python\n"
+                            + str(last.get("code") or "")[-6000:] + "\n```")
+                details = {
+                    "exit_code": last.get("exit_code"),
+                    "timed_out": last.get("timed_out"),
+                    "error": last.get("error"),
+                    "stderr": str(last.get("stderr") or "")[-3000:],
+                }
+                user.append("上一轮执行结果（stderr 尾部）：\n"
+                            + json.dumps(details, ensure_ascii=False))
+                user.append("请根据错误信息修正代码并重新输出完整可执行代码块。")
+            else:
+                no_code_rounds = sum(1 for a in attempts if not a.get("code"))
+                user.append("\n上一轮回复未包含可执行代码（没有可执行的 Python 代码块）。")
+                if no_code_rounds <= 1:
+                    user.append(
+                        "请只输出一个完整的 ```python 代码块，不要输出任何解释、思考、"
+                        "道歉、空白或其它文字；代码必须可直接运行并写出所需文件。")
+                else:
+                    user.append(
+                        f"已连续 {no_code_rounds} 轮没有拿到可执行代码。请直接输出最简可运行的 "
+                        "```python 代码块，优先保证语法正确并能生成目标文件，不要任何解释文字。")
         return [
             {"role": "system", "content": "\n".join(system)},
             {"role": "user", "content": "\n".join(user)},

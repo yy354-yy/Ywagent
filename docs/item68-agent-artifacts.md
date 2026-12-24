@@ -9,13 +9,20 @@
 不新增容器/中间件，不改变现有 agent 循环协议：
 
 1. 决策 LLM 只输出 `action=TOOL_QUERY, tool=artifact.python_generate, params={instruction, title?}`（不输出代码）；
+   Item69：仅用户明确要求可下载文件载体（Word/PPT/Excel/CSV/PDF/文件/文档/表格/幻灯片，或明确导出/下载/保存为文件）才路由 artifact；
+   普通问答、分析报告、模拟数据、“用图表表示出来”“给我个报告”等走 `GENERATION` 正文回答（`decision.py` 另有窄守卫
+   `is_explicit_artifact_request`，模型误判时也会降级为 `GENERATION`），不进入文件生成；
 2. `capability_for_decision` 路由到能力 `ARTIFACT`，图节点 `ArtifactGenerateNode` 负责写码循环；
-3. 每轮调用代码编写模型（`max_tokens=4096`，可经路由 `ARTIFACT`/`CHAT` 选择模型）输出 fenced Python；
+3. 节点写码前先发 `text.delta` 引导文字（写入 `ctx.state["artifact_intro"]`，并作为最终正文/历史正文前缀），
+   再调用代码编写模型（`max_tokens=4096`，可经路由 `ARTIFACT`/`CHAT` 选择模型）输出 Python；
+   `extract_python_code` 支持 ```python/任意围栏、未闭合围栏、裸代码（赋值/调用/流程语句/import 等）与带解释文字的代码提取；
 4. 代码经 `ToolExecutor` 调用 `artifact.python_generate`，由 `ArtifactContract` → `AgentArtifactService` 执行、收集产物、写 MinIO/DB；
 5. 失败（非 0 退出/超时/无白名单产物/收集校验失败）将 `exit_code`、`timed_out`、`error`、`stderr` 尾部回传写码模型要求修正代码重试；
+   无代码/空回复按轮次给出不同修正提示（只输出代码块/禁止解释/连续无代码的最简脚本提示），不重复同一句；
    最多 `OPS_AGENT_CODE_MAX_ROUNDS` 轮（默认 3，硬顶 5）；
-6. 成功后 `files.ready` 事件（每个文件 `status=READY`）、`ctx.state["artifacts"]`、最终消息内容 `artifacts` 与固定 Markdown 下载链接；
-   最终失败发 `file.failed` 事件（安全错误文案，不含原始代码/完整 stderr），`ComposeNode` 输出确定性失败说明；
+6. 成功后 `files.ready` 事件（每个文件 `status=READY`）在引导 `text.delta` 之后发出，`ctx.state["artifacts"]`、最终消息正文（引导文字+模型说明+固定 Markdown 下载链接，文字先于卡片）与顶层 `artifacts`；
+   最终失败**不发 `file.failed`/失败卡片**；`ComposeNode` 优先用模型输出可用文字回答（模型不可用时输出安全中文降级说明），
+   `artifact_result={ok:false,rounds,error}` 仅用于诊断，不向用户展示“文件生成失败”死文案/内部错误；
 7. 最终消息落库后调用 `ArtifactContract.bind_message(run_id, message_public_id)` 回填 `message_id/conversation_id`；
    工具成功时 `ToolExecutor` 调用 `link_invocation(run_id, invocation_id)` 回填 `tool_invocation_id`。
 
@@ -65,7 +72,8 @@
 - `POST /api/v1/agent-artifacts/{artifact_id}/signed-url`，请求体 `{"expiresS": 300}`（兼容 `expires_s`，缺省取配置 TTL，30–3600 钳制）
   → `{data: {artifact_id, filename, url, expires_in, expires_at}}`
 - 会话历史 `GET /api/v1/conversations/{id}/messages`：assistant 消息顶层带 `artifacts` 数组（同产物视图，`status=READY`）与 `artifact_result`（`{ok, rounds, error?}`，仅存在时返回；失败历史可读 `ok:false/error`，不返回失败 artifact 行），供刷新后文件卡片/下载。
-- SSE 新增事件：`files.ready`（`{files:[...artifact, status:"READY"]}`）、`file.failed`（`{files:[{file_id, name, status:"FAILED", error}]}`）。
+- SSE 事件（Item69）：`text.delta`（引导文字/生成过程/最终正文/链接）先于 `files.ready`（`{files:[...artifact, status:"READY"]}`）；
+  失败/无代码/工具降级不再发射 `file.failed`，不产生失败卡片，由正文文字承载说明；历史 assistant 消息 `content` 以引导文字开头、`artifacts` 顶层仅成功文件，回放顺序文字在前、卡片在后。
 
 ## 4. 数据库与迁移
 
@@ -103,7 +111,7 @@
 ## 6. 测试与验证命令
 
 ```powershell
-C:\Python314\python.exe -m pytest tests/test_item68_agent_artifact.py -q
+C:\Python314\python.exe -m pytest tests/test_item68_agent_artifact.py tests/test_item69_artifact_fixes.py -q
 C:\Python314\python.exe -m pytest tests/test_agent_decision.py tests/test_free_query.py tests/test_item66_phase2.py tests/test_conversation_delete.py tests/test_message_attachments.py tests/test_migrations.py -q
 C:\Python314\python.exe -m alembic -c alembic.ini heads
 C:\Python314\python.exe tests/check_contracts.py
@@ -113,5 +121,6 @@ lint-imports
 
 单测覆盖：执行器成功/超时/强杀/进程树分支（Windows Job/psutil/taskkill 与 POSIX killpg）/环境隔离/临时目录清理/超时与并发钳制；
 收集白名单/数量大小上限/重复文件名；Service 落库/MinIO/失败与超时 stderr 回传/回滚清理/归属鉴权下载/临时签名/Content-Disposition；
-节点 stderr 回传重试/最大轮次/硬顶/缺失代码/files.ready/file.failed/最终 Markdown 链接；决策路由与提示词开关；ToolExecutor `run_id` 传递与调用关联；API 下载与签名参数（`expiresS`）；会话历史 artifacts 透传；迁移链唯一 head。
+节点 stderr 回传重试/最大轮次/硬顶/缺失代码/files.ready/最终 Markdown 链接；决策路由与提示词开关；ToolExecutor `run_id` 传递与调用关联；API 下载与签名参数（`expiresS`）；会话历史 artifacts 透传；迁移链唯一 head。
+Item69 单测：原句（生成模拟数据用图表表示/给我个报告）误触发守卫降级 GENERATION、明确文件载体保留 artifact；决策提示词含明确载体规则与反例；fence/裸代码/带解释文字/空内容解析；空代码多轮提示与错误信息互异；先 `text.delta` 后 `files.ready`、历史正文前缀先于卡片；失败不发 `file.failed`、Compose 文字降级（模型文字/确定性安全说明均无“文件生成失败”死文案）。
 真实端到端已于 2026-12-24 负责人协调窗口、服务重启及迁移后执行：单轮真实 CHAT（现有模型路由，非 mock）4/4 PASS——生成 docx（35,683B）/pptx（29,645B）/xlsx（5,219B）/中文图表 docx（68,186B，内嵌 1080×675 PNG；同轮另产 1 张图表 PNG，共 5 产物/4 主卡片），验证卡片/SSE `files.ready`/历史 `artifacts`/鉴权下载 200 与响应头/sha256/size/未认证 401/不存在 404/`tool_invocation` 成功；清理两遍 `ok=true`、`residual=0`，DB/MinIO 恢复基线（`audit_log` 未删）。未做真实 E2E 的覆盖缺口：`signed-url` 签名链接、失败重试/错误回传（真实模型多轮）、非本人 token 越权 404（由 Item68 单测覆盖）；证据与完整交付报告见 E2E 证据目录（`ITEM68_FINAL_REPORT.md`、`*_report.json`、`*_cleanup_report.json`、`samples/`）。

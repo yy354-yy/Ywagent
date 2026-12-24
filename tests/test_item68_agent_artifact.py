@@ -3,7 +3,7 @@
 覆盖：独立执行器（成功/超时/强杀/环境隔离/临时目录清理/并发与超时钳制）、
 产物收集（白名单/数量大小上限/重复与路径安全）、Service（落库/MinIO/关联/鉴权下载/
 临时签名/失败与超时回传 stderr）、智能体循环（stderr 回传重试/最大轮次/最终消息与
-files.ready/file.failed 事件/Markdown 链接）、决策路由、ToolExecutor run_id 关联、
+files.ready 事件/Markdown 链接；Item69 失败不发 file.failed 见新测试）、决策路由、ToolExecutor run_id 关联、
 API 鉴权下载与签名参数、迁移链 head。
 """
 
@@ -502,7 +502,7 @@ def test_service_failure_timeout_no_artifacts_and_persist_cleanup():
 
 
 # ---------------------------------------------------------------------------
-# 4. 智能体循环（写码 → 执行 → stderr 回传重试 → 最大轮次 / 事件 / 链接）
+# 4. 智能体循环（写码 → 执行 → stderr 回传重试 → 最大轮次 / 事件 / 链接；Item69 见新测试文件）
 # ---------------------------------------------------------------------------
 
 
@@ -623,12 +623,15 @@ def test_artifact_node_max_rounds_failure_and_compose_fallback(monkeypatch):
     result = ctx.state["artifact_result"]
     assert result["ok"] is False and result["rounds"] == 2
     assert "超时" in result["error"]
-    failed = next(p for e, p in events if e == "file.failed")
-    assert failed["files"][0]["status"] == "FAILED"
+    # Item69：失败不再发射失败卡片事件；最终由 Compose 文字降级。
+    assert not any(e == "file.failed" for e, _ in events)
+    assert any(e == "text.delta" for e, _ in events)
 
-    # ComposeNode 对最终失败确定性说明，不调用模型
+    # ComposeNode 对最终失败优雅降级为文字回答（模型无文字流能力时走确定性说明）
     anyio.run(ComposeNode().execute, ctx)
-    assert "文件生成失败" in ctx.state["text"] and "2 轮" in ctx.state["text"]
+    assert ctx.state["text"].startswith("好的，我将为你生成")
+    assert "未能生成可下载文件" in ctx.state["text"]
+    assert "文件生成失败" not in ctx.state["text"]
     assert ctx.state["explanation_mode"] == "FALLBACK_SUMMARY"
 
 
