@@ -296,13 +296,11 @@ export const useSessionStore = defineStore('session', () => {
         pushPart({ kind: 'user', who: '我', text, attachments: historyFiles.map(f => f.name) }, row.createdAt)
         if (historyFiles.length) Object.assign(messages.value.at(-1)!, { serverId: row.messageId, historyFiles })
       } else if (row.role === 'assistant') {
-        // Item69：历史回放顺序固定为正文在前、文件卡片在后；失败/降级不渲染失败死卡片。
+        // Item69：历史回放顺序固定为正文在前、文件卡片在后；失败/降级只展示后端写入的正文，
+        // 不消费后端诊断字段生成“生成失败”死文案/失败卡片。
         const files = chatFilesFromMessage(row).filter(file => file.status !== 'failed')
-        const artifactResult = (row as { artifact_result?: { ok?: boolean; error?: string } }).artifact_result
         if (row.content) {
           pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] }, row.createdAt)
-        } else if (artifactResult && artifactResult.ok === false && artifactResult.error) {
-          pushPart({ kind: 'ai', text: `文件生成失败：${artifactResult.error}`, streaming: false, citations: row.citations ?? [] }, row.createdAt)
         }
         if (files.length) pushPart({ kind: 'files', files }, row.createdAt)
       }

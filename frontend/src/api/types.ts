@@ -1447,7 +1447,7 @@ export interface ConversationMessageDto {
   generated_files?: ChatFileDto[]
   attachments?: ChatFileDto[]
   artifacts?: ChatFileDto[]
-  /** Item69：后端最终消息/历史失败降级结果（ok:false 时只显示内联正文，不渲染失败卡片）。 */
+  /** Item69：后端持久化的诊断字段，仅供排查；前端不据此渲染失败文案或失败卡片。 */
   artifact_result?: { ok?: boolean; rounds?: number; error?: string }
 }
 

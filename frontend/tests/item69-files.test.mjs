@@ -161,14 +161,16 @@ test('Item69：路由误触发/空代码/工具失败优雅降级不出现生成
     assert.ok(aiTexts(store).join('').includes('这次未能生成可下载文件'))
   })
 
-  // 场景 D：历史 content 为空但 artifact_result 有错误时，降级为内联文字提示。
+  // 场景 D：后端契约 artifact_result 仅供诊断；即使历史 content 为空，前端也不消费它生成失败死文案/失败卡。
   await withSession(store => {
     store.loadHistory('c2', [
       { messageId: 'u2', role: 'user', content: '生成报告' },
       { messageId: 'a2', role: 'assistant', content: '', artifact_result: { ok: false, error: '文件生成超时' } },
     ], '超时')
     assert.equal(filesOf(store).length, 0)
-    assert.equal(aiTexts(store).join(''), '文件生成失败：文件生成超时')
+    assert.equal(partKinds(store).includes('files'), false)
+    assert.equal(aiTexts(store).join(''), '', '不渲染 artifact_result 死文案')
+    assert.deepEqual(partKinds(store), ['user'])
   })
 })
 
@@ -213,11 +215,11 @@ test('Item69：组件静态守卫（失败卡隐藏、正文与卡片顺序、�
     assert.ok(card.includes(token), `ChatFileCard.vue 缺少 ${token}`)
   }
   const session = read('../src/stores/session.ts')
-  for (const token of ['clearRunGeneratingFiles', 'ensureAiPart', "file.status !== 'failed'", 'artifact_result']) {
+  for (const token of ['clearRunGeneratingFiles', 'ensureAiPart', "file.status !== 'failed'"]) {
     assert.ok(session.includes(token), `session.ts 缺少 ${token}`)
   }
-  // Item69 最终契约：不提前建生成中占位卡，失败不转 failed 死卡。
-  for (const forbidden of ['artifact-generating', '文件生成中', 'artifactProgress', 'settleRunFiles', 'settleGeneratingChatFiles']) {
+  // Item69 最终契约：不提前建生成中占位卡，失败不转 failed 死卡，不消费 artifact_result 死文案。
+  for (const forbidden of ['artifact-generating', '文件生成中', 'artifactProgress', 'settleRunFiles', 'settleGeneratingChatFiles', 'artifact_result', '文件生成失败']) {
     assert.equal(session.includes(forbidden), false, `session.ts 不应包含 ${forbidden}`)
   }
   const timeline = read('../src/stores/runTimeline.ts')
