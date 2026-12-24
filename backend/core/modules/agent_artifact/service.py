@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 from urllib.parse import quote
@@ -24,6 +25,14 @@ from backend.core.infrastructure.agent_artifact import (
 )
 from backend.core.infrastructure.agent_artifact.sanitize import sanitize_text
 from backend.core.infrastructure.minio import ArtifactStore
+from backend.shared.common.artifact_naming import (
+    clean_artifact_title,
+    ensure_unique_filename,
+    fallback_artifact_title,
+    is_generic_or_typo_filename,
+    is_meaningful_title,
+    sanitize_filename_stem,
+)
 from backend.shared.common.errors import ApiError
 from backend.shared.common.ids import new_public_id
 from backend.shared.common.timeutil import utcnow
@@ -164,8 +173,12 @@ class AgentArtifactService:
                 "artifact_count": 0,
             }
         try:
+            existing_names = self._existing_session_filenames(
+                user_id=user_id, run_id=run_id)
+            artifacts = self._apply_semantic_filenames(
+                result.artifacts, args, existing_names=existing_names)
             rows = self._persist(
-                user_id=user_id, run_id=run_id, artifacts=result.artifacts,
+                user_id=user_id, run_id=run_id, artifacts=artifacts,
                 tool_invocation_id=tool_invocation_id)
         except Exception as exc:  # noqa: BLE001 —— 存储失败结构化回传模型
             logger.warning("persist agent artifacts failed", exc_info=True)
@@ -203,6 +216,77 @@ class AgentArtifactService:
             "artifacts": [],
             "artifact_count": 0,
         }
+
+    @staticmethod
+    def _requested_semantic_title(args: dict[str, Any]) -> str:
+        """从工具参数取语义主题（filename 优先，其次 title）；通用占位名视为未指定。"""
+        for key in ("filename", "title"):
+            raw = str(args.get(key) or "").strip()
+            if not raw:
+                continue
+            cleaned = clean_artifact_title(raw, from_request=True)
+            if is_meaningful_title(cleaned):
+                return cleaned
+        return ""
+
+    def _existing_session_filenames(
+        self, *, user_id: int, run_id: int | None,
+    ) -> set[str]:
+        """Item72：同会话已有 ACTIVE 产物文件名，用于跨 run 重名追加 _2/_3。"""
+        if run_id is None:
+            return set()
+        try:
+            with self._session() as session:
+                rows = session.execute(text(
+                    "SELECT a.filename FROM public.agent_artifact a "
+                    "JOIN public.agent_run r ON r.run_id = a.run_id "
+                    "WHERE a.user_id = :uid AND a.status = 'ACTIVE' "
+                    "AND r.session_id = (SELECT session_id FROM public.agent_run "
+                    "WHERE run_id = :rid)"
+                ), {"uid": user_id, "rid": run_id}).fetchall()
+            return {str(row[0]).casefold() for row in rows if row and row[0]}
+        except Exception:  # noqa: BLE001 —— 查询失败不阻断产物生成
+            logger.warning("load existing session filenames failed", exc_info=True)
+            return set()
+
+    @classmethod
+    def _apply_semantic_filenames(
+        cls, artifacts: list[ArtifactData], args: dict[str, Any],
+        *, existing_names: set[str] | None = None,
+    ) -> list[ArtifactData]:
+        """Item72：通用/口误默认名替换为本次主题名，安全清洗、限长与同批/同会话防重名。
+
+        已是语义化业务名的产物保留原名；仅当存在明确主题（filename/title）时，
+        英文通用名（report/document/untitled 等）也一并替换；无主题时仅替换
+        中文明确占位名/口误（“报告/分析报告/新建文档/生策划给你”）。
+        """
+        desired = cls._requested_semantic_title(args)
+        used: set[str] = {str(name).casefold() for name in (existing_names or ()) if name}
+        resolved: list[ArtifactData] = []
+        for artifact in artifacts:
+            ext = str(artifact.extension or os.path.splitext(artifact.filename)[1]).lower()
+            raw_name = str(artifact.filename or "")
+            stem = raw_name[:-len(ext)] if ext and raw_name.lower().endswith(ext) \
+                else os.path.splitext(raw_name)[0]
+            clean_stem = sanitize_filename_stem(stem, fallback="")
+            replace_name = (
+                not clean_stem
+                or is_generic_or_typo_filename(clean_stem, include_english=False)
+                or (bool(desired) and is_generic_or_typo_filename(
+                    clean_stem, include_english=True))
+            )
+            if replace_name:
+                base = sanitize_filename_stem(
+                    desired or fallback_artifact_title(),
+                    fallback=fallback_artifact_title())
+                if not base or is_generic_or_typo_filename(
+                        base, include_english=True):
+                    base = fallback_artifact_title()
+            else:
+                base = clean_stem
+            new_name = ensure_unique_filename(base, ext, used)
+            resolved.append(replace(artifact, filename=new_name, extension=ext))
+        return resolved
 
     def _persist(self, *, user_id: int, run_id: int | None,
                  artifacts: list[ArtifactData],

@@ -26,6 +26,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
+from backend.shared.common.artifact_naming import extract_topic_from_request
 from backend.shared.common.errors import ApiError
 
 from .graph import needs_retrieval
@@ -131,21 +132,12 @@ def artifact_tool_enabled(assistant: dict[str, Any] | None) -> bool:
 
 
 def _artifact_title(message_text: str) -> str:
-    """从明确文件请求消息提取简短主题（供引导语/文件名使用，不改变路由语义）。"""
-    text = str(message_text or "").strip()
-    text = re.sub(
-        r"\.(?:docx?|pptx?|xlsx?|csv|pdf|png|jpe?g|md|txt)(?![A-Za-z0-9])",
-        "", text, flags=re.IGNORECASE)
-    text = re.sub(
-        r"(?:帮我|请|麻烦|给我|把|将|这个|这份|那份|一份|一个|导出|生成|"
-        r"保存为|另存为|转换?为?|转成|做成|制作|输出|下载|的|"
-        r"word|docx?|ppt|pptx|excel|xlsx|csv|pdf|markdown|"
-        r"文档|文件|表格|幻灯片|演示文稿)",
-        "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s+", " ", text).strip(" ，。：:、,.")
-    if len(text) < 2:
-        return "分析报告"
-    return text[:120]
+    """Item72：从明确文件请求提炼语义主题；无法提炼时保留 Item71 的“分析报告”提示。
+
+    注意：该值只是决策阶段提示，运行期 ArtifactGenerateNode 会用主题/上文重新
+    派生语义文件名，通用占位名与口误不会作为最终产物文件名。
+    """
+    return extract_topic_from_request(str(message_text or "")) or "分析报告"
 
 
 def explicit_artifact_decision(

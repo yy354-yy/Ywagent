@@ -27,6 +27,12 @@ from typing import Any, Protocol
 import anyio
 
 from backend.shared import contracts
+from backend.shared.common.artifact_naming import (
+    derive_artifact_title,
+    fallback_artifact_title,
+    is_generic_or_typo_filename,
+    sanitize_filename_stem,
+)
 from backend.shared.common.errors import ApiError
 from backend.shared.common.logging import request_id_var
 
@@ -1205,14 +1211,15 @@ def _fallback_extract_report_data(history_text: str, title: str) -> dict[str, An
     for line in content_lines:
         stripped = line.strip()
         heading_match = _FALLBACK_HEADING_RE.match(stripped)
-        if heading_match:
-            title_text = _fallback_clean_inline(heading_match.group(2))
-            break
         bold_match = re.match(r"^\*\*(.+?)\*\*\s*$", stripped)
-        if bold_match:
-            title_text = _fallback_clean_inline(bold_match.group(1))
+        if heading_match or bold_match:
+            candidate = _fallback_clean_inline(
+                heading_match.group(2) if heading_match else bold_match.group(1))
+            if candidate and not is_generic_or_typo_filename(
+                    candidate, include_english=True):
+                title_text = candidate
             break
-    title_text = title_text or "分析报告"
+    title_text = title_text or fallback_artifact_title()
 
     paragraphs: list[dict[str, Any]] = []
     heading_context = ""
@@ -1267,9 +1274,10 @@ def _fallback_extract_report_data(history_text: str, title: str) -> dict[str, An
 
     if not paragraphs and not tables and not sources:
         return {}
-    safe_title = re.sub(r'[\\/:*?"<>|\r\n]+', "", title_text).strip(" .")[:50] or "分析报告"
-    if safe_title.lower().endswith(".docx"):
-        safe_title = safe_title[:-5] or "分析报告"
+    safe_title = sanitize_filename_stem(
+        title_text, max_chars=50, fallback=fallback_artifact_title())
+    if not safe_title or is_generic_or_typo_filename(safe_title, include_english=True):
+        safe_title = fallback_artifact_title()
     note = "说明：本文件由平台根据上文报告内容自动整理生成，未编造数据。"
     if charts:
         note += "图表依据上文已有数据绘制并已内嵌。"
@@ -1577,6 +1585,11 @@ class ArtifactGenerateNode:
         # Item70：把清洗/截断后的会话上文带入写码，避免“把这个报告生成 word”丢失前文图表/数据。
         history_text = await self._artifact_history_text(ctx)
         ctx.state["artifact_context"] = history_text
+        # Item72：默认文件名主体由本次主题/用户上文提炼，禁止通用占位名与口误。
+        semantic_title = derive_artifact_title(instruction, title, history_text)
+        if semantic_title:
+            title = semantic_title
+            ctx.state["artifact_title"] = semantic_title
 
         attempts: list[dict[str, Any]] = []
         artifacts: list[dict[str, Any]] = []
@@ -1625,7 +1638,8 @@ class ArtifactGenerateNode:
                 attempts.append(attempt)
                 continue
             attempt["code"] = code
-            tool_args: dict[str, Any] = {"code": code, "title": title}
+            tool_args: dict[str, Any] = {
+                "code": code, "title": title, "filename": title}
             if isinstance(timeout_s, (int, float)) and timeout_s > 0:
                 tool_args["timeout_s"] = timeout_s
             try:
@@ -1691,7 +1705,8 @@ class ArtifactGenerateNode:
             if fallback_code:
                 fallback_round = rounds_used + 1
                 attempt = {"round": fallback_round, "ok": False, "fallback": True}
-                tool_args = {"code": fallback_code, "title": title}
+                tool_args = {
+                    "code": fallback_code, "title": title, "filename": title}
                 if isinstance(timeout_s, (int, float)) and timeout_s > 0:
                     tool_args["timeout_s"] = timeout_s
                 try:
@@ -1862,7 +1877,8 @@ class ArtifactGenerateNode:
             "['Microsoft YaHei', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'SimHei', "
             "'DejaVu Sans']，并设置 axes.unicode_minus=False。",
             "- 产物扩展名仅限 docx/pptx/xlsx/csv/pdf/png/jpg/jpeg/md/txt；单文件 ≤20MB、"
-            "文件数 ≤20、总大小 ≤50MB；文件名使用有意义的业务名称与正确扩展名。",
+            "文件数 ≤20、总大小 ≤50MB；文件名必须使用与本次报告主题相关的业务名称与正确扩展名，"
+            "优先采用“文件标题/建议名称”，禁止 报告/分析报告/新建文档 或照抄口误“生策划给你”。",
             "- 不要打印二进制内容；不要依赖仓库内 backend 包、数据库或外部服务。",
         ]
         user = [f"用户需求：{instruction}",
