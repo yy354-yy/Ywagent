@@ -71,6 +71,44 @@ def is_explicit_artifact_request(message_text: str) -> bool:
     return bool(_ARTIFACT_EXT_RE.search(text) or _ARTIFACT_CARRIER_RE.search(text))
 
 
+_FASTPATH_CLAUSE_RE = re.compile(r"[。！？；\n,，]+")
+_FASTPATH_NEGATION_RE = re.compile(
+    r"(?:不要|不得|不能|禁止|请勿|无需|不需要|不用|不必|勿|别|不调用|不生成|"
+    r"不导出|不保存|不下载|不输出|不要调用|不是)")
+_FASTPATH_REQUEST_RE = re.compile(
+    r"(?:生成|导出|下载|保存|另存|输出|转成|转为|转|做成|整理成|制作|写|给|发|"
+    r"提供|(?<!不)要|(?<!不)需要|来)"
+    r"[^。！？；\n，,]{0,24}?"
+    r"(?:word|ppt|excel|csv|pdf|markdown|document|file|presentation|slides?|"
+    r"文档|文件|幻灯片|演示文稿|下载链接|下载地址|下载文件)"
+    r"|\.(?:docx?|pptx?|xlsx?|csv|pdf|png|jpe?g|md|txt)(?![A-Za-z0-9])",
+    re.IGNORECASE)
+
+
+def is_explicit_artifact_fastpath_request(message_text: str) -> bool:
+    """Item71 快路径守卫：只识别“明确的文件生成/导出请求”。
+
+    与 is_explicit_artifact_request（Item69 事后守卫，任何载体词都命中）不同，
+    这里要求同一子句内出现请求动词+文件载体/扩展名，并排除否定子句
+    （如“不要生成任何文件”/“不要调用文件生成工具”），避免长知识库上文/
+    普通报告里的“文档/文件/导出/表格”把首轮报告误路由到 ARTIFACT。
+    """
+    text = str(message_text or "").strip()
+    if not text:
+        return False
+    for clause in _FASTPATH_CLAUSE_RE.split(text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        for match in _FASTPATH_REQUEST_RE.finditer(clause):
+            prefix = clause[max(0, match.start() - 16):match.start()]
+            if (_FASTPATH_NEGATION_RE.search(prefix)
+                    or prefix.rstrip().endswith(("不", "别", "勿", "未"))):
+                continue
+            return True
+    return False
+
+
 def _is_artifact_decision(decision: dict[str, Any]) -> bool:
     if decision.get("action") != "TOOL_QUERY":
         return False
@@ -92,6 +130,24 @@ def artifact_tool_enabled(assistant: dict[str, Any] | None) -> bool:
     return True
 
 
+def _artifact_title(message_text: str) -> str:
+    """从明确文件请求消息提取简短主题（供引导语/文件名使用，不改变路由语义）。"""
+    text = str(message_text or "").strip()
+    text = re.sub(
+        r"\.(?:docx?|pptx?|xlsx?|csv|pdf|png|jpe?g|md|txt)(?![A-Za-z0-9])",
+        "", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(?:帮我|请|麻烦|给我|把|将|这个|这份|那份|一份|一个|导出|生成|"
+        r"保存为|另存为|转换?为?|转成|做成|制作|输出|下载|的|"
+        r"word|docx?|ppt|pptx|excel|xlsx|csv|pdf|markdown|"
+        r"文档|文件|表格|幻灯片|演示文稿)",
+        "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" ，。：:、,.")
+    if len(text) < 2:
+        return "分析报告"
+    return text[:120]
+
+
 def explicit_artifact_decision(
     message_text: str,
     assistant: dict[str, Any] | None,
@@ -107,7 +163,7 @@ def explicit_artifact_decision(
     artifact.python_generate 时返回；普通报告/图表/模拟数据仍返回 None。
     """
     text = str(message_text or "").strip()
-    if not text or not is_explicit_artifact_request(text):
+    if not text or not is_explicit_artifact_fastpath_request(text):
         return None
     if not artifact_tool_enabled(assistant):
         return None
@@ -116,7 +172,7 @@ def explicit_artifact_decision(
         enabled_tools = None
     decision = validate_decision(
         {"action": "TOOL_QUERY", "tool": ARTIFACT_TOOL,
-         "params": {"instruction": text}},
+         "params": {"instruction": text, "title": _artifact_title(text)}},
         enabled_tools=enabled_tools,
     )
     decision.update({
@@ -711,11 +767,16 @@ async def decide(
             }
     except ApiError as exc:
         fallback["fallback_reason"] = f"decision_invalid:{exc.details.get('reason') if isinstance(exc.details, dict) else exc.code}"
-        return fallback
+        # Item71：即使在这里直接降级，明确文件请求仍应改走 ARTIFACT。
+        artifact_fallback = explicit_artifact_fallback_decision(
+            fallback, message_text, assistant)
+        return artifact_fallback or fallback
     except Exception as exc:  # noqa: BLE001 —— 模型/网络异常统一降级
         logger.debug("decision call failed: %s", exc, exc_info=True)
         fallback["fallback_reason"] = f"model_unavailable:{type(exc).__name__}"
-        return fallback
+        artifact_fallback = explicit_artifact_fallback_decision(
+            fallback, message_text, assistant)
+        return artifact_fallback or fallback
     decision["decision_type"] = "MODEL"
     decision["duration_ms"] = int((time.monotonic() - started) * 1000)
     return decision
