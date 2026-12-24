@@ -119,6 +119,39 @@ class AgentRuntime:
             session.expunge(row)
             return row
 
+    def recover_orphan_runs(self, *, run_ids: list[int] | None = None) -> dict[str, int]:
+        """服务启动时收敛上一进程遗留的 RUNNING run/node（单 API 进程模型）。
+
+        - RUNNING/PENDING run → FAILED（error_json=AGENT-1420），写 finished_at；
+        - RUNNING node → FAILED，写 ended_at；含已终态 run 下残留的 RUNNING 节点；
+        - 不删除任何消息/产物/会话数据；run_ids 仅供测试限定范围。
+        """
+        now = utcnow()
+        err = {"code": "AGENT-1420", "message": "服务重启，运行已中断"}
+        with self._session() as session, session.begin():
+            run_q = select(AgentRun.run_id).where(AgentRun.status.in_(("RUNNING", "PENDING")))
+            node_q = select(AgentNodeRun.node_run_id).where(AgentNodeRun.status == "RUNNING")
+            if run_ids is not None:
+                run_q = run_q.where(AgentRun.run_id.in_(run_ids))
+                node_q = node_q.where(AgentNodeRun.run_id.in_(run_ids))
+            orphan_runs = list(session.scalars(run_q))
+            orphan_nodes = list(session.scalars(node_q))
+            if orphan_runs:
+                session.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id.in_(orphan_runs),
+                           AgentRun.status.in_(("RUNNING", "PENDING")))
+                    .values(status="FAILED", finished_at=now, updated_at=now,
+                            lease_owner=None, lease_until=None, error_json=err))
+            if orphan_nodes:
+                session.execute(
+                    update(AgentNodeRun)
+                    .where(AgentNodeRun.node_run_id.in_(orphan_nodes),
+                           AgentNodeRun.status == "RUNNING")
+                    .values(status="FAILED", ended_at=now, updated_at=now,
+                            error_json=err))
+        return {"runs": len(orphan_runs), "nodes": len(orphan_nodes)}
+
     # ---- 事件发射（07 §4：受限事件先 Guard；seq 落库再 publish） -------------
 
     def emit(self, run: AgentRun, run_token: str, event: str, payload: dict[str, Any],
@@ -682,6 +715,13 @@ class AgentRuntime:
                 update(AgentRun)
                 .where(AgentRun.run_id == run_pk, AgentRun.status.notin_(TERMINAL_STATUSES))
                 .values(**values)
+            )
+            # 终态收尾时同步关闭残留 RUNNING 节点（如取消打断写码节点），避免审计抽屉长期转圈
+            session.execute(
+                update(AgentNodeRun)
+                .where(AgentNodeRun.run_id == run_pk, AgentNodeRun.status == "RUNNING")
+                .values(status="FAILED", ended_at=utcnow(), updated_at=utcnow(),
+                        error_json={"code": "AGENT-1420", "message": "运行已终止"})
             )
 
     def _append_assistant_message(
