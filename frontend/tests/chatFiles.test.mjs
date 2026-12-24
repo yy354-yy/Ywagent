@@ -14,7 +14,7 @@ import {
   normalizeChatFile,
   normalizeChatFileStatus,
   resolveChatFileDownload,
-  settleGeneratingChatFiles,
+  removeGeneratingChatFiles,
 } from '../src/utils/chatFiles.ts'
 
 const NOW = Date.parse('2026-12-24T00:00:00Z')
@@ -211,7 +211,7 @@ test('SSE 文件事件识别、状态推导与无关事件隔离', () => {
   assert.equal(chatFileEventFromSse('file.created', {}), null)
 })
 
-test('文件列表合并、移除、快照替换与终态收尾', () => {
+test('文件列表合并、移除、快照替换与终态清理（不生成失败死卡）', () => {
   const a = normalizeChatFile({ id: 'a', name: 'a.pdf', status: 'GENERATING' })
   const b = normalizeChatFile({ id: 'b', name: 'b.pdf', status: 'READY', signed_url: 'https://x/b?sig=1' })
   const aReady = normalizeChatFile({ id: 'a', name: 'a.pdf', status: 'READY', signed_url: 'https://x/a?sig=1' })
@@ -226,12 +226,10 @@ test('文件列表合并、移除、快照替换与终态收尾', () => {
   list = mergeChatFiles(list, [b], 'replace')
   assert.deepEqual(list.map(f => f.id), ['b'])
 
-  const settled = settleGeneratingChatFiles([a, b], '生成已取消')
-  assert.equal(settled[0].status, 'failed')
-  assert.equal(settled[0].failed, true)
-  assert.equal(settled[0].error, '生成已取消')
-  assert.equal(settled[0].downloadable, false)
-  assert.equal(settled[1].status, 'ready')
+  const remaining = removeGeneratingChatFiles([a, b])
+  assert.equal(remaining.length, 1)
+  assert.equal(remaining[0].id, 'b')
+  assert.equal(remaining[0].status, 'ready')
   // 原对象不可变
   assert.equal(a.status, 'generating')
 })
@@ -263,6 +261,8 @@ test('文件卡片组件包含三态、下载按钮与无障碍/动效降级静�
   assert.ok(stream.includes("part.kind === 'files'"))
   assert.ok(stream.includes('ChatFileCard'))
   assert.ok(stream.includes('downloadFile'))
+  assert.ok(stream.includes('visibleFiles'), '失败卡片应在渲染层被隐藏')
+  assert.ok(stream.includes("file.status !== 'failed'"), '失败卡片应从可见列表过滤')
   const aiText = readFileSync(new URL('../src/components/chat/AiText.vue', import.meta.url), 'utf8')
   assert.ok(aiText.includes('isAgentArtifactDownloadHref'))
   assert.ok(aiText.includes('downloadFile'))

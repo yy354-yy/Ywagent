@@ -34,18 +34,16 @@ test('session 接入文件卡片：SSE 三态、终态收尾、历史 artifacts 
 
     send(3, 'file.created', { file: { artifact_id: 'a2', filename: '明细.xlsx' } })
     send(4, 'file.failed', { file_id: 'a3', filename: '失败.txt', error_message: '脚本超时' })
-    assert.equal(filesOf().length, 3)
-    assert.equal(filesOf()[1].status, 'generating')
-    assert.equal(filesOf()[2].status, 'failed')
-    assert.equal(filesOf()[2].error, '脚本超时')
+    // Item69：file.failed / 空代码 / 工具降级不生成失败死卡片，只移除本地生成中占位。
+    assert.equal(filesOf().length, 1)
+    assert.equal(filesOf()[0].status, 'ready')
 
-    // 终态时生成中卡片收尾为失败，已就绪文件保持可下载
+    // 终态清理生成中占位，不变成失败卡片；已就绪文件保持可下载
     send(5, 'run.completed', { final_message_id: 'm1' })
     files = filesOf()
     assert.equal(store.runStatus, 'completed')
+    assert.equal(files.length, 1)
     assert.equal(files[0].status, 'ready')
-    assert.equal(files[1].status, 'failed')
-    assert.equal(files[1].error, '生成未完成，请稍后重试')
 
     // run.completed 直接携带 artifacts 时也可展示（无需等待兜底刷新）
     store.reset()
@@ -128,18 +126,15 @@ test('session 接入文件卡片：SSE 三态、终态收尾、历史 artifacts 
     store.reset()
     store.beginRun('r6')
     send(1, 'node.started', { node_id: 'artifact_generate', status: 'RUNNING' }, 'r6')
+    assert.equal(filesOf()[0].name, '正在准备生成文件…')
     send(2, 'file.failed', {
       files: [{ file_id: 'artifact-failed-9', name: '文件生成', status: 'FAILED', error: '脚本连续失败' }],
     }, 'r6')
     files = filesOf()
-    assert.equal(files.length, 1, '失败卡替换生成中占位')
-    assert.equal(files[0].id, 'artifact-failed-9')
-    assert.equal(files[0].status, 'failed')
-    assert.equal(files[0].error, '脚本连续失败')
-    assert.equal(files[0].downloadable, false)
+    assert.equal(files.length, 0, '失败降级不出现失败死卡片，生成中占位已清理')
     send(3, 'node.completed', { node_id: 'artifact_generate', status: 'SUCCEEDED' }, 'r6')
     send(4, 'run.completed', { final_message_id: 'm4' }, 'r6')
-    assert.equal(filesOf()[0].status, 'failed', 'run.completed 不应丢弃失败卡片')
+    assert.equal(filesOf().length, 0, 'run.completed 后仍无失败死卡片')
 
     // 历史消息 artifact_view（无 status 字段）按 READY 展示
     store.loadHistory('c2', [
@@ -158,6 +153,9 @@ test('session 接入文件卡片：SSE 三态、终态收尾、历史 artifacts 
     assert.equal(files.length, 1)
     assert.equal(files[0].status, 'ready')
     assert.equal(files[0].downloadable, true)
+    // 历史回放顺序：正文在前、文件卡片在后
+    const kinds = store.messages.flatMap(m => m.parts.map(p => p.kind))
+    assert.ok(kinds.indexOf('ai') < kinds.indexOf('files'))
 
     // PERMISSION_REVOKED 时本轮生成内容（含文件卡片）一并清除，用户消息保留
     store.beginRun('r4')

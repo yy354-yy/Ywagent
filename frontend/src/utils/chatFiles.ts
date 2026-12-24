@@ -388,11 +388,12 @@ export function isAgentArtifactDownloadHref(href: string): boolean {
   }
 }
 
-/** 运行终态时把仍处于生成中的卡片收尾为失败，避免永久转圈。 */
-export function settleGeneratingChatFiles(files: ChatFileItem[], error = '生成未完成，请稍后重试'): ChatFileItem[] {
-  return files.map(file => file.status === 'generating'
-    ? { ...file, status: 'failed', statusText: chatFileStatusText('failed'), error: file.error || error, downloadable: false, generating: false, failed: true }
-    : file)
+/**
+ * 运行终态/伪文件降级时清理本地“生成中”占位，不生成“生成失败”死卡片；
+ * 只有真实成功的 ready 卡片保留（最终失败由正文内联文案说明）。
+ */
+export function removeGeneratingChatFiles(files: ChatFileItem[]): ChatFileItem[] {
+  return files.filter(file => file.status !== 'generating')
 }
 
 export function chatFilesFromMessage(row: unknown): ChatFileItem[] {

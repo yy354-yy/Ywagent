@@ -16,12 +16,16 @@ import {
   chatFilesFromMessage,
   mergeChatFiles,
   normalizeChatFile,
-  settleGeneratingChatFiles,
+  removeGeneratingChatFiles,
   type ChatFileItem,
 } from '@/utils/chatFiles'
 
-/** 文件生成节点开始时的临时占位卡片 id（真实文件事件到达后移除）。 */
+/** 文件生成节点开始时的临时进度占位 id（真实文件事件/节点结束/运行终态后移除）。 */
 const GENERATING_FILE_ID = 'artifact-generating'
+/** 本地进度文案：不让界面停在静态“文件生成中”像卡住；最终失败由正文流式文案说明。 */
+const PROGRESS_PREPARING = '正在准备生成文件…'
+const PROGRESS_RETRY = '生成未完成，正在调整方案…'
+const PROGRESS_FINALIZING = '正在整理生成结果…'
 
 /** 常见运行失败码 → 值班可读文案（未知码不暴露内部细节） */
 const RUN_ERROR_TEXT: Record<string, string> = {
@@ -51,17 +55,22 @@ export const useSessionStore = defineStore('session', () => {
   let runMessageStart = 0
 
   function ensureAiPart(): { msg: ChatMessage; part: Extract<MessagePart, { kind: 'ai' }> } {
-    const last = messages.value.at(-1)
-    if (last && last.parts.at(-1)?.kind === 'ai' && (last.parts.at(-1) as { streaming?: boolean }).streaming) {
-      const part = last.parts.at(-1) as Extract<MessagePart, { kind: 'ai' }>
-      return { msg: last, part }
+    for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
+      const last = messages.value[i].parts.at(-1)
+      if (last?.kind === 'ai' && (last as { streaming?: boolean }).streaming) {
+        return { msg: messages.value[i], part: last as Extract<MessagePart, { kind: 'ai' }> }
+      }
     }
     const msg: ChatMessage = {
       id: `ai-${messages.value.length + 1}`,
       parts: [{ kind: 'ai', text: '', streaming: true, citations: [] }],
     }
-    messages.value.push(msg)
-    const stored = messages.value[messages.value.length - 1]
+    // Item69：即使 files.ready 先到，正文流式文字也始终排在文件卡片之前。
+    const filesAt = messages.value.findIndex((m, index) =>
+      index >= runMessageStart && m.parts.some(part => part.kind === 'files'))
+    const at = filesAt >= 0 ? filesAt : messages.value.length
+    messages.value.splice(at, 0, msg)
+    const stored = messages.value[at]
     return { msg: stored, part: stored.parts[0] as Extract<MessagePart, { kind: 'ai' }> }
   }
 
@@ -106,17 +115,25 @@ export const useSessionStore = defineStore('session', () => {
     updateTimeline(timeline, ev)
     const nodeId = typeof d.node_id === 'string' ? d.node_id : ''
     if (ev.event === 'node.started' && nodeId === 'artifact_generate' && d.skipped !== true) {
-      // 后端文件生成节点开始即展示“生成中”占位卡片，files.ready/file.failed 到达后替换为真实结果。
+      // 文件生成节点开始展示动态进度占位；files.ready 替换为真实卡片，失败/终态直接清理，不留死卡片。
       const placeholder = normalizeChatFile({
-        id: GENERATING_FILE_ID, name: '文件生成中', status: 'generating',
+        id: GENERATING_FILE_ID, name: PROGRESS_PREPARING, status: 'generating',
       })
       if (placeholder) applyFileEvent('upsert', [placeholder])
+    }
+    if (ev.event === 'tool.completed' && d.tool_name === 'artifact.python_generate') {
+      const toolStatus = String(d.status ?? '').toUpperCase()
+      if (toolStatus === 'FAILED') updateGeneratingPlaceholder(PROGRESS_RETRY)
+      else if (toolStatus === 'OK') updateGeneratingPlaceholder(PROGRESS_FINALIZING)
     }
     if (ev.event === 'node.completed' && nodeId === 'artifact_generate') removeGeneratingPlaceholder()
     const fileEvent = chatFileEventFromSse(ev.event, d)
     if (fileEvent) {
-      removeGeneratingPlaceholder()
-      applyFileEvent(fileEvent.action, fileEvent.files)
+      // Item69：失败/空代码/工具降级不展示“生成失败”死卡片（失败说明由正文内联文字承载），
+      // 同时清理本轮所有本地“生成中”占位。
+      if (fileEvent.files.some(file => file.status === 'failed')) clearRunGeneratingFiles()
+      else removeGeneratingPlaceholder()
+      applyFileEvent(fileEvent.action, fileEvent.files.filter(file => file.status !== 'failed'))
       return
     }
     // 兼容后端把产物元数据随 tool.completed / run.completed 携带（顶层或 result 内）。
@@ -124,7 +141,7 @@ export const useSessionStore = defineStore('session', () => {
       const nested = typeof d.result === 'object' && d.result !== null && !Array.isArray(d.result)
         ? d.result as Record<string, unknown>
         : d
-      const embedded = chatFilesFromMessage(nested)
+      const embedded = chatFilesFromMessage(nested).filter(file => file.status !== 'failed')
       if (embedded.length) applyFileEvent('upsert', embedded)
     }
     switch (ev.event) {
@@ -166,14 +183,14 @@ export const useSessionStore = defineStore('session', () => {
         connectionState.value = 'done'
         cancelRequested.value = false
         finishStreaming()
-        settleRunFiles('生成未完成，请稍后重试')
+        clearRunGeneratingFiles()
         break
       case 'run.failed': {
         runStatus.value = 'failed'
         connectionState.value = 'done'
         cancelRequested.value = false
         finishStreaming()
-        settleRunFiles('生成失败，请稍后重试')
+        clearRunGeneratingFiles()
         const code = String(d.code ?? d.error_code ?? '')
         runNotice.value = Object.hasOwn(RUN_ERROR_TEXT, code) ? RUN_ERROR_TEXT[code] : '本次运行失败，请稍后重试'
         runNoticeTone.value = 'error'
@@ -183,7 +200,7 @@ export const useSessionStore = defineStore('session', () => {
         runStatus.value = 'failed'
         connectionState.value = 'done'
         finishStreaming()
-        settleRunFiles('生成已中断，请稍后重试')
+        clearRunGeneratingFiles()
         runNotice.value = d.error_code === 'AGENT-1420'
           ? '事件缓冲已过期，无法续传，请重新发送问题'
           : '本次运行已中断'
@@ -205,7 +222,7 @@ export const useSessionStore = defineStore('session', () => {
           runNotice.value = '访问权限已撤销，本次运行已中断，已隐藏生成的回答'
           runNoticeTone.value = 'error'
         } else {
-          settleRunFiles('生成已取消')
+          clearRunGeneratingFiles()
           runNotice.value = reason === 'USER' ? '已取消本次运行' : '本次运行已取消'
           runNoticeTone.value = 'warn'
         }
@@ -222,25 +239,47 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
-  /** 合并本轮 SSE 文件事件到唯一的文件卡片 part。 */
+  /** 合并本轮 SSE 文件事件到唯一的文件卡片 part；失败卡片永不进入展示列表。 */
   function applyFileEvent(action: 'upsert' | 'replace' | 'remove', files: ChatFileItem[]) {
+    const visible = action === 'remove' ? files : files.filter(file => file.status !== 'failed')
+    if (action !== 'remove' && !visible.length) return
     for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
       const part = messages.value[i].parts.find(p => p.kind === 'files') as
         | Extract<MessagePart, { kind: 'files' }>
         | undefined
       if (part) {
-        part.files = mergeChatFiles(part.files, files, action)
+        const current = action === 'remove' ? part.files : part.files.filter(file => file.status !== 'failed')
+        part.files = mergeChatFiles(current, visible, action)
         return
       }
     }
     if (action === 'remove') return
-    pushPart({ kind: 'files', files })
+    pushPart({ kind: 'files', files: visible })
   }
 
-  function settleRunFiles(error: string) {
-    for (const message of messages.value.slice(runMessageStart)) {
-      for (const part of message.parts) {
-        if (part.kind === 'files') part.files = settleGeneratingChatFiles(part.files, error)
+  /** 更新本地进度占位文案（只在占位存在时更新，不新建卡片）。 */
+  function updateGeneratingPlaceholder(name: string) {
+    for (let i = messages.value.length - 1; i >= runMessageStart; i--) {
+      for (const part of messages.value[i].parts) {
+        if (part.kind !== 'files') continue
+        const placeholder = part.files.find(file => file.id === GENERATING_FILE_ID)
+        if (placeholder) placeholder.name = name
+      }
+    }
+  }
+
+  /** 运行终态清理本轮仍为“生成中”的占位，不将其变成“生成失败”卡片。 */
+  function clearRunGeneratingFiles() {
+    for (let mi = messages.value.length - 1; mi >= runMessageStart; mi--) {
+      const message = messages.value[mi]
+      for (let pi = message.parts.length - 1; pi >= 0; pi--) {
+        const part = message.parts[pi]
+        if (part.kind !== 'files') continue
+        part.files = removeGeneratingChatFiles(part.files)
+        if (part.files.length === 0) {
+          message.parts.splice(pi, 1)
+          if (message.parts.length === 0 && !message.timeline) messages.value.splice(mi, 1)
+        }
       }
     }
   }
@@ -263,8 +302,9 @@ export const useSessionStore = defineStore('session', () => {
 
   /** 合并外部（历史刷新/产物接口）文件卡片到当前展示，不打断现有流式内容。 */
   function mergeFiles(files: ChatFileItem[], action: 'upsert' | 'replace' | 'remove' = 'upsert') {
-    if (!files.length) return
-    applyFileEvent(action, files)
+    const visible = action === 'remove' ? files : files.filter(file => file.status !== 'failed')
+    if (!visible.length) return
+    applyFileEvent(action, visible)
   }
 
   function chooseCandidate(setId: string, index: number) {
@@ -304,9 +344,13 @@ export const useSessionStore = defineStore('session', () => {
         pushPart({ kind: 'user', who: '我', text, attachments: historyFiles.map(f => f.name) }, row.createdAt)
         if (historyFiles.length) Object.assign(messages.value.at(-1)!, { serverId: row.messageId, historyFiles })
       } else if (row.role === 'assistant') {
-        const files = chatFilesFromMessage(row)
+        // Item69：历史回放顺序固定为正文在前、文件卡片在后；失败/降级不渲染失败死卡片。
+        const files = chatFilesFromMessage(row).filter(file => file.status !== 'failed')
+        const artifactResult = (row as { artifact_result?: { ok?: boolean; error?: string } }).artifact_result
         if (row.content) {
           pushPart({ kind: 'ai', text: row.content, streaming: false, citations: row.citations ?? [] }, row.createdAt)
+        } else if (artifactResult && artifactResult.ok === false && artifactResult.error) {
+          pushPart({ kind: 'ai', text: `文件生成失败：${artifactResult.error}`, streaming: false, citations: row.citations ?? [] }, row.createdAt)
         }
         if (files.length) pushPart({ kind: 'files', files }, row.createdAt)
       }

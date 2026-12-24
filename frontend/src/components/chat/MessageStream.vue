@@ -13,6 +13,10 @@ import type { ChatFileItem } from '@/utils/chatFiles'
 const session = useSessionStore()
 const props = defineProps<{ sending?: boolean; downloadingFileId?: string }>()
 watch(() => props.sending, value => { if (value) void nextTick(latest) })
+/** Item69：失败/降级死卡片不渲染，失败说明由正文内联文字承载。 */
+function visibleFiles(files: ChatFileItem[]) {
+  return files.filter(file => file.status !== 'failed')
+}
 const emit = defineEmits<{
   selectCandidate: [setId: string, index: number]
   cite: [source: Citation]
@@ -77,8 +81,8 @@ watch([() => session.sessionId, () => session.messages.length], ([id], [old]) =>
                   @download-error="emit('fileError', $event)" />
                 <CandidateList v-else-if="part.kind === 'candidates'" :set="part.set" :chosen-index="part.chosenIndex" :remain-ms="part.remainMs"
                   @select="(id,index) => emit('selectCandidate',id,index)" />
-                <div v-else-if="part.kind === 'files'" class="file-cards">
-                  <ChatFileCard v-for="file in part.files" :key="file.id" :file="file"
+                <div v-else-if="part.kind === 'files' && visibleFiles(part.files).length" class="file-cards">
+                  <ChatFileCard v-for="file in visibleFiles(part.files)" :key="file.id" :file="file"
                     :downloading="downloadingFileId === file.id" @download="emit('downloadFile', $event)" />
                 </div>
               </template>
