@@ -122,7 +122,8 @@ def test_service_conversion_reuses_persist_and_keeps_semantic_filename(monkeypat
         svc, "_resolve_docx_source",
         lambda args, *, user_id, run_id: source)
     monkeypatch.setattr(
-        svc, "_existing_session_filenames", lambda uid, rid: set())
+        svc, "_existing_session_filenames",
+        lambda *, user_id, run_id: set())
     captured: dict = {}
 
     def fake_persist(*, user_id, run_id, artifacts, tool_invocation_id=None):
@@ -171,7 +172,8 @@ def test_service_conversion_dedupes_existing_pdf_in_same_session(monkeypatch):
         lambda args, *, user_id, run_id: _service_source())
     monkeypatch.setattr(
         svc, "_existing_session_filenames",
-        lambda uid, rid: {"数据库连接压力事件根因分析报告_模拟数据.pdf"})
+        lambda *, user_id, run_id: {
+            "数据库连接压力事件根因分析报告_模拟数据.pdf"})
     captured: dict = {}
 
     def fake_persist(*, user_id, run_id, artifacts, tool_invocation_id=None):
@@ -199,7 +201,8 @@ def test_service_conversion_generic_source_uses_requested_title(monkeypatch):
         svc, "_resolve_docx_source",
         lambda args, *, user_id, run_id: source)
     monkeypatch.setattr(
-        svc, "_existing_session_filenames", lambda uid, rid: set())
+        svc, "_existing_session_filenames",
+        lambda *, user_id, run_id: set())
     captured: dict = {}
 
     def fake_persist(*, user_id, run_id, artifacts, tool_invocation_id=None):
@@ -325,7 +328,8 @@ def test_service_conversion_resolves_latest_active_docx_in_same_session(monkeypa
             ])
         svc = AgentArtifactService(sessionmaker=sm, store=store)
         monkeypatch.setattr(
-            svc, "_existing_session_filenames", lambda uid, rid: set())
+            svc, "_existing_session_filenames",
+        lambda *, user_id, run_id: set())
         captured: dict = {}
 
         def fake_persist(*, user_id, run_id, artifacts, tool_invocation_id=None):
@@ -349,6 +353,83 @@ def test_service_conversion_resolves_latest_active_docx_in_same_session(monkeypa
         assert denied["ok"] is False
         assert denied["error_reason"] == "no_source_docx"
         assert store.keys == ["k-latest"]
+    finally:
+        engine.dispose()
+
+
+def test_service_conversion_real_existing_session_names_appends_duplicate_suffix(
+        monkeypatch):
+    """真实调用 _existing_session_filenames：同会话已有同名 PDF 时生成 _2，不抛 TypeError。
+
+    回归：convert_docx_to_pdf 曾以位置参数调用 keyword-only 的
+    _existing_session_filenames，真实 E2E 命中转换分支后 TypeError 回退写码。
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.agent.models import AgentBase, AgentRun
+    from backend.core.modules.agent_artifact.models import (
+        AgentArtifact,
+        AgentArtifactBase,
+    )
+
+    engine = create_engine("sqlite://")
+    AgentBase.metadata.create_all(engine)
+    AgentArtifactBase.metadata.create_all(engine)
+    sm = sessionmaker(bind=engine, expire_on_commit=False)
+    store = _Store(_sample_docx())
+    try:
+        with sm() as s, s.begin():
+            s.add_all([
+                AgentRun(run_id=121, public_id="TESTRUN00000000000000000121",
+                         session_id=51, capability="ARTIFACT", status="SUCCEEDED",
+                         perm_version=1, sse_last_seq=0, created_by="pytest-item73"),
+                AgentRun(run_id=122, public_id="TESTRUN00000000000000000122",
+                         session_id=51, capability="ARTIFACT", status="RUNNING",
+                         perm_version=1, sse_last_seq=0, created_by="pytest-item73"),
+                AgentArtifact(
+                    artifact_id=131, public_id="art-src-docx", run_id=121,
+                    user_id=7,
+                    filename="数据库连接压力事件根因分析报告_模拟数据.docx",
+                    extension=".docx",
+                    content_type="application/vnd.openxmlformats-officedocument."
+                                 "wordprocessingml.document",
+                    size_bytes=10, sha256="a" * 64, bucket="agent-artifacts",
+                    object_key="k-src-docx", status="ACTIVE", created_by="7"),
+                AgentArtifact(
+                    artifact_id=132, public_id="art-existing-pdf", run_id=121,
+                    user_id=7,
+                    filename="数据库连接压力事件根因分析报告_模拟数据.pdf",
+                    extension=".pdf", content_type="application/pdf",
+                    size_bytes=10, sha256="b" * 64, bucket="agent-artifacts",
+                    object_key="k-existing-pdf", status="ACTIVE", created_by="7"),
+            ])
+        svc = AgentArtifactService(sessionmaker=sm, store=store)
+        # 不 mock _existing_session_filenames：真实查库取同会话已有文件名
+        existing = svc._existing_session_filenames(user_id=7, run_id=122)
+        assert existing == {
+            "数据库连接压力事件根因分析报告_模拟数据.docx".casefold(),
+            "数据库连接压力事件根因分析报告_模拟数据.pdf".casefold(),
+        }
+        captured: dict = {}
+
+        def fake_persist(*, user_id, run_id, artifacts, tool_invocation_id=None):
+            captured["filename"] = artifacts[0].filename
+            return [SimpleNamespace(
+                public_id="art-pdf-dup", filename=artifacts[0].filename,
+                extension=".pdf", content_type="application/pdf",
+                size_bytes=len(artifacts[0].data), sha256=artifacts[0].sha256)]
+
+        monkeypatch.setattr(svc, "_persist", fake_persist)
+        result = svc.convert_docx_to_pdf(
+            {"instruction": "把这个文件转换成pdf"}, user_id=7, run_id=122)
+        assert result["ok"] is True, result
+        assert result["deterministic"] is True
+        assert "error_reason" not in result
+        assert captured["filename"] == (
+            "数据库连接压力事件根因分析报告_模拟数据_2.pdf")
+        assert result["artifacts"][0]["filename"] == captured["filename"]
+        assert store.keys == ["k-src-docx"]
     finally:
         engine.dispose()
 

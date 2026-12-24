@@ -242,10 +242,10 @@ class AgentArtifactService:
         try:
             with self._session() as session:
                 rows = session.execute(text(
-                    "SELECT a.filename FROM public.agent_artifact a "
-                    "JOIN public.agent_run r ON r.run_id = a.run_id "
+                    "SELECT a.filename FROM agent_artifact a "
+                    "JOIN agent_run r ON r.run_id = a.run_id "
                     "WHERE a.user_id = :uid AND a.status = 'ACTIVE' "
-                    "AND r.session_id = (SELECT session_id FROM public.agent_run "
+                    "AND r.session_id = (SELECT session_id FROM agent_run "
                     "WHERE run_id = :rid)"
                 ), {"uid": user_id, "rid": run_id}).fetchall()
             return {str(row[0]).casefold() for row in rows if row and row[0]}
@@ -564,7 +564,8 @@ class AgentArtifactService:
                     "message": "源 docx 转换 PDF 失败",
                     "artifacts": [], "artifact_count": 0,
                 }
-            existing_names = self._existing_session_filenames(user_id, run_id)
+            existing_names = self._existing_session_filenames(
+                user_id=user_id, run_id=run_id)
             filename = self._conversion_pdf_filename(
                 source.filename, payload, existing_names)
             artifact = ArtifactData(
