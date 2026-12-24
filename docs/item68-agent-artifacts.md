@@ -41,6 +41,8 @@
    模型文字也不可用时确定性兜底输出包含“需求要点/文字版说明/下一步”的可用文字整理（不输出“无法生成/生成失败”死文案）；
 7. 最终消息落库后调用 `ArtifactContract.bind_message(run_id, message_public_id)` 回填 `message_id/conversation_id`；
    工具成功时 `ToolExecutor` 调用 `link_invocation(run_id, invocation_id)` 回填 `tool_invocation_id`。
+8. Item71：写码模型输出提取加固（剥离 think 块、解包 JSON/HTML 包装、兼容 ```/````/~~~ 与 python/python3 围栏、带说明文字与裸代码）；知识库上文 `[1]` 引用角标/参考资料仅作文字依据，禁止进入 Python 标识符/文件名，保留核心数值；无代码/截断/上游失败提示均明确要求只返回闭合 ```python 代码块且不夹带解释/引用/JSON/HTML；
+   模型多轮仍无产物（含上游空响应/超时/HTTP 500）时，若目标为 Word/docx，按清洗后的上文确定性生成 docx 脚本（标题/正文/表格/数值/参考资料，matplotlib 图表写临时目录并 add_picture 内嵌），仍经同一 `ToolExecutor`/沙箱/产物契约落地，并标记 `ctx.state["artifact_fallback"]=true`；Compose 如实说明按上文生成、未编造，不出现“模型未返回可执行代码/生成失败”死文案或失败卡片。
 
 工具权限沿用 `agent:chat`；`tool_enabled["artifact.python_generate"]` 显式 `false` 可关闭（旧发布快照无需重发即可默认启用）。
 

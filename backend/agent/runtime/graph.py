@@ -501,6 +501,13 @@ class ComposeNode:
                               "download_url": a.get("download_url")}
                              for a in artifacts])
             )
+            if ctx.state.get("artifact_fallback"):
+                system_parts.append(
+                    "文件内容事实：由于写码模型本轮未返回可用代码，平台已按上文报告内容"
+                    "确定性生成并内嵌图表/表格/参考资料（未编造数据、未新增上文未出现的数值）。"
+                    "最终回答必须如实说明“已按上文报告内容生成文件，包含上文已有数据/图表/"
+                    "表格/参考来源（以实际文件为准）”，不得提及模型、代码、降级或失败等内部细节，"
+                    "不得说“生成失败/无法生成/模型未返回可执行代码”。")
             if embed_hint:
                 system_parts.append(
                     "文件内容事实：" + embed_hint + " 最终回答必须明确说明文件已包含"
@@ -611,12 +618,18 @@ def _tool_failure(exc: ApiError) -> str:
     return "数据查询失败，本次分析缺少相关证据，请稍后重试。"
 
 
+_ARTIFACT_THINK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
+_ARTIFACT_FENCE_MARKER_RE = re.compile(r"`{3,}|~{3,}")
 _ARTIFACT_CODE_FENCE_RE = re.compile(
-    r"```(?:python|py)?[ \t]*\r?\n(.*?)(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+    r"(?:`{3,}|~{3,})(?:python3?|py)?[ \t]*\r?\n(.*?)(?:`{3,}|~{3,}|\Z)",
+    re.DOTALL | re.IGNORECASE)
 _ARTIFACT_ANY_FENCE_RE = re.compile(
-    r"```[^\n]*\r?\n(.*?)(?:```|\Z)", re.DOTALL)
+    r"(?:`{3,}|~{3,})[^\n]*\r?\n(.*?)(?:`{3,}|~{3,}|\Z)", re.DOTALL)
 _ARTIFACT_INLINE_FENCE_RE = re.compile(
-    r"```(?:python|py)[ \t]+(.*?)(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+    r"(?:`{3,}|~{3,})(?:python3?|py)[ \t]+(.*?)(?:`{3,}|~{3,}|\Z)",
+    re.DOTALL | re.IGNORECASE)
+_ARTIFACT_HTML_TAG_RE = re.compile(
+    r"</?(?:pre|code|html|body|div|p|span|br)\b[^>]*>", re.IGNORECASE)
 _CODE_START_PREFIXES = (
     "import ", "from ", "def ", "async def ", "class ", "with ", "try:",
     "except", "finally:", "for ", "while ", "if ", "elif ", "else:",
@@ -668,27 +681,93 @@ def _extract_bare_code(raw: str) -> str:
     return "\n".join(block).strip()
 
 
+def _strip_think_blocks(text: str) -> str:
+    """剥离模型 思考 块（含截断未闭合块），避免内部思考干扰代码提取/被执行。"""
+    raw = str(text or "")
+    cleaned = _ARTIFACT_THINK_RE.sub("", raw)
+    if re.search(r"<think\b", cleaned, re.IGNORECASE):
+        cleaned = re.sub(r"<think\b.*\Z", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _unwrap_html_payload(text: str) -> str:
+    """解包 <pre><code>/HTML 包装：HTML 实体反转义并去掉标签，保留代码文本。"""
+    import html as _html
+
+    raw = _html.unescape(str(text or ""))
+    blocks = re.findall(
+        r"<(?:pre|code)\b[^>]*>(.*?)</(?:pre|code)\s*>", raw,
+        flags=re.DOTALL | re.IGNORECASE)
+    if blocks:
+        raw = "\n\n".join(blocks)
+    raw = re.sub(r"<[^>]+>", "\n", raw)
+    return _html.unescape(raw).strip()
+
+
+def _unwrap_json_payload(text: str) -> str:
+    """解包 JSON 包装（{"code": "..."} / {"content": "..."} / 字符串数组）。"""
+    stripped = str(text or "").strip()
+    if not stripped or stripped[0] not in "{[":
+        return ""
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return ""
+    pieces: list[str] = []
+
+    def _walk(value: Any) -> None:
+        if isinstance(value, str):
+            if value.strip():
+                pieces.append(value)
+        elif isinstance(value, dict):
+            for key in ("code", "python", "script", "content", "text", "answer"):
+                if key in value:
+                    _walk(value[key])
+            for key, item in value.items():
+                if key not in ("code", "python", "script", "content", "text", "answer"):
+                    _walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                _walk(item)
+
+    _walk(parsed)
+    return "\n\n".join(pieces).strip()
+
+
 def extract_python_code(text: str) -> str:
-    """从模型输出提取 Python 代码：优先 ```python 围栏，其次任意围栏，最后裸代码。"""
-    raw = (text or "").strip()
+    """从模型输出提取 Python 代码：兼容 think/JSON/HTML/围栏变体/说明文字/裸代码。"""
+    raw = _strip_think_blocks(text)
     if not raw:
         return ""
-    for pattern in (_ARTIFACT_CODE_FENCE_RE, _ARTIFACT_ANY_FENCE_RE,
-                    _ARTIFACT_INLINE_FENCE_RE):
-        for match in pattern.finditer(raw):
-            content = match.group(1).strip()
-            if content:
-                return content
-    return _extract_bare_code(raw)
+    candidates: list[str] = []
+    if _ARTIFACT_HTML_TAG_RE.search(raw):
+        cleaned_html = _unwrap_html_payload(raw)
+        if cleaned_html:
+            candidates.append(cleaned_html)
+    json_text = _unwrap_json_payload(raw)
+    if json_text:
+        candidates.append(json_text)
+    candidates.append(raw)
+    for candidate in candidates:
+        for pattern in (_ARTIFACT_CODE_FENCE_RE, _ARTIFACT_ANY_FENCE_RE,
+                        _ARTIFACT_INLINE_FENCE_RE):
+            for match in pattern.finditer(candidate):
+                content = match.group(1).strip()
+                if content:
+                    return content
+        bare = _extract_bare_code(candidate)
+        if bare:
+            return bare
+    return ""
 
 
 def is_artifact_output_truncated(text: str) -> bool:
-    """写码原始输出是否被截断（Item69：缺少闭合 ``` 围栏 => 截断，不得送沙箱）。"""
-    raw = (text or "").strip()
+    """写码原始输出是否被截断（Item69：缺少闭合围栏 => 截断，不得送沙箱）。"""
+    raw = _strip_think_blocks(text)
     if not raw:
         return False
-    # 围栏标记必须成对出现；奇数个说明打开了代码块但没有闭合（输出截断）。
-    return raw.count("```") % 2 == 1
+    # 围栏标记必须成对出现（兼容 ```/````/~~~ 变体）；奇数说明打开了代码块但没有闭合。
+    return len(_ARTIFACT_FENCE_MARKER_RE.findall(raw)) % 2 == 1
 
 
 def _artifact_markdown_links(artifacts: list[dict[str, Any]]) -> str:
@@ -788,6 +867,549 @@ def _artifact_embed_hint(code: str) -> str:
     if savefigs:
         return f"生成代码调用 savefig {savefigs} 次渲染图表图片。"
     return ""
+
+
+# ---- Item71：写码失败时的确定性 docx 降级（不依赖模型，按清洗后上文重建） ----------
+_FALLBACK_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_FALLBACK_REF_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*(参考来源|参考资料|参考文献|引用来源|来源)"
+    r"\s*(?:\*\*)?\s*[:：]?\s*$")
+_FALLBACK_TABLE_SEP_RE = re.compile(
+    r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
+_FALLBACK_FENCE_OPEN_RE = re.compile(r"^\s*(?:`{3,}|~{3,})\s*([^\s`~]*)\s*$")
+_FALLBACK_FENCE_CLOSE_RE = re.compile(r"^\s*(?:`{3,}|~{3,})\s*$")
+_FALLBACK_NUMBER_RE = re.compile(r"(?<![\w.])[-+]?\d[\d,]*(?:\.\d+)?(?![\w.])")
+_FALLBACK_CITATION_RE = re.compile(r"\[[^\]\n]{1,12}\]")
+
+
+def _fallback_clean_inline(text: str) -> str:
+    value = str(text or "").strip()
+    value = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", value)
+    value = value.replace("**", "").replace("__", "")
+    value = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", "", value)
+    return value.strip()
+
+
+def _fallback_number(value: Any) -> float | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    raw = raw.replace(",", "").replace("，", "").replace("%", "").replace("％", "")
+    raw = raw.replace(" ", "").strip()
+    neg = raw.startswith("(") and raw.endswith(")")
+    if neg:
+        raw = raw[1:-1]
+    raw = raw.lstrip("+")
+    raw = re.sub(r"(?:篇|次|人|个|条|元|ms|s|秒|分钟|小时|天)$", "", raw)
+    try:
+        num = float(raw)
+    except ValueError:
+        return None
+    if num != num or abs(num) == float("inf"):
+        return None
+    return -num if neg else num
+
+
+def _fallback_numbers_in_text(text: str) -> list[float]:
+    """提取文本中的连续数值（先剔除 [1]/[E01] 引用角标，避免把角标当数据）。"""
+    raw = _FALLBACK_CITATION_RE.sub("", str(text or ""))
+    values: list[float] = []
+    for token in _FALLBACK_NUMBER_RE.findall(raw):
+        num = _fallback_number(token)
+        if num is not None:
+            values.append(num)
+    return values
+
+
+def _fallback_split_table_row(line: str) -> list[str]:
+    raw = line.strip()
+    if raw.startswith("|"):
+        raw = raw[1:]
+    if raw.endswith("|"):
+        raw = raw[:-1]
+    return [_fallback_clean_inline(cell) for cell in raw.split("|")]
+
+
+def _fallback_parse_tables(lines: list[str]) -> tuple[list[list[list[str]]], set[int]]:
+    tables: list[list[list[str]]] = []
+    used: set[int] = set()
+    idx = 0
+    while idx + 1 < len(lines):
+        current = lines[idx]
+        separator = lines[idx + 1]
+        if "|" in current and _FALLBACK_TABLE_SEP_RE.match(separator):
+            header = _fallback_split_table_row(current)
+            if any(cell.strip() for cell in header):
+                rows = [header]
+                used.add(idx)
+                used.add(idx + 1)
+                idx += 2
+                while (idx < len(lines) and lines[idx].strip()
+                       and "|" in lines[idx]
+                       and not _FALLBACK_TABLE_SEP_RE.match(lines[idx])):
+                    rows.append(_fallback_split_table_row(lines[idx]))
+                    used.add(idx)
+                    idx += 1
+                tables.append(rows)
+                continue
+        idx += 1
+    return tables, used
+
+
+def _fallback_parse_echarts(raw: str) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(str(raw or "").strip())
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    title = data.get("title")
+    if isinstance(title, dict):
+        title = title.get("text")
+    chart_type = str(data.get("type") or "line").lower()
+    labels = data.get("labels")
+    series = data.get("series")
+    if labels is None:
+        first_series = series[0] if isinstance(series, list) and series else series
+        if (isinstance(first_series, dict)
+                and isinstance(first_series.get("data"), list)
+                and first_series["data"]
+                and all(isinstance(v, dict) for v in first_series["data"])):
+            labels = [str(v.get("name") or "") for v in first_series["data"]]
+        else:
+            xaxis = data.get("xAxis")
+            if isinstance(xaxis, dict):
+                labels = xaxis.get("data")
+            elif isinstance(xaxis, list) and xaxis and isinstance(xaxis[0], dict):
+                labels = xaxis[0].get("data")
+    if not isinstance(series, list):
+        series = [series] if isinstance(series, dict) else []
+    clean_series: list[dict[str, Any]] = []
+    for item in series:
+        if not isinstance(item, dict):
+            continue
+        values = item.get("data")
+        if not isinstance(values, list):
+            continue
+        nums: list[float] = []
+        for value in values:
+            if isinstance(value, dict):
+                value = value.get("value")
+            num = _fallback_number(value)
+            if num is not None:
+                nums.append(num)
+        if nums:
+            clean_series.append({
+                "name": str(item.get("name") or item.get("type") or "数值"),
+                "data": nums,
+            })
+    if not labels or not clean_series:
+        return []
+    return [{
+        "title": str(title or "图表"),
+        "type": chart_type,
+        "labels": [str(x) for x in labels],
+        "series": clean_series,
+    }]
+
+
+def _fallback_charts_from_tables(
+    tables: list[list[list[str]]], report_title: str, limit: int,
+) -> list[dict[str, Any]]:
+    charts: list[dict[str, Any]] = []
+    if limit <= 0:
+        return charts
+    for rows in tables:
+        usable = [row for row in rows if any(str(cell).strip() for cell in row)]
+        if len(usable) < 2:
+            continue
+        max_cols = max(len(item) for item in usable)
+        header_row = usable[0]
+        headers = [_fallback_clean_inline(header_row[col])
+                   if col < len(header_row) else ""
+                   for col in range(max_cols)]
+        data_rows = usable[1:]
+        label_col = -1
+        for col in range(max_cols):
+            cells = [str(row[col]) if col < len(row) else "" for row in data_rows]
+            nonempty = [cell for cell in cells if cell.strip()]
+            if not nonempty:
+                continue
+            nonnumeric = sum(1 for cell in nonempty if _fallback_number(cell) is None)
+            if nonnumeric >= max(1, len(nonempty) // 2):
+                label_col = col
+                break
+        if label_col >= 0:
+            labels_all = [
+                _fallback_clean_inline(row[label_col]) if label_col < len(row) else ""
+                for row in data_rows
+            ]
+        else:
+            labels_all = [str(i + 1) for i in range(len(data_rows))]
+        for col in range(max_cols):
+            if col == label_col:
+                continue
+            labels: list[str] = []
+            values: list[float] = []
+            for row_idx, row in enumerate(data_rows):
+                cell = str(row[col]) if col < len(row) else ""
+                cell_nums = _fallback_numbers_in_text(cell)
+                if len(cell_nums) >= 2:
+                    row_label = labels_all[row_idx] if row_idx < len(labels_all) else ""
+                    header = headers[col] if col < len(headers) else f"指标{col + 1}"
+                    chart_title = (f"{row_label} - {header}"
+                                   if row_label and header else (header or row_label))
+                    charts.append({
+                        "title": chart_title or f"{report_title} - 指标",
+                        "type": "line",
+                        "labels": [str(i + 1) for i in range(len(cell_nums))],
+                        "series": [{"name": header or "数值", "data": cell_nums}],
+                    })
+                    if len(charts) >= limit:
+                        return charts
+                    continue
+                num = _fallback_number(cell)
+                if num is None:
+                    continue
+                labels.append(labels_all[row_idx] if row_idx < len(labels_all) else "")
+                values.append(num)
+            if len(values) >= 2:
+                header = headers[col] if col < len(headers) else f"指标{col + 1}"
+                chart_title = f"{report_title} - {header}" if report_title else header
+                charts.append({
+                    "title": chart_title or "指标趋势",
+                    "type": "line" if len(charts) % 2 == 0 else "bar",
+                    "labels": labels,
+                    "series": [{"name": header or "数值", "data": values}],
+                })
+                if len(charts) >= limit:
+                    return charts
+    return charts
+
+
+def _fallback_extract_report_data(history_text: str, title: str) -> dict[str, Any]:
+    history = _sanitize_artifact_context(history_text or "")
+    if not history:
+        return {}
+    parts = re.split(r"(?:^|\n)\s*助手[：:]\s*", history)
+    body = parts[-1].strip() if len(parts) > 1 and parts[-1].strip() else history
+    lines = body.splitlines()
+    charts: list[dict[str, Any]] = []
+    content_lines: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        open_match = _FALLBACK_FENCE_OPEN_RE.match(line)
+        if open_match:
+            lang = (open_match.group(1) or "").strip().lower()
+            block: list[str] = []
+            idx += 1
+            while idx < len(lines) and not _FALLBACK_FENCE_CLOSE_RE.match(lines[idx]):
+                block.append(lines[idx])
+                idx += 1
+            if idx < len(lines):
+                idx += 1
+            if lang in ("echarts", "chart"):
+                charts.extend(_fallback_parse_echarts("\n".join(block)))
+            continue
+        content_lines.append(line)
+        idx += 1
+    tables, table_lines = _fallback_parse_tables(content_lines)
+
+    sources: list[str] = []
+    source_indices: set[int] = set()
+    in_refs = False
+    for idx, line in enumerate(content_lines):
+        stripped = line.strip()
+        if not in_refs and _FALLBACK_REF_HEADING_RE.match(stripped):
+            in_refs = True
+            source_indices.add(idx)
+            continue
+        if in_refs:
+            source_indices.add(idx)
+            if not stripped or _FALLBACK_FENCE_CLOSE_RE.match(stripped):
+                continue
+            if _FALLBACK_HEADING_RE.match(stripped):
+                continue
+            cleaned = _fallback_clean_inline(stripped)
+            if cleaned:
+                sources.append(cleaned[:500])
+    sources = sources[:40]
+
+    title_text = _fallback_clean_inline(title or "")
+    for line in content_lines:
+        stripped = line.strip()
+        heading_match = _FALLBACK_HEADING_RE.match(stripped)
+        if heading_match:
+            title_text = _fallback_clean_inline(heading_match.group(2))
+            break
+        bold_match = re.match(r"^\*\*(.+?)\*\*\s*$", stripped)
+        if bold_match:
+            title_text = _fallback_clean_inline(bold_match.group(1))
+            break
+    title_text = title_text or "分析报告"
+
+    paragraphs: list[dict[str, Any]] = []
+    heading_context = ""
+    skipped_title = False
+    metric_extras: list[dict[str, Any]] = []
+    for idx, line in enumerate(content_lines):
+        if idx in table_lines or idx in source_indices:
+            continue
+        stripped = line.strip()
+        if not stripped or _FALLBACK_FENCE_CLOSE_RE.match(stripped):
+            continue
+        if stripped.startswith(("```", "~~~")):
+            continue
+        heading_match = _FALLBACK_HEADING_RE.match(stripped)
+        if heading_match:
+            text = _fallback_clean_inline(heading_match.group(2))
+            if text == title_text and not skipped_title:
+                skipped_title = True
+                continue
+            heading_context = text
+            if text:
+                paragraphs.append({"style": "heading",
+                                   "level": min(len(heading_match.group(1)), 3),
+                                   "text": text})
+            continue
+        cleaned = _fallback_clean_inline(stripped)
+        if not cleaned:
+            continue
+        if re.fullmatch(r"[-*_]{3,}", cleaned):
+            continue
+        paragraphs.append({"style": "normal", "text": cleaned})
+        # 从“平均响应时间：120ms、150ms / 图表数据：...”这类行补足数值序列图表。
+        colon_match = re.match(r"^([^：:]{1,40})[：:]\s*(.+)$", cleaned)
+        if colon_match and len(metric_extras) < 6:
+            metric_name = _fallback_clean_inline(colon_match.group(1))
+            series_values = _fallback_numbers_in_text(colon_match.group(2))
+            if len(series_values) >= 2:
+                if metric_name in ("图表数据", "数据", "数值", "数据序列"):
+                    metric_name = heading_context or metric_name
+                metric_extras.append({
+                    "title": f"{title_text} - {metric_name}" if metric_name else title_text,
+                    "type": "line" if len(metric_extras) % 2 == 0 else "bar",
+                    "labels": [str(i + 1) for i in range(len(series_values))],
+                    "series": [{"name": metric_name or "数值", "data": series_values}],
+                })
+    if len(charts) < 3:
+        charts.extend(_fallback_charts_from_tables(
+            tables, title_text, 3 - len(charts)))
+    if len(charts) < 3:
+        charts.extend(metric_extras[:3 - len(charts)])
+    charts = charts[:3]
+
+    if not paragraphs and not tables and not sources:
+        return {}
+    safe_title = re.sub(r'[\\/:*?"<>|\r\n]+', "", title_text).strip(" .")[:50] or "分析报告"
+    if safe_title.lower().endswith(".docx"):
+        safe_title = safe_title[:-5] or "分析报告"
+    note = "说明：本文件由平台根据上文报告内容自动整理生成，未编造数据。"
+    if charts:
+        note += "图表依据上文已有数据绘制并已内嵌。"
+    return {
+        "title": title_text,
+        "filename": safe_title + ".docx",
+        "paragraphs": paragraphs,
+        "tables": [{"rows": table} for table in tables],
+        "charts": charts,
+        "sources": sources,
+        "note": note,
+    }
+
+
+def _wants_docx_fallback(instruction: str, title: str) -> bool:
+    text = f"{instruction or ''} {title or ''}".lower()
+    other = any(token in text for token in (
+        "pptx", ".ppt", "ppt ", "powerpoint", "excel", "xlsx", ".xls", "csv", "pdf"))
+    has_word = bool(re.search(r"(?:word|docx|文档)", text))
+    if other and not has_word:
+        return False
+    return has_word or ("报告" in text and not other)
+
+
+_FALLBACK_DOCX_SCRIPT = r'''# -*- coding: utf-8 -*-
+import json
+import os
+import tempfile
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+from docx import Document
+from docx.shared import Inches, Pt
+from docx.oxml.ns import qn
+
+DATA = json.loads(__DATA_JSON__)
+OUT = os.environ.get("AGENT_OUTPUT_DIR") or os.getcwd()
+FONT_CANDIDATES = ["Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "SimHei", "DejaVu Sans"]
+
+
+def _font_names():
+    names = {f.name for f in font_manager.fontManager.ttflist}
+    available = [name for name in FONT_CANDIDATES if name in names]
+    return available or ["DejaVu Sans"]
+
+
+def _set_run_font(run, name="Microsoft YaHei", size=None):
+    try:
+        run.font.name = name
+        if size:
+            run.font.size = Pt(size)
+        rpr = run._element.get_or_add_rPr()
+        rfonts = rpr.get_or_add_rFonts()
+        rfonts.set(qn("w:eastAsia"), name)
+    except Exception:
+        pass
+
+
+def _save_chart(chart, index):
+    labels = [str(x) for x in (chart.get("labels") or [])]
+    series = chart.get("series") or []
+    if not labels or not series:
+        return None
+    names = _font_names()
+    plt.rcParams["font.sans-serif"] = names
+    plt.rcParams["axes.unicode_minus"] = False
+    fig, ax = plt.subplots(figsize=(8, 4))
+    chart_type = str(chart.get("type") or "line").lower()
+    drawn = 0
+    try:
+        if "pie" in chart_type:
+            values = [float(x) for x in (series[0].get("data") or [])]
+            count = min(len(labels), len(values))
+            if count <= 0:
+                plt.close(fig)
+                return None
+            ax.pie(values[:count], labels=labels[:count], autopct="%1.1f%%")
+            drawn = count
+        else:
+            for series_index, item in enumerate(series[:4]):
+                values = [float(x) for x in (item.get("data") or [])]
+                count = min(len(labels), len(values))
+                if count <= 0:
+                    continue
+                xs = list(range(count))
+                name = str(item.get("name") or "数值")
+                if "bar" in chart_type:
+                    ax.bar([x + series_index * 0.12 for x in xs], values[:count],
+                           width=0.8 / max(1, len(series[:4])), label=name)
+                elif "area" in chart_type:
+                    ax.plot(xs, values[:count], marker="o", label=name)
+                    ax.fill_between(xs, values[:count], alpha=0.2)
+                elif "scatter" in chart_type:
+                    ax.scatter(xs, values[:count], label=name)
+                else:
+                    ax.plot(xs, values[:count], marker="o", label=name)
+                drawn += count
+            if drawn:
+                ax.set_xticks(list(range(len(labels))))
+                ax.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
+        if not drawn:
+            plt.close(fig)
+            return None
+        ax.set_title(str(chart.get("title") or f"图表 {index}"))
+        if len(series) > 1 or (series and series[0].get("name")):
+            ax.legend(fontsize=8)
+        fig.tight_layout()
+        path = os.path.join(tempfile.gettempdir(), f"item71_fallback_chart_{index}.png")
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        return path
+    except Exception:
+        try:
+            plt.close(fig)
+        except Exception:
+            pass
+        return None
+
+
+def main():
+    document = Document()
+    try:
+        normal = document.styles["Normal"]
+        normal.font.name = "Microsoft YaHei"
+        normal.font.size = Pt(11)
+        normal.element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
+    except Exception:
+        pass
+    title = str(DATA.get("title") or "分析报告")
+    heading = document.add_heading(title, level=0)
+    for run in heading.runs:
+        _set_run_font(run, "Microsoft YaHei")
+    for item in DATA.get("paragraphs") or []:
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        if item.get("style") == "heading":
+            paragraph = document.add_heading(text, level=int(item.get("level") or 2))
+        else:
+            paragraph = document.add_paragraph(text)
+        for run in paragraph.runs:
+            _set_run_font(run, "Microsoft YaHei")
+    for table in DATA.get("tables") or []:
+        rows = table.get("rows") or []
+        if not rows:
+            continue
+        cols = max(len(row) for row in rows)
+        if cols <= 0:
+            continue
+        word_table = document.add_table(rows=len(rows), cols=cols)
+        try:
+            word_table.style = "Table Grid"
+        except Exception:
+            pass
+        for row_index, row in enumerate(rows):
+            for col_index in range(cols):
+                cell = word_table.cell(row_index, col_index)
+                cell.text = str(row[col_index]) if col_index < len(row) else ""
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        _set_run_font(run, "Microsoft YaHei", 8)
+    for index, chart in enumerate(DATA.get("charts") or [], 1):
+        path = _save_chart(chart, index)
+        if path and os.path.exists(path):
+            try:
+                document.add_picture(path, width=Inches(6))
+            except Exception:
+                pass
+    sources = DATA.get("sources") or []
+    if sources:
+        heading = document.add_heading("参考资料", level=2)
+        for run in heading.runs:
+            _set_run_font(run, "Microsoft YaHei")
+        for source in sources:
+            paragraph = document.add_paragraph(str(source))
+            for run in paragraph.runs:
+                _set_run_font(run, "Microsoft YaHei", 9)
+    note = str(DATA.get("note") or "")
+    if note:
+        paragraph = document.add_paragraph(note)
+        for run in paragraph.runs:
+            _set_run_font(run, "Microsoft YaHei", 9)
+    output_path = os.path.join(OUT, str(DATA.get("filename") or "分析报告.docx"))
+    document.save(output_path)
+    print("FALLBACK_DOCX_SAVED:", output_path)
+
+
+main()
+'''
+
+
+def build_fallback_artifact_code(
+    instruction: str, title: str, history_text: str,
+) -> str:
+    """Item71 确定性 docx 降级脚本：从清洗后的上文提取正文/表格/数值/来源并内嵌图表。"""
+    if not _wants_docx_fallback(instruction, title):
+        return ""
+    data = _fallback_extract_report_data(history_text, title)
+    if not data:
+        return ""
+    payload = json.dumps(data, ensure_ascii=False)
+    return (_FALLBACK_DOCX_SCRIPT
+            .replace("__DATA_JSON__", repr(payload)))
 
 
 @dataclass
@@ -996,9 +1618,74 @@ class ArtifactGenerateNode:
             if body.get("timed_out"):
                 last_error = "文件生成超时，请优化代码或拆分生成步骤"
 
+        # Item71：写码模型多轮失败（空响应/截断/上游 500 等）时，按清洗后上文
+        # 确定性生成 docx 并通过同一 ToolExecutor/沙箱/产物契约落地，避免失败死卡片。
+        if not artifacts:
+            fallback_code = build_fallback_artifact_code(
+                instruction, title, history_text)
+            if fallback_code:
+                fallback_round = rounds_used + 1
+                attempt = {"round": fallback_round, "ok": False, "fallback": True}
+                tool_args = {"code": fallback_code, "title": title}
+                if isinstance(timeout_s, (int, float)) and timeout_s > 0:
+                    tool_args["timeout_s"] = timeout_s
+                try:
+                    result = await self.executor.execute(
+                        ARTIFACT_TOOL, tool_args, ctx.run_token, run_id=ctx.run_pk,
+                        enabled=enabled.get(ARTIFACT_TOOL) is not False)
+                except (Cancelled, Revoked):
+                    raise
+                except ApiError as exc:
+                    last_error = _artifact_error_message(exc)
+                    attempt.update({"error": last_error, "stderr": str(exc.code)})
+                    attempts.append(attempt)
+                    ctx.emit("tool.completed", {
+                        "tool_name": ARTIFACT_TOOL, "status": "FAILED",
+                        "error_code": exc.code,
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    last_error = "文件生成执行失败，请稍后重试"
+                    attempt.update({"error": last_error, "stderr": type(exc).__name__})
+                    attempts.append(attempt)
+                    logger.warning("artifact fallback tool crashed",
+                                   exc_info=True)
+                    ctx.emit("tool.completed", {
+                        "tool_name": ARTIFACT_TOOL, "status": "FAILED",
+                        "error_code": "COMMON-0500",
+                    })
+                else:
+                    body = result.get("result") if isinstance(result, dict) else {}
+                    body = body if isinstance(body, dict) else {}
+                    got = body.get("artifacts") if isinstance(body.get("artifacts"), list) else []
+                    ok = bool(body.get("ok")) and bool(got)
+                    attempt.update({
+                        "ok": ok,
+                        "error": "" if ok else str(body.get("message") or "文件生成失败"),
+                        "stderr": str(body.get("stderr") or "")[-4000:],
+                        "exit_code": body.get("exit_code"),
+                        "timed_out": bool(body.get("timed_out")),
+                        "error_reason": body.get("error_reason"),
+                    })
+                    attempts.append(attempt)
+                    ctx.emit("tool.completed", {
+                        "tool_name": ARTIFACT_TOOL, "status": "OK" if ok else "FAILED",
+                        "duration_ms": result.get("duration_ms"),
+                        "summary": result.get("summary"),
+                    })
+                    if ok:
+                        artifacts = [dict(a) for a in got if isinstance(a, dict)]
+                        last_error = ""
+                        success_code = fallback_code
+                        ctx.state["artifact_fallback"] = True
+                    else:
+                        last_error = str(body.get("message") or "文件生成失败")
+                        if body.get("timed_out"):
+                            last_error = "文件生成超时，请优化代码或拆分生成步骤"
+
         sanitized = [
             {k: a.get(k) for k in ("round", "ok", "error", "exit_code",
-                                    "timed_out", "error_reason", "truncated")
+                                    "timed_out", "error_reason", "truncated",
+                                    "fallback")
              if a.get(k) is not None}
             for a in attempts
         ]
@@ -1056,7 +1743,8 @@ class ArtifactGenerateNode:
                        history_text: str = "") -> list[dict[str, str]]:
         system = [
             "你是智能运维助手的文件生成代码编写模块。只输出一个完整闭合的 ```python 代码块，"
-            "不要输出解释、思考过程或其它文字。",
+            "不要输出解释、思考过程、引用角标、JSON/HTML 包装或其它文字；"
+            "不要用 think 标签包裹答案。",
             "运行环境：独立受控 Python 沙箱子进程，当前工作目录是最终交付物输出目录，"
             "临时目录用于中间文件；Windows/Linux 同一份代码需兼容；脚本默认超时 120 秒（最大 300 秒）。",
             "代码必须精简、完整、可直接运行：避免大段重复样式和超长内联数据，能用循环/函数复用；"
@@ -1082,6 +1770,11 @@ class ArtifactGenerateNode:
             "无上文/无图表数据：没有上文时不得编造历史数据、图表或结论；如用户说"
             "“这个报告/这些图表”但上文缺失，生成通用结构并在文档内明确说明未包含上文数据，"
             "或提示用户补充，不要凭空编造具体业务数值。",
+            "知识库引用隔离：上文报告中的 [1][2] 等引用角标、参考资料/来源列表只作文字依据，"
+            "保留在文档正文或文末“参考资料/来源”章节即可；绝对不要把角标写法（如 [1]）"
+            "放进 Python 变量名/函数名/文件名、语法结构或用来拼接代码标识符，"
+            "也不要因为引用角标或来源列表而拒答/跳过生成；所有数值、表格与图表数据必须沿用上文，"
+            "不得因清洗引用而删除或改写核心指标数值。",
             "安全与产物规则（必须遵守）：",
             "- 最终交付文件直接写到当前工作目录（即 AGENT_OUTPUT_DIR）顶层的相对路径"
             "（不要创建子目录）；中间文件（如图表 PNG、临时缓存）只写到临时目录 "
@@ -1154,17 +1847,25 @@ class ArtifactGenerateNode:
                         "上一轮代码执行或产物校验失败（执行失败）。请根据错误信息"
                         "（exit_code/stderr）修正代码并重新输出完整闭合的可执行代码块，"
                         "并确保末尾调用生成函数写出文件。")
+            elif last.get("error") == "代码编写模型暂不可用，请稍后重试":
+                user.append(
+                    "\n上一轮写码模型调用失败/超时（未返回内容）。请重新按原需求只输出一个"
+                    "完整闭合的 ```python 代码块（闭合围栏），不要解释、思考过程、引用角标 [1] "
+                    "或 JSON/HTML 包装；代码末尾调用生成函数并写出所需文件。")
             else:
                 no_code_rounds = sum(1 for a in attempts if not a.get("code"))
                 user.append("\n上一轮回复未包含可执行代码（没有可执行的 Python 代码块）。")
                 if no_code_rounds <= 1:
                     user.append(
-                        "请只输出一个完整的 ```python 代码块，不要输出任何解释、思考、"
-                        "道歉、空白或其它文字；代码必须可直接运行并写出所需文件。")
+                        "请只输出一个完整的 ```python 代码块（闭合围栏），不要输出任何解释、"
+                        "思考过程、引用角标 [1]、JSON/HTML 包装、道歉、空白或其它文字；"
+                        "代码必须可直接运行，并在末尾调用生成函数写出所需文件。")
                 else:
                     user.append(
-                        f"已连续 {no_code_rounds} 轮没有拿到可执行代码。请直接输出最简可运行的 "
-                        "```python 代码块，优先保证语法正确并能生成目标文件，不要任何解释文字。")
+                        f"已连续 {no_code_rounds} 轮没有拿到可执行代码。请直接输出一个最简可运行的 "
+                        "```python 代码块（闭合围栏），只返回 Python 代码本身，"
+                        "不要解释、思考过程、引用角标 [1] 或 JSON/HTML 包装；"
+                        "优先保证语法正确、末尾调用生成函数并写出目标文件。")
         return [
             {"role": "system", "content": "\n".join(system)},
             {"role": "user", "content": "\n".join(user)},

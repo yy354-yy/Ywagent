@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import zipfile
 
 import anyio
 
@@ -11,6 +15,7 @@ from backend.agent.runtime.graph import (
     ArtifactGenerateNode,
     ComposeNode,
     RunContext,
+    build_fallback_artifact_code,
     extract_python_code,
     is_artifact_output_truncated,
     make_node,
@@ -592,3 +597,204 @@ def test_item70_make_node_injects_memory_into_artifact_node():
     node = make_node("artifact_generate", object(), memory=memory)
     assert isinstance(node, ArtifactGenerateNode)
     assert node.memory is memory
+
+
+# ---------------------------------------------------------------------------
+# 7. Item71：知识库报告转 Word 写码失败根因修复（提取加固/引用隔离/确定性 docx 降级）
+# ---------------------------------------------------------------------------
+
+
+def test_item71_extract_code_hardened_variants_and_truncation():
+    assert extract_python_code("~~~python\nx = 1\nprint(x)\n~~~") == "x = 1\nprint(x)"
+    assert extract_python_code("````python\nx = 1\n````") == "x = 1"
+    assert extract_python_code("```python3\nx = 1\n```") == "x = 1"
+    assert extract_python_code(
+        "先分析 [1] 数据，再给代码\n```Python\nimport os\nprint('ok')\n```"
+    ) == "import os\nprint('ok')"
+    assert extract_python_code(
+        "这里只分析，不输出\n```python\nx = 1\n```"
+    ) == "x = 1"
+    html = (
+        '<pre><code class="language-python">'
+        'import os\nprint(&quot;ok&quot;)</code></pre>'
+    )
+    assert extract_python_code(html) == 'import os\nprint("ok")'
+    assert extract_python_code(
+        json.dumps({"code": "```python\nimport os\nx = 1\n```"}, ensure_ascii=False)
+    ) == "import os\nx = 1"
+    assert extract_python_code(
+        json.dumps({"python": "x = 2\nprint(x)"}, ensure_ascii=False)
+    ) == "x = 2\nprint(x)"
+    # think 块被剥离，不干扰后续围栏提取
+    think_raw = (
+        "先用 " + chr(60) + "think" + chr(62) + " 分析 [1] 和表格，"
+        "外面可能提到 ```json\n{}\n```"
+        + chr(60) + "/think" + chr(62) + "\n```python\nprint(3)\n```"
+    )
+    assert extract_python_code(think_raw) == "print(3)"
+    # 围栏变体截断检测
+    assert is_artifact_output_truncated("~~~python\nprint(1)") is True
+    assert is_artifact_output_truncated("~~~python\nprint(1)\n~~~") is False
+    assert is_artifact_output_truncated("````python\nprint(1)\n````") is False
+    assert is_artifact_output_truncated("```python\nprint(1)\n```") is False
+
+
+def test_item71_prompts_citation_isolation_and_no_code_correction(monkeypatch):
+    monkeypatch.setenv("OPS_AGENT_CODE_MAX_ROUNDS", "2")
+    report = (
+        "# 2024年文章发布数量统计与趋势分析\n\n"
+        "2024 年共发布 1,286 篇[1][2]。\n\n"
+        "| 月份 | 发布数量 |\n|---|---|\n| 1月 | 86 |\n| 2月 | 72 |\n\n"
+        "```echarts\n"
+        '{"title":"发布趋势","type":"line","labels":["1月","2月"],'
+        '"series":[{"name":"发布数量","data":[86,72]}]}\n'
+        "```\n\n### 参考来源\n[1] 年度运营总结\n[2] 发文统计表\n")
+    memory = _Memory([
+        {"role": "user", "content": "给我把分析报告生成word给我"},
+        {"role": "assistant", "content": {"text": report}},
+    ])
+    gateway = _CodeGateway(["没有代码", "还是说明文字"])
+    _bind_model(monkeypatch, gateway)
+    executor = _Executor([_ok_result("art-fb-1")])
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(40, "r", "s", "AUTO", "ARTIFACT",
+                     "给个报告", run_token="tok")
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    ctx.state["decision"] = {"params": {
+        "instruction": "给我把分析报告生成word给我",
+        "title": "2024年文章发布数量统计与趋势分析"}}
+    anyio.run(ArtifactGenerateNode(executor=executor, memory=memory).execute, ctx)
+
+    system_prompt = gateway.calls[0][0]["content"]
+    assert "引用角标" in system_prompt and "参考资料/来源" in system_prompt
+    assert "变量名/函数名/文件名" in system_prompt
+    retry_prompt = gateway.calls[1][1]["content"]
+    assert "上一轮回复未包含可执行代码" in retry_prompt
+    assert "闭合围栏" in retry_prompt and "JSON/HTML" in retry_prompt
+    assert "引用角标 [1]" in retry_prompt
+    # 2 轮写码均失败 -> 使用同一 ToolExecutor 执行确定性 docx 脚本
+    assert len(gateway.calls) == 2
+    assert len(executor.calls) == 1
+    fallback_code = executor.calls[0]["args"]["code"]
+    compile(fallback_code, "<fallback>", "exec")
+    assert "add_picture" in fallback_code and "参考资料" in fallback_code
+    assert "2024年文章发布数量统计与趋势分析" in fallback_code
+    assert "[1] 年度运营总结" in fallback_code
+    assert ctx.state["artifact_fallback"] is True
+    assert ctx.state["artifact_result"]["ok"] is True
+    assert ctx.state["artifacts"][0]["artifact_id"] == "art-fb-1"
+    assert ctx.state["artifact_attempts"][-1]["fallback"] is True
+    names = [event for event, _ in events]
+    assert names.count("files.ready") == 1
+    assert "file.failed" not in names
+
+
+def test_item71_deterministic_fallback_events_and_compose_no_dead_text(monkeypatch):
+    monkeypatch.setenv("OPS_AGENT_CODE_MAX_ROUNDS", "1")
+    report = (
+        "# 模拟数据分析报告\n\n"
+        "2024 年共发布 1,286 篇[1][2]，结论稳定。\n\n"
+        "| 月份 | 发布数量 |\n|---|---|\n| 1月 | 86 |\n| 2月 | 72 |\n\n"
+        "### 参考来源\n[1] 年度运营总结\n[2] 发文统计表\n")
+    memory = _Memory([
+        {"role": "user", "content": "把这个报告给我生成word"},
+        {"role": "assistant", "content": {"text": report}},
+    ])
+    _bind_model(monkeypatch, _CodeGateway(["纯文字无代码"]))
+    executor = _Executor([_ok_result("art-fb-2")])
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(41, "r", "s", "AUTO", "ARTIFACT",
+                     "把这个报告给我生成word", run_token="tok")
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    ctx.state["decision"] = {"params": {
+        "instruction": "把这个报告给我生成word", "title": "模拟数据分析报告"}}
+    anyio.run(ArtifactGenerateNode(executor=executor, memory=memory).execute, ctx)
+    names = [event for event, _ in events]
+    assert names.count("files.ready") == 1
+    assert "file.failed" not in names
+    assert "tool.completed" in names
+    assert ctx.state["artifacts"] and ctx.state["artifact_fallback"] is True
+
+    text_gateway = _TextGateway([
+        "已按上文分析报告内容生成 Word，文件中包含上文已有的表格、图表与参考资料。"])
+    _bind_model(monkeypatch, text_gateway)
+    anyio.run(ComposeNode().execute, ctx)
+    compose_system = text_gateway.calls[0][0]["content"]
+    assert "确定性生成" in compose_system
+    assert "未编造数据" in compose_system
+    text = ctx.state["text"]
+    for dead in ("文件生成失败", "生成失败", "模型未返回可执行代码"):
+        assert dead not in text
+    assert "已按上文分析报告内容生成" in text
+
+
+def test_item71_upstream_model_error_retry_prompt(monkeypatch):
+    class _FlakyGateway:
+        def __init__(self):
+            self.calls: list[list[dict]] = []
+
+        async def chat_stream(self, messages, *, route_key=None, max_tokens=None):
+            self.calls.append(messages)
+            if len(self.calls) == 1:
+                raise RuntimeError("upstream HTTP 500 JDBC timeout")
+            yield "```python\nprint('ok')\n```"
+
+    gateway = _FlakyGateway()
+    _bind_model(monkeypatch, gateway)
+    executor = _Executor([_ok_result("art-retry-ok")])
+    ctx = RunContext(42, "r", "s", "AUTO", "ARTIFACT",
+                     "生成报告 docx", run_token="tok")
+    ctx.emit = lambda event, payload, restricted=True: None
+    ctx.state["decision"] = {"params": {
+        "instruction": "生成报告 docx", "title": "报告"}}
+    anyio.run(ArtifactGenerateNode(executor=executor).execute, ctx)
+    assert len(gateway.calls) == 2
+    retry_prompt = gateway.calls[1][1]["content"]
+    assert "写码模型调用失败/超时" in retry_prompt
+    assert "闭合围栏" in retry_prompt
+    assert ctx.state["artifact_result"]["ok"] is True
+    assert ctx.state["artifact_result"]["rounds"] == 2
+
+
+def test_item71_deterministic_fallback_docx_has_charts_tables_and_sources(tmp_path):
+    report = (
+        "# 2024年文章发布数量统计与趋势分析\n\n"
+        "2024 年共发布文章 1,286 篇[1]，整体增长[2]。\n\n"
+        "| 月份 | 发布数量 | 技术类 |\n|---|---|---|\n"
+        "| 1月 | 86 | 35 |\n| 2月 | 72 | 30 |\n| 3月 | 98 | 41 |\n\n"
+        "```echarts\n"
+        '{"title":"2024年文章发布数量趋势","type":"line",'
+        '"labels":["1月","2月","3月"],"series":[{"name":"发布数量","data":[86,72,98]}]}\n'
+        "```\n\n"
+        "```echarts\n"
+        '{"title":"文章类型分布","type":"pie","labels":["技术类","产品类"],'
+        '"series":[{"name":"占比","data":[42.3,23.1]}]}\n'
+        "```\n\n"
+        "### 参考来源\n"
+        "[1] 2024年度平台内容运营总结（内部知识库）\n"
+        "[2] 2024年各频道发文统计表（内部知识库）\n")
+    history = "用户：根据知识库分析文章发布趋势\n\n助手：" + report
+    code = build_fallback_artifact_code(
+        "给我把分析报告生成word给我", "2024年文章发布数量统计与趋势分析", history)
+    assert code and "add_picture" in code
+    script = tmp_path / "fallback.py"
+    script.write_text(code, encoding="utf-8")
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    env = dict(os.environ)
+    env["AGENT_OUTPUT_DIR"] = str(outdir)
+    env["MPLBACKEND"] = "Agg"
+    proc = subprocess.run([sys.executable, str(script)], cwd=str(tmp_path), env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    docx_files = list(outdir.glob("*.docx"))
+    assert len(docx_files) == 1
+    with zipfile.ZipFile(docx_files[0]) as zf:
+        media = [n for n in zf.namelist() if n.startswith("word/media/")]
+        xml = zf.read("word/document.xml").decode("utf-8")
+    assert len(media) >= 2
+    assert xml.count("<w:drawing") >= 2
+    assert "<w:tbl" in xml
+    for needle in ("2024年文章发布数量统计与趋势分析", "参考资料",
+                   "[1] 2024年度平台内容运营总结", "1,286", "技术类"):
+        assert needle in xml
