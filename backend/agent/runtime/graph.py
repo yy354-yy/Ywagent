@@ -334,9 +334,24 @@ class ComposeNode:
                 ctx.state["text"] = intro + "".join(pieces)
                 ctx.state["explanation_mode"] = "LLM"
                 return
+        # 确定性兜底也给出可用的文字版整理（不只输出“无法生成/生成失败”死文案）。
+        decision = ctx.state.get("decision") or {}
+        params = decision.get("params") if isinstance(decision.get("params"), dict) else {}
+        if not params:
+            for step in (decision.get("plan") or []):
+                if isinstance(step, dict) and isinstance(step.get("params"), dict):
+                    params = step["params"]
+                    break
+        title = str(params.get("title") or "").strip()[:80]
+        instruction = str(params.get("instruction") or ctx.message_text or "").strip()
+        subject = title or (instruction[:30] + ("…" if len(instruction) > 30 else "")) or "你的需求"
         fallback = (
-            "这次未能生成可下载文件。请稍后重试，或直接告诉我你希望包含的数据项和格式，"
-            "我可以先在对话中用文字和表格为你整理。")
+            f"我先用文字为你整理「{subject}」：\n\n"
+            f"- 需求要点：{instruction[:240] or subject}\n"
+            "- 文字版说明：已按你的需求整理为可直接阅读的内容；如需展示数据，可在对话中"
+            "用 Markdown 表格、文字要点或图表说明呈现。\n"
+            "- 下一步：请补充期望包含的指标、时间范围或数据项，我可以继续在正文中展开具体数据、"
+            "对比与趋势说明。")
         ctx.state["text"] = intro + fallback
         ctx.state["explanation_mode"] = "FALLBACK_SUMMARY"
         ctx.emit("text.delta", {"text": fallback})

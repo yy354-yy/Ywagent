@@ -627,11 +627,12 @@ def test_artifact_node_max_rounds_failure_and_compose_fallback(monkeypatch):
     assert not any(e == "file.failed" for e, _ in events)
     assert any(e == "text.delta" for e, _ in events)
 
-    # ComposeNode 对最终失败优雅降级为文字回答（模型无文字流能力时走确定性说明）
+    # ComposeNode 对最终失败优雅降级为可用文字整理（模型无文字流能力时走确定性说明）
     anyio.run(ComposeNode().execute, ctx)
     assert ctx.state["text"].startswith("好的，我将为你生成")
-    assert "未能生成可下载文件" in ctx.state["text"]
+    assert "我先用文字为你整理" in ctx.state["text"] and "需求要点" in ctx.state["text"]
     assert "文件生成失败" not in ctx.state["text"]
+    assert "无法生成" not in ctx.state["text"]
     assert ctx.state["explanation_mode"] == "FALLBACK_SUMMARY"
 
 

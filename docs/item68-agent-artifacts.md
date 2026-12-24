@@ -23,6 +23,7 @@
 6. 成功后 `files.ready` 事件（每个文件 `status=READY`）在引导 `text.delta` 之后发出，`ctx.state["artifacts"]`、最终消息正文（引导文字+模型说明+固定 Markdown 下载链接，文字先于卡片）与顶层 `artifacts`；
    最终失败**不发 `file.failed`/失败卡片**；`ComposeNode` 优先用模型输出可用文字回答（模型不可用时输出安全中文降级说明），
    `artifact_result={ok:false,rounds,error}` 仅用于诊断，不向用户展示“文件生成失败”死文案/内部错误；
+   模型文字也不可用时确定性兜底输出包含“需求要点/文字版说明/下一步”的可用文字整理（不输出“无法生成/生成失败”死文案）；
 7. 最终消息落库后调用 `ArtifactContract.bind_message(run_id, message_public_id)` 回填 `message_id/conversation_id`；
    工具成功时 `ToolExecutor` 调用 `link_invocation(run_id, invocation_id)` 回填 `tool_invocation_id`。
 

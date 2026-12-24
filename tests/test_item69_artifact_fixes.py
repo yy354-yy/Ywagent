@@ -253,3 +253,28 @@ def test_artifact_no_code_retries_distinct_prompts_and_text_fallback(monkeypatch
     assert "模型未返回可执行代码" not in text
     assert ctx.state["artifacts"] == []
     assert ctx.state["explanation_mode"] == "LLM"
+
+
+def test_artifact_failure_deterministic_fallback_is_useful_text(monkeypatch):
+    """模型文字降级也不可用时：确定性兜底给出可用文字整理，不是“生成失败”死文案。"""
+    monkeypatch.setenv("OPS_AGENT_CODE_MAX_ROUNDS", "1")
+    _bind_model(monkeypatch, _CodeGateway(["没有代码块"]))  # 无 chat_stream_parts 能力
+    executor = _Executor([_fail_result()])
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(23, "r", "s", "AUTO", "ARTIFACT",
+                     "生成巡检指标表", run_token="tok")
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    ctx.state["decision"] = {"params": {
+        "instruction": "生成巡检指标表，包含 CPU、内存、磁盘使用率", "title": "巡检指标表"}}
+    anyio.run(ArtifactGenerateNode(executor=executor).execute, ctx)
+    assert not any(e == "file.failed" for e, _ in events)
+    anyio.run(ComposeNode().execute, ctx)
+    text = ctx.state["text"]
+    assert text.startswith(ctx.state["artifact_intro"])
+    assert "我先用文字为你整理「巡检指标表」" in text
+    assert "CPU、内存、磁盘使用率" in text
+    assert "需求要点" in text and "Markdown 表格" in text
+    for dead in ("文件生成失败", "生成失败", "无法生成文件"):
+        assert dead not in text
+    assert ctx.state["explanation_mode"] == "FALLBACK_SUMMARY"
+    assert ctx.state["artifacts"] == []
