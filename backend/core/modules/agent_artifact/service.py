@@ -27,7 +27,7 @@ from backend.core.infrastructure.agent_artifact import (
     get_default_runner,
 )
 from backend.core.infrastructure.agent_artifact.sanitize import sanitize_text
-from backend.core.infrastructure.minio import ArtifactStore
+from backend.core.infrastructure.minio import ORIGINALS_BUCKET, ArtifactStore
 from backend.shared.common.artifact_naming import (
     clean_artifact_title,
     ensure_unique_filename,
@@ -52,6 +52,7 @@ DEFAULT_STDERR_CHARS = 1500
 DEFAULT_RETENTION_DAYS = 90
 DEFAULT_PURGE_BATCH = 200
 MAX_PURGE_BATCH = 1000
+ARTIFACT_OBJECT_PREFIX = "agent-artifacts/"
 
 
 def artifact_bucket() -> str:
@@ -486,6 +487,10 @@ class AgentArtifactService:
         size = artifact_purge_batch() if batch_size is None else int(batch_size)
         size = max(1, min(size, MAX_PURGE_BATCH))
         cutoff = utcnow() - timedelta(days=days)
+        purge_bucket = self._bucket or artifact_bucket()
+        if purge_bucket == ORIGINALS_BUCKET:
+            raise RuntimeError(
+                "artifact purge refused: originals bucket is reserved for knowledge source files")
         last_id = 0
         scanned = 0
         deleted = 0
@@ -496,8 +501,11 @@ class AgentArtifactService:
                     "SELECT artifact_id, public_id, bucket, object_key "
                     "FROM public.agent_artifact "
                     "WHERE created_at < :cutoff AND artifact_id > :last_id "
+                    "AND bucket = :bucket AND object_key LIKE :object_prefix "
                     "ORDER BY artifact_id LIMIT :limit"
-                ), {"cutoff": cutoff, "last_id": last_id, "limit": size}).mappings().all()
+                ), {"cutoff": cutoff, "last_id": last_id, "limit": size,
+                    "bucket": purge_bucket,
+                    "object_prefix": ARTIFACT_OBJECT_PREFIX + "%"}).mappings().all()
             if not rows:
                 break
             for row in rows:
@@ -505,7 +513,7 @@ class AgentArtifactService:
                 artifact_id = int(row["artifact_id"])
                 last_id = artifact_id
                 try:
-                    store = self._store_for_bucket(row.get("bucket"))
+                    store = self._store_for_bucket(purge_bucket)
                     remover = getattr(store, "remove_object_strict", None)
                     if callable(remover):
                         remover(str(row["object_key"]))
