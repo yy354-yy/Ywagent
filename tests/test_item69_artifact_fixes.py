@@ -502,7 +502,8 @@ def test_item70_two_round_history_injected_and_chart_embedding_prompt(monkeypatc
         assert text in user_prompt
     assert "本会话上文" in user_prompt
     for rule in ("matplotlib", "PNG", "add_picture", "不能只写文字",
-                 "不能声称", "再出一版"):
+                 "不能声称", "再出一版", "即使上文只有文字/Markdown 表格",
+                 "至少 2-3 张", "不得编造上文未出现的数据点"):
         assert rule in system_prompt
     assert "模拟数据分析报告" in ctx.state["artifact_context"]
     assert "add_picture" in ctx.state["artifact_embed_hint"]
