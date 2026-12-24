@@ -659,6 +659,15 @@ def extract_python_code(text: str) -> str:
     return _extract_bare_code(raw)
 
 
+def is_artifact_output_truncated(text: str) -> bool:
+    """写码原始输出是否被截断（Item69：缺少闭合 ``` 围栏 => 截断，不得送沙箱）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    # 围栏标记必须成对出现；奇数个说明打开了代码块但没有闭合（输出截断）。
+    return raw.count("```") % 2 == 1
+
+
 def _artifact_markdown_links(artifacts: list[dict[str, Any]]) -> str:
     """最终回复固定追加的产物下载链接（确保卡片/链接不依赖模型是否提及）。"""
     if not artifacts:
@@ -739,7 +748,7 @@ class ArtifactGenerateNode:
             rounds_used = round_no
             attempt: dict[str, Any] = {"round": round_no, "ok": False}
             try:
-                code = await self._write_code(
+                code, truncated = await self._write_code(
                     ctx, gateway, route_key, instruction, title, attempts, round_no)
             except (Cancelled, Revoked):
                 raise
@@ -749,6 +758,18 @@ class ArtifactGenerateNode:
                 attempts.append(attempt)
                 logger.warning("artifact code model failed round=%s", round_no,
                                exc_info=True)
+                continue
+            if truncated:
+                # Item69：截断的代码不送沙箱；下一轮用精简/完整闭合提示修正。
+                last_error = "模型输出被截断，未能得到完整代码"
+                update: dict[str, Any] = {
+                    "error": last_error, "stderr": "output_truncated", "truncated": True}
+                if code:
+                    update["code"] = code
+                attempt.update(update)
+                attempts.append(attempt)
+                logger.info("artifact code output truncated round=%s chars=%s",
+                            round_no, len(code))
                 continue
             if not code:
                 # Item69：区分空回复/无代码/连续失败，避免每轮都同一句提示。
@@ -821,7 +842,8 @@ class ArtifactGenerateNode:
 
         sanitized = [
             {k: a.get(k) for k in ("round", "ok", "error", "exit_code",
-                                    "timed_out", "error_reason") if a.get(k) is not None}
+                                    "timed_out", "error_reason", "truncated")
+             if a.get(k) is not None}
             for a in attempts
         ]
         if artifacts:
@@ -847,12 +869,15 @@ class ArtifactGenerateNode:
     async def _write_code(
         self, ctx: RunContext, gateway: Any, route_key: str | None,
         instruction: str, title: str, attempts: list[dict[str, Any]], round_no: int,
-    ) -> str:
+    ) -> tuple[str, bool]:
+        from .decision import artifact_code_max_tokens
+
         messages = self._code_messages(instruction, title, attempts)
         pieces: list[str] = []
+        max_tokens = artifact_code_max_tokens()
         try:
             stream = gateway.chat_stream(
-                messages, route_key=route_key, max_tokens=4096)
+                messages, route_key=route_key, max_tokens=max_tokens)
             async for delta in stream:
                 if await ctx.check_cancel():
                     raise Cancelled()
@@ -864,19 +889,23 @@ class ArtifactGenerateNode:
                 if await ctx.check_cancel():
                     raise Cancelled()
                 pieces.append(str(delta))
-        return extract_python_code("".join(pieces))
+        raw = "".join(pieces)
+        return extract_python_code(raw), is_artifact_output_truncated(raw)
 
     @staticmethod
     def _code_messages(instruction: str, title: str,
                        attempts: list[dict[str, Any]]) -> list[dict[str, str]]:
         system = [
-            "你是智能运维助手的文件生成代码编写模块。只输出一个 ```python 代码块，"
+            "你是智能运维助手的文件生成代码编写模块。只输出一个完整闭合的 ```python 代码块，"
             "不要输出解释、思考过程或其它文字。",
             "运行环境：独立受控 Python 沙箱子进程，当前工作目录就是唯一输出目录，"
             "Windows/Linux 同一份代码需兼容；脚本默认超时 120 秒（最大 300 秒）。",
+            "代码必须精简、完整、可直接运行：避免大段重复样式和超长内联数据，能用循环/函数复用；"
+            "必须完整闭合 ```python 围栏，并在代码末尾调用生成入口函数真正写出最终文件"
+            "（不要只定义函数不调用）；如果内容较多，优先保证代码完整和末尾调用，再精简细节。",
             "安全与产物规则（必须遵守）：",
-            "- 只能把最终文件写到当前工作目录（即 AGENT_OUTPUT_DIR）下的相对路径；"
-            "禁止绝对路径、.. 穿越、写系统目录、符号链接、访问网络、读取密钥、"
+            "- 只能把最终文件直接写到当前工作目录（即 AGENT_OUTPUT_DIR）顶层的相对路径"
+            "（不要创建子目录）；禁止绝对路径、.. 穿越、写系统目录、符号链接、访问网络、读取密钥、"
             "执行 shell 或启动子进程。",
             "- 输出目录可用 os.environ.get('AGENT_OUTPUT_DIR')；输入数据在 "
             "os.environ.get('AGENT_INPUT_DIR')/data.json（本轮为空对象 {}）；"
@@ -895,7 +924,16 @@ class ArtifactGenerateNode:
                 f"文件标题/建议名称：{title or '按需求命名'}"]
         if attempts:
             last = attempts[-1]
-            if last.get("code"):
+            if last.get("truncated"):
+                if last.get("code"):
+                    user.append("\n上一轮生成的代码（输出被截断，未执行）：\n```python\n"
+                                + str(last.get("code") or "")[-4000:] + "\n```")
+                user.append(
+                    "\n上一轮输出被截断（缺少闭合 ``` 围栏），未送沙箱执行。"
+                    "请精简代码、只保留必要内容（避免大段重复样式与超长内联数据，"
+                    "能用循环/函数复用），重新输出完整闭合的 ```python 代码块，"
+                    "并确保代码末尾调用生成函数写出最终文件；不要输出解释文字。")
+            elif last.get("code"):
                 user.append("\n上一轮生成的代码：\n```python\n"
                             + str(last.get("code") or "")[-6000:] + "\n```")
                 details = {
@@ -906,7 +944,18 @@ class ArtifactGenerateNode:
                 }
                 user.append("上一轮执行结果（stderr 尾部）：\n"
                             + json.dumps(details, ensure_ascii=False))
-                user.append("请根据错误信息修正代码并重新输出完整可执行代码块。")
+                if (last.get("error_reason") == "no_artifacts"
+                        or "未生成可交付文件" in str(last.get("error") or "")):
+                    user.append(
+                        "上一轮脚本已执行但没有产出可交付文件（未产出）。请检查文件写入："
+                        "必须直接写到当前工作目录顶层相对路径（不要创建子目录/绝对路径），"
+                        "使用白名单扩展名，并确保代码末尾调用生成函数写出至少一个最终文件；"
+                        "重新输出完整闭合的 ```python 代码块。")
+                else:
+                    user.append(
+                        "上一轮代码执行或产物校验失败（执行失败）。请根据错误信息"
+                        "（exit_code/stderr）修正代码并重新输出完整闭合的可执行代码块，"
+                        "并确保末尾调用生成函数写出文件。")
             else:
                 no_code_rounds = sum(1 for a in attempts if not a.get("code"))
                 user.append("\n上一轮回复未包含可执行代码（没有可执行的 Python 代码块）。")

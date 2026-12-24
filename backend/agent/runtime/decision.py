@@ -50,6 +50,9 @@ ACTIONS: tuple[str, ...] = (
 ARTIFACT_TOOL = "artifact.python_generate"
 ARTIFACT_MAX_ROUNDS_DEFAULT = 3
 ARTIFACT_MAX_ROUNDS_HARD = 5
+ARTIFACT_CODE_MAX_TOKENS_DEFAULT = 8192
+ARTIFACT_CODE_MAX_TOKENS_MIN = 1024
+ARTIFACT_CODE_MAX_TOKENS_HARD = 32768
 
 # Item69：明确文件载体识别（仅作误触发安全守卫，不代替模型语义路由）：
 # 只有用户明确要求可下载文件载体/导出下载时才允许 artifact；普通问答、分析报告、
@@ -97,6 +100,23 @@ def artifact_max_rounds() -> int:
     except (TypeError, ValueError):
         return ARTIFACT_MAX_ROUNDS_DEFAULT
     return max(1, min(value, ARTIFACT_MAX_ROUNDS_HARD))
+
+
+def artifact_code_max_tokens() -> int:
+    """写码模型输出上限（OPS_AGENT_CODE_MAX_TOKENS，默认 8192，钳制 1024~32768）。
+
+    Item69 根因：默认 4096 会把较长报告代码截断（未闭合围栏）。默认提高到 8192，
+    允许按当前模型/部署能力通过环境变量调整，同时写码提示要求精简代码。
+    """
+    raw = os.environ.get("OPS_AGENT_CODE_MAX_TOKENS")
+    if not raw:
+        return ARTIFACT_CODE_MAX_TOKENS_DEFAULT
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return ARTIFACT_CODE_MAX_TOKENS_DEFAULT
+    return max(ARTIFACT_CODE_MAX_TOKENS_MIN,
+               min(value, ARTIFACT_CODE_MAX_TOKENS_HARD))
 
 # 各工具必填参数提示（决策/续步提示词向模型说明；executor input_schema.required 的镜像）
 TOOL_PARAM_HINTS: dict[str, str] = {

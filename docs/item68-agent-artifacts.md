@@ -14,8 +14,11 @@
    `is_explicit_artifact_request`，模型误判时也会降级为 `GENERATION`），不进入文件生成；
 2. `capability_for_decision` 路由到能力 `ARTIFACT`，图节点 `ArtifactGenerateNode` 负责写码循环；
 3. 节点写码前先发 `text.delta` 引导文字（写入 `ctx.state["artifact_intro"]`，并作为最终正文/历史正文前缀），
-   再调用代码编写模型（`max_tokens=4096`，可经路由 `ARTIFACT`/`CHAT` 选择模型）输出 Python；
-   `extract_python_code` 支持 ```python/任意围栏、未闭合围栏、裸代码（赋值/调用/流程语句/import 等）与带解释文字的代码提取；
+   再调用代码编写模型（输出上限 `OPS_AGENT_CODE_MAX_TOKENS`，默认 8192、钳制 1024–32768；可经路由 `ARTIFACT`/`CHAT` 选择模型）输出 Python；
+   `extract_python_code` 支持 ```python/任意围栏、裸代码（赋值/调用/流程语句/import 等）与带解释文字的代码提取；
+   写码提示要求代码精简（循环/函数复用、避免大段重复样式与超长内联数据）、完整闭合 ```python 围栏并在末尾调用生成入口函数；
+   若原始输出缺少闭合 ``` 围栏（`is_artifact_output_truncated`）视为截断：**截断代码不送沙箱**，记入 attempts（`truncated=true`）并进入下一轮，
+   下一轮明确提示“上一轮输出被截断，请精简代码、确保完整闭合 ```python 围栏并调用生成函数”，与执行失败/未产出/无代码提示区分；
 4. 代码经 `ToolExecutor` 调用 `artifact.python_generate`，由 `ArtifactContract` → `AgentArtifactService` 执行、收集产物、写 MinIO/DB；
 5. 失败（非 0 退出/超时/无白名单产物/收集校验失败）将 `exit_code`、`timed_out`、`error`、`stderr` 尾部回传写码模型要求修正代码重试；
    无代码/空回复按轮次给出不同修正提示（只输出代码块/禁止解释/连续无代码的最简脚本提示），不重复同一句；
@@ -65,6 +68,7 @@
 | `OPS_AGENT_PY_MAX_CONCURRENCY` | `1` | 沙箱并发上限（最大 2） |
 | `OPS_AGENT_PY_WORKSPACE_ROOT` | 系统临时目录/`yw-agent-artifacts` | 任务临时目录根 |
 | `OPS_AGENT_CODE_MAX_ROUNDS` | `3` | 写码-执行-修正最大轮次（1–5） |
+| `OPS_AGENT_CODE_MAX_TOKENS` | `8192` | 写码模型单次输出上限（硬顶 32768；按当前模型输出上限调整） |
 
 ## 3. API（权限 `agent:chat`，仅当前用户本人产物可读；未命中统一 404 `COMMON-0404`）
 
