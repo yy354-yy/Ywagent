@@ -229,6 +229,11 @@ class ComposeNode:
     memory: Any = None  # MemoryManager（可注入；None = 无历史，单轮兜底）
 
     async def execute(self, ctx: RunContext) -> None:
+        from .decision import is_explicit_artifact_request
+
+        # Item71：明确文件请求若落到普通生成（如工具未启用），也必须缓冲后校验，
+        # 禁止把“没有导出 Word 能力”等否认平台能力的话术流式输出给用户。
+        explicit_file_request = is_explicit_artifact_request(ctx.message_text)
         # 文件生成最终失败（Item69）：不再发失败卡片，优雅降级为可用文字回答。
         artifact_result = ctx.state.get("artifact_result") or {}
         if artifact_result and not artifact_result.get("ok") and not (ctx.state.get("artifacts")):
@@ -250,6 +255,9 @@ class ComposeNode:
         intro = str(ctx.state.get("artifact_intro") or "")
         # RCA 解释整段缓冲，先校验再发 text.delta（02 §1.3/§1.7，不逐字流式）。
         buffered = ctx.resolved_capability in {"RCA", "PLAN_RCA"}
+        # Item71：明确文件请求的普通生成路径也整段缓冲，输出前做能力话术校验。
+        buffer_explicit = explicit_file_request and not buffered
+        stream_live = not buffered and not buffer_explicit
         pieces: list[str] = []
         reasoning_open = False
         try:
@@ -263,7 +271,7 @@ class ComposeNode:
                         ctx.emit("reasoning.delta", {"text": delta})
                     continue
                 pieces.append(delta)
-                if not buffered:
+                if stream_live:
                     if reasoning_open:
                         reasoning_open = False
                         ctx.emit("reasoning.done", {})
@@ -286,11 +294,19 @@ class ComposeNode:
                 raise
             ctx.state["model_unavailable"] = True
         text = "".join(pieces)
+        if _contains_no_export_claim(text):
+            logger.warning("compose output denied artifact capability; replaced with safe fallback")
+            text = _safe_compose_export_fallback(ctx)
         suffix = _artifact_markdown_links(ctx.state.get("artifacts") or [])
         # Item69：历史正文以引导文字开头，随后才是产物卡片（顶层 artifacts）。
         ctx.state["text"] = intro + text + suffix
         ctx.state["explanation_mode"] = "LLM"
-        if suffix and not buffered:
+        if buffer_explicit:
+            # 明确文件请求被缓冲：一次性发送校验后的正文与下载链接，避免流式泄露禁用语。
+            ctx.emit("text.delta", {"text": text})
+            if suffix:
+                ctx.emit("text.delta", {"text": suffix})
+        elif suffix and not buffered:
             ctx.emit("text.delta", {"text": suffix})
 
     async def _artifact_text_fallback(self, ctx: RunContext) -> None:
@@ -309,7 +325,9 @@ class ComposeNode:
             system = (
                 "你是智能运维综合助手。本轮未能生成可下载文件，请直接用自然语言完整、有用地"
                 "回答用户需求：如果用户要数据、图表或报告，用 Markdown 表格、文字化要点或"
-                "图表说明给出；不要声称文件已生成或提供下载链接；不要提及工具名、错误码、"
+                "图表说明给出；平台具备按需求生成 Word/PPT/Excel/CSV/PDF 等文件的能力，"
+                "不得声称平台不具备生成/导出 Word 等文件的能力或无法交付文件；"
+                "不要声称文件已生成或提供下载链接；不要提及工具名、错误码、"
                 "沙箱或内部失败细节；保持简洁友好，可用 Markdown。")
             messages = [
                 {"role": "system", "content": system},
@@ -327,15 +345,19 @@ class ComposeNode:
                     if kind == "reasoning":
                         continue
                     pieces.append(delta)
-                    ctx.emit("text.delta", {"text": delta})
             except (Cancelled, Revoked):
                 raise
             except Exception:  # noqa: BLE001 —— 文字降级失败再退确定性说明
                 logger.warning("artifact text fallback model failed", exc_info=True)
                 pieces = []
-            if pieces:
-                ctx.state["text"] = intro + "".join(pieces)
+            text = "".join(pieces)
+            if _contains_no_export_claim(text):
+                logger.warning("artifact text fallback denied capability; using deterministic fallback")
+                pieces = []
+            elif pieces:
+                ctx.state["text"] = intro + text
                 ctx.state["explanation_mode"] = "LLM"
+                ctx.emit("text.delta", {"text": text})
                 return
         # 确定性兜底也给出可用的文字版整理（不只输出“无法生成/生成失败”死文案）。
         decision = ctx.state.get("decision") or {}
@@ -354,7 +376,8 @@ class ComposeNode:
             "- 文字版说明：已按你的需求整理为可直接阅读的内容；如需展示数据，可在对话中"
             "用 Markdown 表格、文字要点或图表说明呈现。\n"
             "- 下一步：请补充期望包含的指标、时间范围或数据项，我可以继续在正文中展开具体数据、"
-            "对比与趋势说明。")
+            "对比与趋势说明；如需生成可下载的 Word/Excel 等文件，请确认文件类型、版式与"
+            "内容范围，我会按上文已有内容继续生成并内嵌图表/来源。")
         ctx.state["text"] = intro + fallback
         ctx.state["explanation_mode"] = "FALLBACK_SUMMARY"
         ctx.emit("text.delta", {"text": fallback})
@@ -452,6 +475,13 @@ class ComposeNode:
                 no_leak,
                 isolation,
             ])
+        # Item71：禁止否认平台文件生成/导出能力；未实际生成文件时诚实给出可行动下一步。
+        system_parts.append(
+            "文件导出能力口径：平台支持按用户明确要求生成并下载 Word/PPT/Excel/CSV/PDF 等"
+            "文件。不得否认平台的文件生成/导出能力，不得声称没有导出或生成 Word/Excel/PDF "
+            "文件的能力、无法直接交付 .docx；若本轮未实际生成文件，不得声称已生成或提供"
+            "虚假下载链接，应诚实说明正文已整理的内容，并给出可行动的下一步（确认文件类型/"
+            "内容范围，或基于上文已有报告内容继续生成文件并内嵌图表与来源）。")
         if ctx.state.get("fact_card"):
             system_parts.append(
                 '<untrusted source="tool:evidence">'
@@ -795,6 +825,41 @@ def _artifact_intro_text(title: str) -> str:
     """Item69：文件生成前先流式输出的引导文字（也写入最终正文前缀与历史）。"""
     subject = title.strip() if title else "所需文件"
     return f"好的，我将为你生成「{subject}」，正在准备内容并执行生成，请稍候。\n\n"
+
+
+# Item71：禁止最终回复否认平台的文件生成/导出能力（即使异常走到普通生成/文字降级）。
+_NO_EXPORT_CLAIM_RE = re.compile(
+    r"(?:没有|不具备|不支持|无法|不能).{0,16}"
+    r"(?:导出|生成|输出|提供|交付).{0,16}"
+    r"(?:word|docx?|文件|文档).{0,12}(?:能力|功能)?"
+    r"|(?:这里|当前|平台|我).{0,12}(?:没有|不具备|不支持|无法|不能).{0,16}"
+    r"(?:导出|生成|输出|提供|交付).{0,16}(?:word|docx?|文件|文档)"
+    r"|(?:没有|不具备|不支持|无法|不能).{0,12}(?:word|docx?|文件|文档)"
+    r".{0,8}(?:导出|生成|输出|提供|交付).{0,8}(?:能力|功能)"
+    r"|(?:cannot|can't|unable to).{0,16}(?:export|generate|deliver).{0,16}"
+    r"(?:word|docx?|file)",
+    re.IGNORECASE,
+)
+
+
+def _contains_no_export_claim(text: str) -> bool:
+    return bool(_NO_EXPORT_CLAIM_RE.search(str(text or "")))
+
+
+def _safe_compose_export_fallback(ctx: RunContext) -> str:
+    """Item71：命中禁用语时的安全替代回答（已有产物则如实给链接，否则给可行动下一步）。"""
+    artifacts = ctx.state.get("artifacts") or []
+    if artifacts:
+        label = ("已生成以下文件（已内嵌图表/图片），请点击下载："
+                 if ctx.state.get("artifact_embed_hint")
+                 else "已生成以下文件，请点击下载：")
+        links = _artifact_markdown_links(artifacts)
+        if links:
+            return label + links
+    return (
+        "可以，我支持按你的需求生成可下载的 Word/PPT/Excel/CSV/PDF 等文件。"
+        "请确认要生成的文件类型和希望包含的内容范围；如果你已经有报告内容或数据，"
+        "我会基于上文内容生成文件，并把图表、表格和来源依据一并整理进去。")
 
 
 # Item70：写码时带入必要上文（最近一条 assistant 完整回答优先，总预算 10000 字符）。

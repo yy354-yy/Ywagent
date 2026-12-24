@@ -53,7 +53,12 @@ from .graph import (
 )
 
 TERMINAL_STATUSES = ("SUCCEEDED", "FAILED", "CANCELED", "INTERRUPTED")
-DECISION_TIMEOUT_S = 15          # 决策相位硬超时（超时降级 KNOWLEDGE_RETRIEVAL）
+# 决策相位硬超时（超时降级 KNOWLEDGE_RETRIEVAL）。Item71 只读证据：本地
+# _api.log/usage_log 显示 09:49:46、09:51:12、09:52:57 连续三次 decision_timeout，
+# 对应决策 CHAT 单次 latency 20.47s/17.8s（另有 13.4s 后重试再 13.8s，总 ~27s），
+# 属上游慢响应超过原 15s，非本地死锁；适度放宽至 25s，但根治仍是明确文件请求
+# 确定性快路径 + 超时/失败兜底改 ARTIFACT。
+DECISION_TIMEOUT_S = 25
 logger = logging.getLogger(__name__)
 
 
@@ -472,7 +477,7 @@ class AgentRuntime:
             return asyncio.run(_inner())
 
         # Item71 根因：明确文件请求不依赖决策模型，先走确定性 ARTIFACT 快路径，
-        # 避免决策模型偶发 >15s 超时被硬兜底成 KNOWLEDGE_RETRIEVAL 而绕过 Word 生成。
+        # 避免决策模型偶发慢响应/超时被硬兜底成 KNOWLEDGE_RETRIEVAL 而绕过 Word 生成。
         decision: dict[str, Any] | None = explicit_artifact_decision(
             ctx.message_text, assistant)
         if decision is None:
@@ -515,7 +520,12 @@ class AgentRuntime:
         except Exception:  # noqa: BLE001 —— 诊断日志绝不阻断运行
             pass
         routes = assistant.get("capability_routes") or {}
-        ctx.state["route_key"] = routes.get(resolved) or routes.get(resolved.removeprefix("PLAN_")) or routes.get("QA")
+        if resolved == "ARTIFACT":
+            # 文件生成写码优先专用 ARTIFACT 路由，未单独配置时沿用 CHAT/QA 路由。
+            ctx.state["route_key"] = (
+                routes.get("ARTIFACT") or routes.get("CHAT") or routes.get("QA"))
+        else:
+            ctx.state["route_key"] = routes.get(resolved) or routes.get(resolved.removeprefix("PLAN_")) or routes.get("QA")
         decision["resolved_capability"] = resolved
         emit_lifecycle("node.completed", {
             "node_id": "decision", "status": "SUCCEEDED",

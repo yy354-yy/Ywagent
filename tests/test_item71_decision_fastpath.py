@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 
 import anyio
-import pytest
 
 from backend.agent.runtime import decision as D
 from backend.agent.runtime import runtime as rt

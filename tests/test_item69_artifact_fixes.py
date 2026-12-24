@@ -798,3 +798,136 @@ def test_item71_deterministic_fallback_docx_has_charts_tables_and_sources(tmp_pa
     for needle in ("2024年文章发布数量统计与趋势分析", "参考资料",
                    "[1] 2024年度平台内容运营总结", "1,286", "技术类"):
         assert needle in xml
+
+
+def test_item71_compose_never_denies_export_capability(monkeypatch):
+    banned_list = (
+        "这里没有能够导出 Word 文件的能力。",
+        "没有导出Word能力，请您自行处理。",
+        "无法直接生成并交付 .docx 文件。",
+        "当前没有导出 Word 文件的能力。",
+    )
+    for banned in banned_list:
+        gateway = _TextGateway([banned])
+        _bind_model(monkeypatch, gateway)
+        events: list[tuple[str, dict]] = []
+        ctx = RunContext(43, "r", "s", "AUTO", "GENERATION",
+                         "给我把分析报告生成word给我", run_token="tok")
+        ctx.state["assistant"] = {"tool_enabled": {D.ARTIFACT_TOOL: True}}
+
+        def emit(event, payload, restricted=True, events=events):
+            events.append((event, payload))
+
+        ctx.emit = emit
+        anyio.run(ComposeNode().execute, ctx)
+        text = ctx.state["text"]
+        assert banned not in text
+        assert "Word" in text and "文件类型" in text
+        streamed = "".join(p.get("text", "") for e, p in events if e == "text.delta")
+        assert banned not in streamed
+        system_prompt = gateway.calls[0][0]["content"]
+        assert "文件导出能力口径" in system_prompt and "不得否认" in system_prompt
+
+
+def test_item71_compose_artifact_link_not_replaced_by_denial(monkeypatch):
+    gateway = _TextGateway(["这里没有能够导出 Word 文件的能力。"])
+    _bind_model(monkeypatch, gateway)
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(44, "r", "s", "AUTO", "ARTIFACT",
+                     "给我把分析报告生成word给我", run_token="tok")
+    ctx.state["assistant"] = {"tool_enabled": {D.ARTIFACT_TOOL: True}}
+    ctx.state["artifacts"] = _ok_result("art-keep")["result"]["artifacts"]
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    anyio.run(ComposeNode().execute, ctx)
+    text = ctx.state["text"]
+    assert "没有能够导出 Word" not in text
+    assert "已生成以下文件" in text
+    assert "/api/v1/agent-artifacts/art-keep/download" in text
+    streamed = "".join(p.get("text", "") for e, p in events if e == "text.delta")
+    assert "没有能够导出 Word" not in streamed
+
+
+def test_item71_artifact_text_fallback_sanitizes_denial(monkeypatch):
+    gateway = _TextGateway(["无法直接生成并交付 .docx，因为没有导出 Word 的能力。"])
+    _bind_model(monkeypatch, gateway)
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(45, "r", "s", "AUTO", "ARTIFACT",
+                     "给我把分析报告生成word给我", run_token="tok")
+    ctx.state["assistant"] = {"tool_enabled": {D.ARTIFACT_TOOL: True}}
+    ctx.state["artifact_result"] = {"ok": False, "status": "ERROR"}
+    ctx.state["artifact_intro"] = "好的，我将为你生成「分析报告」，正在准备内容并执行生成，请稍候。\n\n"
+    ctx.state["decision"] = {"params": {
+        "instruction": "给我把分析报告生成word给我", "title": "分析报告"}}
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    anyio.run(ComposeNode().execute, ctx)
+    text = ctx.state["text"]
+    for banned in ("无法直接生成并交付", "没有导出 Word 的能力", "生成失败",
+                   "模型未返回可执行代码"):
+        assert banned not in text
+    assert "需求要点" in text
+    assert "Word" in text and "文件类型" in text
+    streamed = "".join(p.get("text", "") for e, p in events if e == "text.delta")
+    assert "没有导出 Word" not in streamed
+    assert "生成失败" not in streamed
+
+
+def test_item71_boss_word_request_with_prior_report_generates_docx(monkeypatch):
+    report = (
+        "# 2024年文章发布数量统计与趋势分析\n\n"
+        "2024 年共发布文章 1,286 篇[1]，整体增长[2]。\n\n"
+        "| 月份 | 发布数量 |\n|---|---|\n| 1月 | 86 |\n| 2月 | 72 |\n\n"
+        "```echarts\n"
+        '{"title":"2024年文章发布数量趋势","type":"line",'
+        '"labels":["1月","2月"],"series":[{"name":"发布数量","data":[86,72]}]}\n'
+        "```\n\n"
+        "### 参考来源\n"
+        "[1] 2024年度平台内容运营总结（内部知识库）\n"
+        "[2] 2024年各频道发文统计表（内部知识库）\n")
+    message = "给我把分析报告生成word给我"
+    memory = _Memory([
+        {"role": "user", "content": "根据知识库分析文章发布趋势"},
+        {"role": "assistant", "content": {"text": report}},
+    ])
+
+    async def run_decision():
+        return await D.decide(
+            message, gateway_stream=None, route_key=None,
+            assistant={"tool_enabled": {D.ARTIFACT_TOOL: True}},
+            decision_fn=lambda messages: (_ for _ in ()).throw(
+                AssertionError("boss word fastpath must not call decision model")))
+
+    decision = anyio.run(run_decision)
+    assert decision["action"] == "TOOL_QUERY"
+    assert decision["tool"] == D.ARTIFACT_TOOL
+    assert decision["decision_type"] == "RULE_FASTPATH"
+    assert D.capability_for_decision(decision) == "ARTIFACT"
+    assert decision["params"]["title"] == "分析报告"
+
+    monkeypatch.setenv("OPS_AGENT_CODE_MAX_ROUNDS", "1")
+    gateway = _CodeGateway(["没有可执行代码"])
+    _bind_model(monkeypatch, gateway)
+    executor = _Executor([_ok_result("art-boss-word")])
+    events: list[tuple[str, dict]] = []
+    ctx = RunContext(46, "r", "s", "AUTO", "ARTIFACT", message, run_token="tok")
+    ctx.state["assistant"] = {"tool_enabled": {D.ARTIFACT_TOOL: True}}
+    ctx.state["decision"] = decision
+    ctx.emit = lambda event, payload, restricted=True: events.append((event, payload))
+    anyio.run(ArtifactGenerateNode(executor=executor, memory=memory).execute, ctx)
+    names = [event for event, _ in events]
+    assert "file.failed" not in names
+    assert names.count("files.ready") == 1
+    assert ctx.state["artifact_fallback"] is True
+    assert ctx.state["artifacts"][0]["artifact_id"] == "art-boss-word"
+    fallback_code = executor.calls[0]["args"]["code"]
+    compile(fallback_code, "<fallback>", "exec")
+    for needle in ("add_picture", "参考资料", "2024年文章发布数量趋势", "1,286"):
+        assert needle in fallback_code
+
+    compose_gateway = _TextGateway([
+        "已按上文分析报告内容生成 Word 文件，包含表格、趋势图和参考资料。"])
+    _bind_model(monkeypatch, compose_gateway)
+    anyio.run(ComposeNode().execute, ctx)
+    final_text = ctx.state["text"]
+    assert "art-boss-word" in final_text
+    assert "没有导出" not in final_text
+    assert "无法直接生成" not in final_text
