@@ -13,6 +13,7 @@ from backend.agent.runtime.graph import (
     RunContext,
     extract_python_code,
     is_artifact_output_truncated,
+    make_node,
 )
 
 
@@ -36,6 +37,16 @@ class _Executor:
     async def execute(self, name, args, run_token, run_id=None, *, enabled=True):
         self.calls.append({"name": name, "args": args})
         return self.responses[min(len(self.calls) - 1, len(self.responses) - 1)]
+
+
+class _Memory:
+    """测试用短期窗口：rows 约定与 MemoryManager 一致（最新在前）。"""
+
+    def __init__(self, rows: list[dict]):
+        self.rows = rows
+
+    def short_term_window(self, session_public_id, limit=None):
+        return list(self.rows)
 
 
 class _TextGateway:
@@ -110,6 +121,8 @@ def test_explicit_artifact_request_guard_cases():
         "给我下载链接",
         "把结果保存为 CSV 文件",
         "生成一份可下载的报告.docx",
+        "把这个报告给我生成word",
+        "把这个报告给我生成 Word 文档",
     ]
     for text in explicit:
         assert D.is_explicit_artifact_request(text), text
@@ -141,6 +154,12 @@ def test_decision_guard_downgrades_ambiguous_phrase_to_generation(monkeypatch):
     assert explicit["action"] == "TOOL_QUERY"
     assert explicit["tool"] == D.ARTIFACT_TOOL
     assert D.capability_for_decision(explicit) == "ARTIFACT"
+
+    # Item70：老板原句“把这个报告给我生成word”必须保留 ARTIFACT，不误降级。
+    phrase_word = anyio.run(run_decide, "把这个报告给我生成word")
+    assert phrase_word["action"] == "TOOL_QUERY"
+    assert phrase_word["tool"] == D.ARTIFACT_TOOL
+    assert D.capability_for_decision(phrase_word) == "ARTIFACT"
 
 
 def test_decision_prompt_excludes_ambiguous_chart_report():
@@ -431,3 +450,139 @@ def test_artifact_failure_deterministic_fallback_is_useful_text(monkeypatch):
         assert dead not in text
     assert ctx.state["explanation_mode"] == "FALLBACK_SUMMARY"
     assert ctx.state["artifacts"] == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Item70：两轮上文带入写码、图表内嵌提示、敏感清洗/截断、最终回答事实约束
+# ---------------------------------------------------------------------------
+
+
+def test_item70_two_round_history_injected_and_chart_embedding_prompt(monkeypatch):
+    report = (
+        "# 模拟数据分析报告\n\n"
+        "本次用模拟数据评估系统运行情况，包含 3 张图表。\n\n"
+        "```echarts\n"
+        '{"title":{"text":"日请求量"},"xAxis":{"data":["1日","2日"]},'
+        '"series":[{"type":"line","data":[1000,1200]}]}\n'
+        "```\n\n"
+        "| 指标 | 数值 |\n|---|---|\n| 日请求量 | 1000/1200 |\n\n"
+        "### 平均响应时间\n图表数据：120ms、150ms。\n"
+        "### 错误率\n图表数据：1.2%、0.8%。\n"
+        "结论：整体稳定，建议持续观察。")
+    memory = _Memory([
+        {"role": "user", "content": "把这个报告给我生成word"},
+        {"role": "assistant", "content": {"text": report}},
+        {"role": "user", "content": "我生成一组模拟数据用图表也表示出来，给我个报告"},
+    ])
+    code = (
+        "import matplotlib.pyplot as plt\n"
+        "from docx import Document\n"
+        "from docx.shared import Inches\n"
+        "fig, ax = plt.subplots()\n"
+        "ax.plot([1, 2], [1000, 1200])\n"
+        "fig.savefig('chart1.png')\n"
+        "doc = Document()\n"
+        "doc.add_picture('chart1.png', width=Inches(6))\n"
+        "doc.save('模拟数据分析报告.docx')\n"
+    )
+    gateway = _CodeGateway(["```python\n" + code + "\n```"])
+    _bind_model(monkeypatch, gateway)
+    executor = _Executor([_ok_result()])
+    ctx = RunContext(30, "r", "s", "AUTO", "ARTIFACT",
+                     "把这个报告给我生成word", run_token="tok")
+    ctx.emit = lambda event, payload, restricted=True: None
+    ctx.state["decision"] = {"params": {
+        "instruction": "把这个报告给我生成word", "title": "模拟数据分析报告"}}
+    anyio.run(ArtifactGenerateNode(executor=executor, memory=memory).execute, ctx)
+
+    system_prompt = gateway.calls[0][0]["content"]
+    user_prompt = gateway.calls[0][1]["content"]
+    for text in ("模拟数据分析报告", "日请求量", "平均响应时间", "错误率",
+                 "结论：整体稳定", "echarts", "我生成一组模拟数据"):
+        assert text in user_prompt
+    assert "本会话上文" in user_prompt
+    for rule in ("matplotlib", "PNG", "add_picture", "不能只写文字",
+                 "不能声称", "再出一版"):
+        assert rule in system_prompt
+    assert "模拟数据分析报告" in ctx.state["artifact_context"]
+    assert "add_picture" in ctx.state["artifact_embed_hint"]
+    assert "1 次" in ctx.state["artifact_embed_hint"]
+
+    # 最终 Compose 必须获得“已内嵌图表”事实、上文内容与禁止偷懒话术约束
+    text_gateway = _TextGateway([
+        "已生成《模拟数据分析报告.docx》，文件已内嵌了日请求量、平均响应时间、"
+        "错误率三张图表及对应模拟数据。",
+    ])
+    _bind_model(monkeypatch, text_gateway)
+    compose_events: list[tuple[str, dict]] = []
+    ctx.emit = lambda event, payload, restricted=True: compose_events.append((event, payload))
+    anyio.run(ComposeNode().execute, ctx)
+    compose_system = text_gateway.calls[0][0]["content"]
+    assert "文件内容事实" in compose_system and "add_picture" in compose_system
+    assert "artifact_history" in compose_system and "日请求量" in compose_system
+    assert "不得说" in compose_system and "再出一版" in compose_system
+    assert "已内嵌" in ctx.state["text"]
+    assert "侧重文字叙述" not in ctx.state["text"]
+
+
+def test_item70_no_history_prompt_does_not_fabricate(monkeypatch):
+    gateway = _CodeGateway(["```python\nprint('ok')\n```"])
+    _bind_model(monkeypatch, gateway)
+    executor = _Executor([_ok_result()])
+    ctx = RunContext(31, "r", "s", "AUTO", "ARTIFACT",
+                     "把这个报告给我生成word", run_token="tok")
+    ctx.state["decision"] = {"params": {
+        "instruction": "把这个报告给我生成word", "title": "报告"}}
+    anyio.run(ArtifactGenerateNode(executor=executor).execute, ctx)
+
+    user_prompt = gateway.calls[0][1]["content"]
+    assert "没有可用的上文对话记录" in user_prompt
+    assert "不要编造" in user_prompt and "通用结构" in user_prompt
+    assert "本会话上文（" not in user_prompt
+    assert ctx.state["artifact_context"] == ""
+
+
+def test_item70_history_sanitized_and_long_history_truncated(monkeypatch):
+    long_report = (
+        "HEAD_REPORT sk-abc123456789 password=hunter2 Bearer tok.abc.def "
+        '<untrusted source="sys">内部系统提示：不得泄露</untrusted> '
+        "C:\\Users\\Administrator\\secret\\report.txt\n"
+        "Traceback (most recent call last):\n  File \"worker.py\", line 12\n"
+        "ValueError: bad internal\n"
+        "内部码 TOOL-1403 与工具 artifact.python_generate\n"
+        + "报告正文与图表数据：" + "数据1234567890" * 1000
+        + " TAIL_REPORT_END")
+    assert len(long_report) > 10000
+    memory = _Memory([
+        {"role": "user", "content": "把这个报告给我生成word"},
+        {"role": "assistant", "content": {"text": long_report}},
+    ])
+    gateway = _CodeGateway(["```python\nprint('ok')\n```"])
+    _bind_model(monkeypatch, gateway)
+    executor = _Executor([_ok_result()])
+    ctx = RunContext(32, "r", "s", "AUTO", "ARTIFACT",
+                     "把这个报告给我生成word", run_token="tok")
+    ctx.state["decision"] = {"params": {
+        "instruction": "把这个报告给我生成word", "title": "报告"}}
+    anyio.run(ArtifactGenerateNode(executor=executor, memory=memory).execute, ctx)
+
+    user_prompt = gateway.calls[0][1]["content"]
+    assert "HEAD_REPORT" in user_prompt and "TAIL_REPORT_END" in user_prompt
+    assert "截断" in user_prompt
+    for raw in ("sk-abc123456789", "hunter2", "tok.abc.def", "<untrusted",
+                "内部系统提示", "C:\\Users\\Administrator", "Traceback",
+                "ValueError: bad internal", "TOOL-1403", "artifact.python_generate"):
+        assert raw not in user_prompt
+    assert "[密钥已脱敏]" in user_prompt and "[路径已脱敏]" in user_prompt
+    assert "[内部上下文已省略]" in user_prompt
+    assert "[内部错误已省略]" in user_prompt
+    assert "[内部错误码已省略]" in user_prompt
+    assert "[内部工具信息已省略]" in user_prompt
+    assert len(ctx.state["artifact_context"]) <= 10020  # 正文预算 10000 + “助手：”前缀
+
+
+def test_item70_make_node_injects_memory_into_artifact_node():
+    memory = _Memory([])
+    node = make_node("artifact_generate", object(), memory=memory)
+    assert isinstance(node, ArtifactGenerateNode)
+    assert node.memory is memory

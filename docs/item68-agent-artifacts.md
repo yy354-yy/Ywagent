@@ -19,11 +19,19 @@
    写码提示要求代码精简（循环/函数复用、避免大段重复样式与超长内联数据）、完整闭合 ```python 围栏并在末尾调用生成入口函数；
    若原始输出缺少闭合 ``` 围栏（`is_artifact_output_truncated`）视为截断：**截断代码不送沙箱**，记入 attempts（`truncated=true`）并进入下一轮，
    下一轮明确提示“上一轮输出被截断，请精简代码、确保完整闭合 ```python 围栏并调用生成函数”，与执行失败/未产出/无代码提示区分；
+   Item70：写码带入会话上文（经 `make_node` 注入 `MemoryManager`，取短期窗口中最近消息；最新 assistant 回答优先完整带入，
+   总预算 10000 字符，超长保留首尾关键段并带“中间部分已截断”标记；清洗系统/内部上下文块、密钥/令牌/连接串与原始路径），
+   提示要求“把这个报告/这份报告/这些图表/上面的内容”必须沿用上文的主题、数据、分析结论、图表数据/代码，不得编造；
+   上文含图表或要求把报告/图表转文件时必须用 matplotlib 渲染 PNG（中文字体回退）并用 python-docx `add_picture` 内嵌到 Word
+   （pptx 用 `add_picture`、xlsx 用 `openpyxl.drawing.image.Image`），不能只写文字/数据罗列，不能声称图表在对话里或建议再出一版；
+   无上文时明确不编造，按通用结构生成并说明缺少上文数据/提示补充；
 4. 代码经 `ToolExecutor` 调用 `artifact.python_generate`，由 `ArtifactContract` → `AgentArtifactService` 执行、收集产物、写 MinIO/DB；
 5. 失败（非 0 退出/超时/无白名单产物/收集校验失败）将 `exit_code`、`timed_out`、`error`、`stderr` 尾部回传写码模型要求修正代码重试；
    无代码/空回复按轮次给出不同修正提示（只输出代码块/禁止解释/连续无代码的最简脚本提示），不重复同一句；
    最多 `OPS_AGENT_CODE_MAX_ROUNDS` 轮（默认 3，硬顶 5）；
 6. 成功后 `files.ready` 事件（每个文件 `status=READY`）在引导 `text.delta` 之后发出，`ctx.state["artifacts"]`、最终消息正文（引导文字+模型说明+固定 Markdown 下载链接，文字先于卡片）与顶层 `artifacts`；
+   Item70：成功代码若检测到 `add_picture/add_image`/`savefig`，将事实提示与该次生成依据的上文摘要注入 `ComposeNode`，
+   最终回答必须如实说明文件包含的图表/数据并明确已内嵌图表，不得出现“Word 文档侧重文字叙述/数据罗列/如需内嵌静态图片版图表可以再出一版”等偷懒话术；
    最终失败**不发 `file.failed`/失败卡片**；`ComposeNode` 优先用模型输出可用文字回答（模型不可用时输出安全中文降级说明），
    `artifact_result={ok:false,rounds,error}` 仅用于诊断，不向用户展示“文件生成失败”死文案/内部错误；
    模型文字也不可用时确定性兜底输出包含“需求要点/文字版说明/下一步”的可用文字整理（不输出“无法生成/生成失败”死文案）；
