@@ -36,6 +36,7 @@ dependencies = [
     "pandas>=2.0",            # 表格数据处理与 CSV/XLSX 导出（Item68）
     "matplotlib>=3.8",        # 图表/PNG/PDF 生成（Item68；需部署中文字体）
     "pillow>=10.0",           # 图片产物处理（Item68）
+    "reportlab>=5.0,<6",      # Item73 后端确定性 docx→PDF 重建（本地 5.2.0 实测）
     "psutil>=5.9",            # 沙箱子进程树强杀兜底（Windows Job Object 失败时；Item68）
     "pymilvus>=2.4",          # Milvus 向量库 SDK（VectorStore 唯一实现，TECH_STACK.md §2 已登记）
     "sqlglot>=30.36",         # SQL 模板解析校验（单条 SELECT/只读，M2-AG-06；TECH_STACK.md §2 已登记）

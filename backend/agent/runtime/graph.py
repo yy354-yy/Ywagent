@@ -33,6 +33,9 @@ from backend.shared.common.artifact_naming import (
     is_generic_or_typo_filename,
     sanitize_filename_stem,
 )
+from backend.shared.common.artifact_conversion import (
+    is_docx_to_pdf_conversion_request,
+)
 from backend.shared.common.errors import ApiError
 from backend.shared.common.logging import request_id_var
 
@@ -1556,7 +1559,12 @@ class ArtifactGenerateNode:
         return "\n\n".join(f"{labels[role]}：{text}" for role, text in selected)
 
     async def execute(self, ctx: RunContext) -> None:
-        from .decision import ARTIFACT_TOOL, artifact_max_rounds
+        from .decision import (
+            ARTIFACT_TOOL,
+            artifact_code_max_tokens,
+            artifact_max_rounds,
+            next_artifact_code_max_tokens,
+        )
 
         decision = ctx.state.get("decision") or {}
         params = decision.get("params") if isinstance(decision.get("params"), dict) else {}
@@ -1596,11 +1604,48 @@ class ArtifactGenerateNode:
         last_error = ""
         rounds_used = 0
         success_code = ""
-        for round_no in range(1, max_rounds + 1):
+        converted = False
+        # Item73：把上文已有 docx 转 PDF 时，后端确定性读取+reportlab 重建，
+        # 不走模型写长代码；无源/失败/超时回退原写码 PDF 路径。
+        if (enabled.get(ARTIFACT_TOOL) is not False
+                and is_docx_to_pdf_conversion_request(instruction)):
+            if await ctx.check_cancel():
+                raise Cancelled()
+            conversion = await self._try_convert_docx_to_pdf(
+                ctx, instruction, title)
+            if (isinstance(conversion, dict) and conversion.get("ok")
+                    and isinstance(conversion.get("artifacts"), list)):
+                got_converted = [
+                    dict(a) for a in conversion.get("artifacts") or []
+                    if isinstance(a, dict)]
+                if got_converted:
+                    artifacts = got_converted
+                    converted = True
+                    attempts = [{"round": 0, "ok": True, "conversion": True}]
+                    rounds_used = 0
+                    last_error = ""
+                    success_code = ""
+                    ctx.state["artifact_converted"] = True
+                    ctx.state["artifact_source_artifact_id"] = conversion.get(
+                        "source_artifact_id")
+                    ctx.state["artifact_conversion_ms"] = conversion.get(
+                        "duration_ms")
+            elif conversion is not None:
+                ctx.state["artifact_conversion_fallback"] = True
+                logger.info(
+                    "docx to pdf conversion fallback run=%s reason=%s",
+                    ctx.run_pk, conversion.get("error_reason")
+                    if isinstance(conversion, dict) else "invalid")
+        for round_no in ([] if converted else range(1, max_rounds + 1)):
             if await ctx.check_cancel():
                 raise Cancelled()
             rounds_used = round_no
             attempt: dict[str, Any] = {"round": round_no, "ok": False}
+            planned_max_tokens = artifact_code_max_tokens()
+            if attempts and attempts[-1].get("truncated"):
+                planned_max_tokens = next_artifact_code_max_tokens(
+                    attempts[-1].get("max_tokens") or planned_max_tokens)
+            attempt["max_tokens"] = planned_max_tokens
             try:
                 code, truncated = await self._write_code(
                     ctx, gateway, route_key, instruction, title, attempts, round_no,
@@ -1765,19 +1810,22 @@ class ArtifactGenerateNode:
         sanitized = [
             {k: a.get(k) for k in ("round", "ok", "error", "exit_code",
                                     "timed_out", "error_reason", "truncated",
-                                    "fallback")
+                                    "fallback", "max_tokens", "conversion")
              if a.get(k) is not None}
             for a in attempts
         ]
         if artifacts:
             ctx.state["artifacts"] = artifacts
             ctx.state["artifact_embed_hint"] = _artifact_embed_hint(success_code)
-            ctx.state["artifact_result"] = {
+            result_summary: dict[str, Any] = {
                 "ok": True, "rounds": rounds_used, "artifacts": [
                     {k: a.get(k) for k in ("artifact_id", "name", "size",
                                             "content_type", "download_url")}
                     for a in artifacts],
             }
+            if ctx.state.get("artifact_converted"):
+                result_summary["converted"] = True
+            ctx.state["artifact_result"] = result_summary
             ctx.emit("files.ready", {
                 "files": [{**a, "status": "READY"} for a in artifacts],
             })
@@ -1790,37 +1838,155 @@ class ArtifactGenerateNode:
             # Item69：最终失败不发射 file.failed / 失败卡片；由 Compose 优雅降级为文字。
         ctx.state["artifact_attempts"] = sanitized
 
+    async def _try_convert_docx_to_pdf(
+        self, ctx: RunContext, instruction: str, title: str,
+    ) -> dict[str, Any] | None:
+        """Item73：经 artifact 契约直调确定性 docx→PDF；不可用/失败返回 None 走兜底。"""
+        try:
+            impl = contracts.contract_impl("artifact")
+        except Exception:  # noqa: BLE001 —— 未绑定/测试替身直接走原路径
+            return None
+        convert = getattr(impl, "convert_docx_to_pdf", None)
+        if not callable(convert):
+            return None
+        args = {"instruction": instruction, "title": title, "filename": title}
+
+        def _call() -> Any:
+            try:
+                return convert(args, ctx.run_token, run_id=ctx.run_pk)
+            except TypeError:
+                return convert(args, ctx.run_token)
+
+        try:
+            with anyio.fail_after(30):
+                result = await anyio.to_thread.run_sync(_call)
+        except TimeoutError:
+            logger.warning("docx to pdf conversion timeout run=%s", ctx.run_pk)
+            return None
+        except (Cancelled, Revoked):
+            raise
+        except Exception:  # noqa: BLE001 —— 契约/服务异常回退写码路径
+            logger.warning("docx to pdf conversion crashed run=%s",
+                           ctx.run_pk, exc_info=True)
+            return None
+        if await ctx.check_cancel():
+            raise Cancelled()
+        return result if isinstance(result, dict) else None
+
     async def _write_code(
         self, ctx: RunContext, gateway: Any, route_key: str | None,
         instruction: str, title: str, attempts: list[dict[str, Any]], round_no: int,
         history_text: str = "",
     ) -> tuple[str, bool]:
-        from .decision import artifact_code_max_tokens
+        from .decision import (
+            artifact_code_max_tokens,
+            next_artifact_code_max_tokens,
+        )
 
-        messages = self._code_messages(instruction, title, attempts, history_text)
-        pieces: list[str] = []
         max_tokens = artifact_code_max_tokens()
-        try:
-            stream = gateway.chat_stream(
-                messages, route_key=route_key, max_tokens=max_tokens)
-            async for delta in stream:
-                if await ctx.check_cancel():
-                    raise Cancelled()
-                pieces.append(str(delta))
-        except TypeError:
-            # 兼容不接收 max_tokens 的旧网关/测试替身
-            pieces = []
-            async for delta in gateway.chat_stream(messages, route_key=route_key):
-                if await ctx.check_cancel():
-                    raise Cancelled()
-                pieces.append(str(delta))
+        if attempts and attempts[-1].get("truncated"):
+            max_tokens = next_artifact_code_max_tokens(
+                attempts[-1].get("max_tokens") or max_tokens)
+        messages = self._code_messages(
+            instruction, title, attempts, history_text, max_tokens=max_tokens)
+        pieces: list[str] = []
+        finish_reason: str | None = None
+        trace = getattr(gateway, "chat_stream_trace", None)
+        used_trace = False
+        if callable(trace):
+            try:
+                async for event in trace(
+                        messages, route_key=route_key, max_tokens=max_tokens):
+                    if await ctx.check_cancel():
+                        raise Cancelled()
+                    if isinstance(event, str):
+                        pieces.append(event)
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    kind = str(event.get("type") or event.get("kind") or "")
+                    if kind in ("delta", "content"):
+                        pieces.append(str(
+                            event.get("text") or event.get("content") or ""))
+                    elif kind in ("finish", "done", "end"):
+                        if event.get("finish_reason") is not None:
+                            finish_reason = str(event.get("finish_reason"))
+                    elif event.get("finish_reason") is not None:
+                        finish_reason = str(event.get("finish_reason"))
+                used_trace = True
+            except TypeError:
+                # 旧测试替身 trace 不接受 max_tokens：回退普通 chat_stream
+                pieces = []
+                finish_reason = None
+                used_trace = False
+        if not used_trace:
+            def _append_stream_delta(delta: Any) -> None:
+                nonlocal finish_reason
+                if isinstance(delta, dict):
+                    kind = str(delta.get("type") or delta.get("kind") or "")
+                    if kind in ("delta", "content"):
+                        pieces.append(str(
+                            delta.get("text") or delta.get("content") or ""))
+                    elif "content" in delta and not kind:
+                        pieces.append(str(delta.get("content") or ""))
+                    if delta.get("finish_reason") is not None:
+                        finish_reason = str(delta.get("finish_reason"))
+                    choice = ((delta.get("choices") or [{}])[0]
+                              if isinstance(delta.get("choices"), list) else {})
+                    if isinstance(choice, dict):
+                        if choice.get("finish_reason") is not None:
+                            finish_reason = str(choice.get("finish_reason"))
+                        piece = ((choice.get("delta") or {}).get("content")
+                                 if isinstance(choice.get("delta"), dict) else "")
+                        if piece:
+                            pieces.append(str(piece))
+                else:
+                    pieces.append(str(delta))
+
+            try:
+                stream = gateway.chat_stream(
+                    messages, route_key=route_key, max_tokens=max_tokens)
+                async for delta in stream:
+                    if await ctx.check_cancel():
+                        raise Cancelled()
+                    _append_stream_delta(delta)
+                if finish_reason is None:
+                    for attr in ("finish_reason", "last_finish_reason"):
+                        value = getattr(stream, attr, None)
+                        if value is not None:
+                            finish_reason = str(value)
+                            break
+            except TypeError:
+                # 兼容不接收 max_tokens 的旧网关/测试替身
+                pieces = []
+                finish_reason = None
+                stream = gateway.chat_stream(messages, route_key=route_key)
+                async for delta in stream:
+                    if await ctx.check_cancel():
+                        raise Cancelled()
+                    _append_stream_delta(delta)
+                if finish_reason is None:
+                    for attr in ("finish_reason", "last_finish_reason"):
+                        value = getattr(stream, attr, None)
+                        if value is not None:
+                            finish_reason = str(value)
+                            break
+        if finish_reason is None and not used_trace:
+            for attr in ("finish_reason", "last_finish_reason"):
+                value = getattr(gateway, attr, None)
+                if value is not None:
+                    finish_reason = str(value)
+                    break
         raw = "".join(pieces)
-        return extract_python_code(raw), is_artifact_output_truncated(raw)
+        truncated = (is_artifact_output_truncated(raw)
+                     or str(finish_reason or "").lower() == "length")
+        return extract_python_code(raw), truncated
 
     @staticmethod
     def _code_messages(instruction: str, title: str,
                        attempts: list[dict[str, Any]],
-                       history_text: str = "") -> list[dict[str, str]]:
+                       history_text: str = "",
+                       max_tokens: int | None = None) -> list[dict[str, str]]:
         system = [
             "你是智能运维助手的文件生成代码编写模块。只输出一个完整闭合的 ```python 代码块，"
             "不要输出解释、思考过程、引用角标、JSON/HTML 包装或其它文字；"
@@ -1830,6 +1996,8 @@ class ArtifactGenerateNode:
             "代码必须精简、完整、可直接运行：避免大段重复样式和超长内联数据，能用循环/函数复用；"
             "必须完整闭合 ```python 围栏，并在代码末尾调用生成入口函数真正写出最终文件"
             "（不要只定义函数不调用）；如果内容较多，优先保证代码完整和末尾调用，再精简细节。",
+            "PDF/长报告写码精简约束：优先复用上文已有数据结构、表格/图表生成函数与循环，"
+            "不写冗长解释性注释或重复样式；只生成用户要求的文件，确保代码能在输出上限内完整闭合。",
             "指代与上文沿用：用户说“把这个报告/这份报告/这些图表/上面的内容/这个数据”等生成文件时，"
             "必须以上文对话为准，解析并沿用上文的主题、数据、分析结论和图表（包括 ```echarts JSON、"
             "Markdown 表格、代码块/关键数据结构、图表标题/坐标轴/系列数据），不得遗漏、不得另编数据。",
@@ -1900,10 +2068,15 @@ class ArtifactGenerateNode:
                 if last.get("code"):
                     user.append("\n上一轮生成的代码（输出被截断，未执行）：\n```python\n"
                                 + str(last.get("code") or "")[-4000:] + "\n```")
+                limit_note = (
+                    f"本轮输出上限已提升至 max_tokens={max_tokens}；"
+                    if max_tokens else "")
                 user.append(
-                    "\n上一轮输出被截断（缺少闭合 ``` 围栏），未送沙箱执行。"
+                    "\n上一轮输出被截断（缺少闭合 ``` 围栏或 finish_reason=length），"
+                    "未送沙箱执行。" + limit_note +
                     "请精简代码、只保留必要内容（避免大段重复样式与超长内联数据，"
-                    "能用循环/函数复用），重新输出完整闭合的 ```python 代码块，"
+                    "能用循环/函数复用；PDF/长报告复用已有数据结构与绘图函数，"
+                    "不写冗长解释/注释），重新输出完整闭合的 ```python 代码块，"
                     "并确保代码末尾调用生成函数写出最终文件；不要输出解释文字。")
             elif last.get("code"):
                 user.append("\n上一轮生成的代码：\n```python\n"

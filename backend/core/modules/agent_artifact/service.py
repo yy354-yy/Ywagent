@@ -8,8 +8,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
+import time
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -439,6 +442,160 @@ class AgentArtifactService:
             "download_url": f"/api/v1/agent-artifacts/{row.public_id}/download",
             "preview_url": f"/api/v1/agent-artifacts/{row.public_id}/preview",
         }
+
+    # ---- Item73：确定性 docx → PDF 转换 --------------------------------------
+
+    def _resolve_docx_source(
+        self, args: dict[str, Any], *, user_id: int,
+        run_id: int | None,
+    ) -> AgentArtifact | None:
+        """定位当前会话最近 ACTIVE docx 产物（显式 source id 优先）并校验归属。"""
+        source_id = args.get("source_artifact_id") or args.get("artifact_id")
+        try:
+            with self._session() as session:
+                if source_id:
+                    try:
+                        row = self._get_owned(session, str(source_id), user_id)
+                    except ApiError:
+                        return None
+                else:
+                    if run_id is None:
+                        return None
+                    found = session.execute(text(
+                        "SELECT a.public_id FROM agent_artifact a "
+                        "JOIN agent_run r ON r.run_id = a.run_id "
+                        "WHERE a.user_id = :uid AND a.status = 'ACTIVE' "
+                        "AND (lower(COALESCE(a.extension, '')) IN ('.docx', 'docx') "
+                        "OR lower(a.filename) LIKE '%.docx') "
+                        "AND r.session_id = (SELECT session_id FROM agent_run "
+                        "WHERE run_id = :rid) "
+                        "ORDER BY a.artifact_id DESC LIMIT 1"
+                    ), {"uid": int(user_id), "rid": int(run_id)}).first()
+                    if found is None or not found[0]:
+                        return None
+                    row = self._get_owned(session, str(found[0]), user_id)
+                if row is None:
+                    return None
+                ext = str(row.extension or "").lower().lstrip(".")
+                name = str(row.filename or "")
+                if ext != "docx" and not name.lower().endswith(".docx"):
+                    return None
+                return row
+        except Exception:  # noqa: BLE001 —— 查询失败走写码兜底，不阻断请求
+            logger.warning("resolve docx source failed run_id=%s", run_id,
+                           exc_info=True)
+            return None
+
+    @classmethod
+    def _conversion_pdf_filename(
+        cls, source_filename: str, args: dict[str, Any],
+        existing_names: set[str],
+    ) -> str:
+        source_stem = sanitize_filename_stem(
+            os.path.splitext(str(source_filename or ""))[0], fallback="")
+        requested = cls._requested_semantic_title(args)
+        instruction = str(args.get("instruction") or "")
+        rename_hint = bool(re.search(
+            r"命名|文件名|保存为|另存为|改名|名称", instruction))
+        if rename_hint and requested:
+            base = requested
+        elif source_stem and not is_generic_or_typo_filename(
+                source_stem, include_english=True):
+            base = source_stem
+        elif requested:
+            base = requested
+        else:
+            base = source_stem or fallback_artifact_title()
+        base = sanitize_filename_stem(
+            base or fallback_artifact_title(),
+            fallback=fallback_artifact_title())
+        if not base or is_generic_or_typo_filename(base, include_english=True):
+            base = fallback_artifact_title()
+        return ensure_unique_filename(base, ".pdf", set(existing_names))
+
+    def convert_docx_to_pdf(
+        self, args: dict[str, Any], *, user_id: int,
+        run_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Item73：确定性读取会话既有 docx 并用 reportlab 重建 PDF 产物。
+
+        不调用模型/不走沙箱；失败返回结构化失败由调用方回退原写码路径。
+        成功落库/MinIO 并返回与 generate_python 同构 artifacts 视图。
+        """
+        started = time.monotonic()
+        payload = args if isinstance(args, dict) else {}
+        try:
+            source = self._resolve_docx_source(
+                payload, user_id=user_id, run_id=run_id)
+            if source is None:
+                return {
+                    "ok": False, "error_reason": "no_source_docx",
+                    "message": "未找到可转换的 docx 文件",
+                    "artifacts": [], "artifact_count": 0,
+                }
+            try:
+                source_bytes = self._store().get_bytes(source.object_key)
+            except Exception:  # noqa: BLE001
+                logger.warning("read docx source failed key=%s",
+                               source.object_key, exc_info=True)
+                return {
+                    "ok": False, "error_reason": "source_read_failed",
+                    "message": "读取源 docx 文件失败",
+                    "artifacts": [], "artifact_count": 0,
+                }
+            if not source_bytes:
+                return {
+                    "ok": False, "error_reason": "source_read_failed",
+                    "message": "源 docx 文件为空",
+                    "artifacts": [], "artifact_count": 0,
+                }
+            try:
+                from .pdf_convert import (
+                    PdfConversionError,
+                    convert_docx_to_pdf_bytes,
+                )
+
+                pdf_bytes = convert_docx_to_pdf_bytes(source_bytes)
+            except PdfConversionError as exc:
+                logger.info("docx to pdf conversion failed source=%s reason=%s",
+                            source.public_id, exc)
+                return {
+                    "ok": False, "error_reason": "convert_failed",
+                    "message": "源 docx 转换 PDF 失败",
+                    "artifacts": [], "artifact_count": 0,
+                }
+            existing_names = self._existing_session_filenames(user_id, run_id)
+            filename = self._conversion_pdf_filename(
+                source.filename, payload, existing_names)
+            artifact = ArtifactData(
+                filename=filename,
+                extension=".pdf",
+                content_type="application/pdf",
+                size=len(pdf_bytes),
+                sha256=hashlib.sha256(pdf_bytes).hexdigest(),
+                data=pdf_bytes,
+            )
+            rows = self._persist(
+                user_id=user_id, run_id=run_id, artifacts=[artifact])
+            views = [self.artifact_view(row) for row in rows]
+            return {
+                "ok": True,
+                "artifacts": views,
+                "artifact_count": len(views),
+                "message": f"已将 {source.filename} 转换为 PDF",
+                "source_artifact_id": source.public_id,
+                "source_filename": source.filename,
+                "deterministic": True,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            }
+        except Exception:  # noqa: BLE001 —— 含保存失败，交由写码路径兜底
+            logger.warning("convert docx to pdf failed run_id=%s", run_id,
+                           exc_info=True)
+            return {
+                "ok": False, "error_reason": "convert_failed",
+                "message": "转换为 PDF 失败",
+                "artifacts": [], "artifact_count": 0,
+            }
 
     def signed_url(self, artifact_id: str, user_id: int,
                    expires_s: int | None = None) -> dict[str, Any]:

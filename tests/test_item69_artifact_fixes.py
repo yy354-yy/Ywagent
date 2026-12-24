@@ -295,7 +295,7 @@ def test_artifact_no_code_retries_distinct_prompts_and_text_fallback(monkeypatch
 
 def test_artifact_code_max_tokens_env_default_and_clamps(monkeypatch):
     monkeypatch.delenv("OPS_AGENT_CODE_MAX_TOKENS", raising=False)
-    assert D.artifact_code_max_tokens() == 8192
+    assert D.artifact_code_max_tokens() == 16384
     monkeypatch.setenv("OPS_AGENT_CODE_MAX_TOKENS", "12288")
     assert D.artifact_code_max_tokens() == 12288
     monkeypatch.setenv("OPS_AGENT_CODE_MAX_TOKENS", "10")
@@ -303,7 +303,7 @@ def test_artifact_code_max_tokens_env_default_and_clamps(monkeypatch):
     monkeypatch.setenv("OPS_AGENT_CODE_MAX_TOKENS", "999999")
     assert D.artifact_code_max_tokens() == 32768
     monkeypatch.setenv("OPS_AGENT_CODE_MAX_TOKENS", "abc")
-    assert D.artifact_code_max_tokens() == 8192
+    assert D.artifact_code_max_tokens() == 16384
 
 
 def test_artifact_write_code_passes_configurable_max_tokens(monkeypatch):
@@ -314,7 +314,7 @@ def test_artifact_write_code_passes_configurable_max_tokens(monkeypatch):
     ctx = RunContext(24, "r", "s", "AUTO", "ARTIFACT", "生成报告 docx", run_token="tok")
     ctx.state["decision"] = {"params": {"instruction": "生成报告", "title": "报告"}}
     anyio.run(ArtifactGenerateNode(executor=executor).execute, ctx)
-    assert gateway.max_tokens == [8192]
+    assert gateway.max_tokens == [16384]
 
     monkeypatch.setenv("OPS_AGENT_CODE_MAX_TOKENS", "12000")
     gateway2 = _CodeGateway(["```python\nprint(1)\n```"])
@@ -429,7 +429,7 @@ def test_artifact_long_closed_code_executes_normally(monkeypatch):
     assert executor.calls[0]["args"]["code"] == long_code
     assert ctx.state["artifact_result"]["ok"] is True
     assert ctx.state["artifacts"]
-    assert gateway.max_tokens == [8192]
+    assert gateway.max_tokens == [16384]
 
 
 def test_artifact_failure_deterministic_fallback_is_useful_text(monkeypatch):

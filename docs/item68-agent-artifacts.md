@@ -148,3 +148,19 @@ lint-imports
 节点 stderr 回传重试/最大轮次/硬顶/缺失代码/files.ready/最终 Markdown 链接；决策路由与提示词开关；ToolExecutor `run_id` 传递与调用关联；API 下载与签名参数（`expiresS`）；会话历史 artifacts 透传；迁移链唯一 head。
 Item69 单测：原句（生成模拟数据用图表表示/给我个报告）误触发守卫降级 GENERATION、明确文件载体保留 artifact；决策提示词含明确载体规则与反例；fence/裸代码/带解释文字/空内容解析；空代码多轮提示与错误信息互异；先 `text.delta` 后 `files.ready`、历史正文前缀先于卡片；失败不发 `file.failed`、Compose 文字降级（模型文字/确定性安全说明均无“文件生成失败”死文案）。
 真实端到端已于 2026-12-24 负责人协调窗口、服务重启及迁移后执行：单轮真实 CHAT（现有模型路由，非 mock）4/4 PASS——生成 docx（35,683B）/pptx（29,645B）/xlsx（5,219B）/中文图表 docx（68,186B，内嵌 1080×675 PNG；同轮另产 1 张图表 PNG，共 5 产物/4 主卡片），验证卡片/SSE `files.ready`/历史 `artifacts`/鉴权下载 200 与响应头/sha256/size/未认证 401/不存在 404/`tool_invocation` 成功；清理两遍 `ok=true`、`residual=0`，DB/MinIO 恢复基线（`audit_log` 未删）。未做真实 E2E 的覆盖缺口：`signed-url` 签名链接、失败重试/错误回传（真实模型多轮）、非本人 token 越权 404（由 Item68 单测覆盖）；证据与完整交付报告见 E2E 证据目录（`ITEM68_FINAL_REPORT.md`、`*_report.json`、`*_cleanup_report.json`、`samples/`）。
+
+## 7. Item73：确定性 docx→PDF 与写码输出上限提升
+
+- **确定性转换**：用户说“把这个文件/这个报告/这份报告 生成 pdf / 转换成 pdf”且当前会话存在 ACTIVE docx 时，`ArtifactGenerateNode` 先调用 `artifact` 契约的 `convert_docx_to_pdf(args, run_token, run_id)`（不进入写码模型/沙箱）；`AgentArtifactService.convert_docx_to_pdf` 按当前 run 所属会话查最近 ACTIVE docx（校验 `user_id` 归属，显式 `source_artifact_id` 同样校验），经现有 MinIO/store 读取，`backend/core/modules/agent_artifact/pdf_convert.py` 用 python-docx 解析标题/正文/表格/内嵌图片，reportlab 5.2.0 在内存重建 A4 PDF（CJK 字体优先 `msyh.ttc`/`simhei.ttf`，Linux Noto/WQY，缺失回退 `STSong-Light`），再复用 `_persist` 落 MinIO/DB 与现有 `artifact_view`、`files.ready` 卡片/`bind_message` 绑定。
+- **文件名/鉴权**：沿用源 docx 语义 stem + `.pdf`（源名是通用占位时用请求语义主题，显式“命名/另存为/文件名”优先请求名），继续复用 Item72 的非法字符清洗/限长/同会话 `_2` 防重名；下载与预览仍走现有归属鉴权接口。普通“生成新 PDF/Word+PDF”请求不触发转换。
+- **失败兜底**：无可用源 docx、越权/非 docx、读取/解析/转换失败或超过 30s 保护时返回结构化失败并继续原写码 PDF 路径，不卡住请求。
+- **写码上限**：`decision.ARTIFACT_CODE_MAX_TOKENS_DEFAULT` 由 8192 提高到 16384（`OPS_AGENT_CODE_MAX_TOKENS` 可覆盖，钳制 1024~32768）；`AsyncModelGateway.chat_stream_trace` 保留 `finish_reason`，`_write_code` 检测 `finish_reason=length` 或未闭合围栏截断后，下一轮自动调用 `next_artifact_code_max_tokens` 升限（至少翻倍/加 4096，封顶 32768），重试提示明确要求精简/复用/完整闭合并标注本轮 `max_tokens`；PDF/长报告系统提示增加精简约束。
+- **孤儿恢复**：确认 5904448 已有启动 `recover_orphan_runs()`（RUNNING/PENDING run 及残留 RUNNING node → FAILED `AGENT-1420`，清理 `lease_owner/lease_until`，含 `tests/test_item71_orphan_recovery.py`）已覆盖单 API 进程重启场景，未重复实现；启动测试回归通过。
+- **依赖**：`pyproject.toml` dependencies 增补 `reportlab>=5.0,<6`（本地 5.2.0 已验证 `msyh.ttc` 中文字体注册）；当前仓库无 `requirements*.txt`，部署依赖以 `pyproject.toml` 为准。
+- **测试命令**：
+  ```powershell
+  C:\Python314\python.exe -m pytest tests/test_item73_pdf_conversion.py tests/test_item73_max_tokens.py tests/test_item71_orphan_recovery.py -q
+  C:\Python314\python.exe -m pytest tests/test_item72_artifact_naming.py tests/test_item72_artifact_preview.py tests/test_item69_artifact_fixes.py -q
+  C:\Python314\python.exe tests/check_contracts.py
+  ```
+

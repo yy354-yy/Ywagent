@@ -51,7 +51,7 @@ ACTIONS: tuple[str, ...] = (
 ARTIFACT_TOOL = "artifact.python_generate"
 ARTIFACT_MAX_ROUNDS_DEFAULT = 3
 ARTIFACT_MAX_ROUNDS_HARD = 5
-ARTIFACT_CODE_MAX_TOKENS_DEFAULT = 8192
+ARTIFACT_CODE_MAX_TOKENS_DEFAULT = 16384
 ARTIFACT_CODE_MAX_TOKENS_MIN = 1024
 ARTIFACT_CODE_MAX_TOKENS_HARD = 32768
 
@@ -228,9 +228,10 @@ def artifact_max_rounds() -> int:
 
 
 def artifact_code_max_tokens() -> int:
-    """写码模型输出上限（OPS_AGENT_CODE_MAX_TOKENS，默认 8192，钳制 1024~32768）。
+    """写码模型输出上限（OPS_AGENT_CODE_MAX_TOKENS，默认 16384，钳制 1024~32768）。
 
-    Item69 根因：默认 4096 会把较长报告代码截断（未闭合围栏）。默认提高到 8192，
+    Item69 根因：默认 4096 会把较长报告代码截断（未闭合围栏），先提高到 8192；
+    Item73 继续提高到 16384，并配合截断/ finish_reason=length 后自动升限重试。
     允许按当前模型/部署能力通过环境变量调整，同时写码提示要求精简代码。
     """
     raw = os.environ.get("OPS_AGENT_CODE_MAX_TOKENS")
@@ -242,6 +243,18 @@ def artifact_code_max_tokens() -> int:
         return ARTIFACT_CODE_MAX_TOKENS_DEFAULT
     return max(ARTIFACT_CODE_MAX_TOKENS_MIN,
                min(value, ARTIFACT_CODE_MAX_TOKENS_HARD))
+
+
+def next_artifact_code_max_tokens(current: int | None = None) -> int:
+    """Item73：上一轮截断后下一轮升限，至少翻倍并留足余量，不超过硬上限。"""
+    base = artifact_code_max_tokens()
+    try:
+        cur = int(current) if current is not None else base
+    except (TypeError, ValueError):
+        cur = base
+    cur = max(ARTIFACT_CODE_MAX_TOKENS_MIN,
+              min(cur, ARTIFACT_CODE_MAX_TOKENS_HARD))
+    return min(max(cur * 2, cur + 4096), ARTIFACT_CODE_MAX_TOKENS_HARD)
 
 # 各工具必填参数提示（决策/续步提示词向模型说明；executor input_schema.required 的镜像）
 TOOL_PARAM_HINTS: dict[str, str] = {
