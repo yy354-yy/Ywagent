@@ -1,4 +1,4 @@
-"""agent_artifact.purge：到期智能体文件清理（beat 每日，q.maintenance）。
+"""agent_artifact.purge：到期智能体文件清理（beat 每 90 天，q.maintenance）。
 
 默认保留 90 天（OPS_AGENT_ARTIFACT_RETENTION_DAYS 可调）；先删除 MinIO 对象，
 再删除 agent_artifact 记录；对象删除失败时保留记录，下一轮自动重试。

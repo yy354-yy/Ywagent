@@ -76,7 +76,7 @@
 | --- | --- | --- |
 | `OPS_AGENT_ARTIFACT_BUCKET` | `agent-artifacts` | 产物 MinIO bucket（自动创建） |
 | `OPS_AGENT_ARTIFACT_SIGN_TTL_S` | `300` | 临时签名默认有效期秒（30–3600） |
-| `OPS_AGENT_ARTIFACT_RETENTION_DAYS` | `90` | 产物保留天数（1–3650）；到期后由每日 beat 任务清理 |
+| `OPS_AGENT_ARTIFACT_RETENTION_DAYS` | `90` | 产物保留天数（1–3650）；beat 每 90 天执行一次清理任务 |
 | `OPS_AGENT_ARTIFACT_PURGE_BATCH` | `200` | 清理任务每批处理行数（1–1000） |
 | `OPS_AGENT_ARTIFACT_MAX_FILES` | `20` | 单次产物文件数上限（硬顶 100） |
 | `OPS_AGENT_ARTIFACT_MAX_FILE_BYTES` | `20971520` | 单文件上限（硬顶 200MB） |
@@ -130,7 +130,7 @@
 3. **隔离门禁（P1 发布阻断，不可跳过）**：当前父进程（API/worker 内执行 run 的进程）与沙箱子进程同 OS 账号、持有 DB/MinIO/JWT/Redis 配置，开发 Windows 同账号属弱隔离；生产必须：Windows 使用独立低权限本地账号运行沙箱/父进程 + NTFS ACL 拒绝读取仓库、`config`、`.env`、密钥与备份目录 + 防火墙禁出站；或 Linux 使用专用低权限用户/独立容器（非 root、只读根文件系统、`--network=none` 或出站拒绝、cgroup v2 限内存/CPU/pids）+ 禁出站；禁止与 API 同账号/同权限运行。后续迭代迁独立执行 worker/队列。
 4. **权限与开关**：工具默认使用 `agent:chat`，旧助手（含已发布快照）未显式 `tool_enabled["artifact.python_generate"]=false` 时自动启用；生产仅向可信运维用户授予 `agent:chat`，不需要时显式关闭该工具；`signed-url` 返回短时 MinIO 预签名地址，MinIO 端点不得公网暴露/不得记录到日志或缓存，前端优先使用 Bearer 下载。
 5. **并发/超时/资源**：按容量设置 `OPS_AGENT_PY_TIMEOUT_S`（默认 120，上限 300）、`OPS_AGENT_PY_MAX_TIMEOUT_S=300`、`OPS_AGENT_PY_MAX_CONCURRENCY`（默认 1，最大 2）、`OPS_AGENT_CODE_MAX_ROUNDS`（默认 3，硬顶 5）、`OPS_AGENT_PY_MEMORY_MB`（默认 512，硬顶 4096）、`OPS_AGENT_PY_WORKSPACE_ROOT` 与 `OPS_AGENT_ARTIFACT_*` 限额；注意并发信号量仅进程内（多 API 实例不保证全局 1–2）、取消 run 不会立即杀子进程、Linux 正常退出不 killpg 后台子进程、Windows Job 缺 ActiveProcessLimit/JobMemory 且 Popen 后才 Assign、Linux rlimit 仅 AS/CPU（P1-2 遗留，上线前收口或书面接受）。
-6. **产物清理与生命周期**：默认保留 90 天（`OPS_AGENT_ARTIFACT_RETENTION_DAYS` 可调，1–3650）；`agent_artifact.purge` 每日 beat 仅扫描 `agent-artifact` 专用 bucket 且对象键以 `agent-artifacts/` 开头的过期记录，先严格删除 MinIO 对象、再删除 `agent_artifact` 行；明确排除知识库原件桶 `ops-originals`（键前缀 `knowledge/`），不会删除知识库源文件。对象删除失败时保留 DB 行由下一轮重试。清理不删除 `audit_log`，会话删除不会自动删除已生成产物；下载为整文件读入内存（单文件 ≤20MB），高并发场景需评估内存与限流。
+6. **产物清理与生命周期**：默认保留 90 天（`OPS_AGENT_ARTIFACT_RETENTION_DAYS` 可调，1–3650）；`agent_artifact.purge` 每 90 天由 beat 执行一次，仅扫描 `agent-artifact` 专用 bucket 且对象键以 `agent-artifacts/` 开头的过期记录，先严格删除 MinIO 对象、再删除 `agent_artifact` 行；明确排除知识库原件桶 `ops-originals`（键前缀 `knowledge/`），不会删除知识库源文件。对象删除失败时保留 DB 行由下一轮重试。清理不删除 `audit_log`，会话删除不会自动删除已生成产物；下载为整文件读入内存（单文件 ≤20MB），高并发场景需评估内存与限流。
 7. **验收与留证**：执行单轮真实 CHAT 冒烟（生成 docx/pptx/xlsx/中文图表、检查 SSE `files.ready`、历史 `artifacts`、鉴权下载与未认证 401/不存在 404），记录迁移/备份/清理/基线前后证据；本机已验证项与覆盖缺口（`signed-url`、失败重试/错误回传、非本人 token 404 仅单测覆盖，未做真实 E2E）见交付报告。
 
 ## 6. 测试与验证命令

@@ -55,7 +55,7 @@ BEAT_REGISTRY: list[BeatEntry] = [
     BeatEntry("absence_rule_evaluator", 0, "rule_version:{id}:asset:{id}:absence:{seq}", "同规则同资产单活", "backlog", "C", "M3"),
     BeatEntry("risk.forecast", 3600, "risk:{indicator}:{asset}:{hour}", "单活", "backlog", "C", "M4"),
     BeatEntry("risk.missed_scan", 3600, "risk:{indicator}:{asset}:{hour}", "单活", "backlog", "C", "M4"),
-    BeatEntry("agent_artifact.purge", 86400, "purge:agent_artifact:{date}", "单活", "latest", "C", "M4"),
+    BeatEntry("agent_artifact.purge", 90 * 86400, "purge:agent_artifact:{date}", "单活", "latest", "C", "M4"),
 ]
 
 # 任务码 → 登记项（ContextTask 单活锁接入用，M0-TK-08）
