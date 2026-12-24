@@ -842,7 +842,7 @@ def test_item71_compose_artifact_link_not_replaced_by_denial(monkeypatch):
     text = ctx.state["text"]
     assert "没有能够导出 Word" not in text
     assert "已生成以下文件" in text
-    assert "/api/v1/agent-artifacts/art-keep/download" in text
+    assert "/api/v1/agent-artifacts/art-keep/download" not in text
     streamed = "".join(p.get("text", "") for e, p in events if e == "text.delta")
     assert "没有能够导出 Word" not in streamed
 

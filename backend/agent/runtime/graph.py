@@ -270,21 +270,66 @@ class ComposeNode:
         pieces: list[str] = []
         reasoning_open = False
         try:
-            async for kind, delta in gateway.chat_stream_parts(messages, route_key=route_key):
-                if await ctx.check_cancel():   # 流内协作取消检查点（04 §11 RUNNING → CANCELED）
-                    raise Cancelled()
-                if kind == "reasoning":
-                    # 思考增量：正文未开始时实时展示；正文开始后前端自动收起
-                    if not buffered:
-                        reasoning_open = True
-                        ctx.emit("reasoning.delta", {"text": delta})
-                    continue
-                pieces.append(delta)
-                if stream_live:
+            trace = getattr(gateway, "chat_stream_trace", None)
+            if callable(trace):
+                # 正文回答同样受模型单次 max_tokens 限制；finish_reason=length 时
+                # 自动按“已输出内容 + 续写指令”继续，避免长回答停在一半。
+                active_messages = list(messages)
+                for continuation_round in range(4):
+                    finish_reason: str | None = None
+                    async for event in trace(active_messages, route_key=route_key):
+                        if await ctx.check_cancel():
+                            raise Cancelled()
+                        event_type = event.get("type")
+                        if event_type == "reasoning":
+                            delta = str(event.get("text") or "")
+                            if delta and not buffered:
+                                reasoning_open = True
+                                ctx.emit("reasoning.delta", {"text": delta})
+                            continue
+                        if event_type == "finish":
+                            finish_reason = str(event.get("finish_reason") or "stop")
+                            continue
+                        if event_type != "delta":
+                            continue
+                        delta = str(event.get("text") or "")
+                        if not delta:
+                            continue
+                        pieces.append(delta)
+                        if stream_live:
+                            if reasoning_open:
+                                reasoning_open = False
+                                ctx.emit("reasoning.done", {})
+                            ctx.emit("text.delta", {"text": delta})
+                    if (str(finish_reason or "").lower() != "length"
+                            or not pieces or continuation_round >= 3):
+                        break
                     if reasoning_open:
                         reasoning_open = False
                         ctx.emit("reasoning.done", {})
-                    ctx.emit("text.delta", {"text": delta})
+                    active_messages = [
+                        *active_messages,
+                        {"role": "assistant", "content": "".join(pieces)},
+                        {"role": "user", "content": (
+                            "上一条回答因输出长度上限在中途结束。请从最后一个字符处无缝继续，"
+                            "不要重复已经输出的内容，不要重新开头或另起客套话；直接续写到完整结束。")},
+                    ]
+            else:
+                async for kind, delta in gateway.chat_stream_parts(messages, route_key=route_key):
+                    if await ctx.check_cancel():   # 流内协作取消检查点（04 §11 RUNNING → CANCELED）
+                        raise Cancelled()
+                    if kind == "reasoning":
+                        # 思考增量：正文未开始时实时展示；正文开始后前端自动收起
+                        if not buffered:
+                            reasoning_open = True
+                            ctx.emit("reasoning.delta", {"text": delta})
+                        continue
+                    pieces.append(delta)
+                    if stream_live:
+                        if reasoning_open:
+                            reasoning_open = False
+                            ctx.emit("reasoning.done", {})
+                        ctx.emit("text.delta", {"text": delta})
         except (Cancelled, Revoked):
             raise
         except Exception:
@@ -302,7 +347,7 @@ class ComposeNode:
                     return
                 raise
             ctx.state["model_unavailable"] = True
-        text = "".join(pieces)
+        text = _strip_artifact_download_links("".join(pieces))
         if _contains_no_export_claim(text):
             logger.warning("compose output denied artifact capability; replaced with safe fallback")
             text = _safe_compose_export_fallback(ctx)
@@ -810,24 +855,47 @@ def is_artifact_output_truncated(text: str) -> bool:
 
 
 def _artifact_markdown_links(artifacts: list[dict[str, Any]]) -> str:
-    """最终回复固定追加的产物下载链接（确保卡片/链接不依赖模型是否提及）。"""
-    if not artifacts:
-        return ""
-    lines = ["", "", "**生成的文件：**"]
-    for item in artifacts:
-        if not isinstance(item, dict):
+    """兼容旧调用点：产物卡片已由前端渲染，正文不再重复追加 Markdown 地址列表。"""
+    return ""
+
+
+_ARTIFACT_DOWNLOAD_LINK_RE = re.compile(
+    r"\[([^\]\n]+)\]\(([^)\n]*?/api/v1/agent-artifacts/[^)\s]+/download[^)\n]*)\)")
+_ARTIFACT_DOWNLOAD_URL_RE = re.compile(
+    r"(?:https?://[^\s)]+)?/api/v1/agent-artifacts/[A-Za-z0-9_-]+/download(?:\?[^\s)]*)?")
+_DOWNLOAD_LEADIN_RE = re.compile(
+    r"^.{0,24}(?:可以|可|请|点击|直接|分别)?(?:直接|分别)?下载[：:]$")
+
+
+def _strip_artifact_download_links(text: str) -> str:
+    """去掉正文里的产物下载地址：前端已渲染可点击文件卡片，避免重复且无效的路径列表。"""
+    raw = str(text or "")
+    if "/api/v1/agent-artifacts/" not in raw:
+        return raw
+    kept: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if re.fullmatch(r"\*\*生成的文件[：:]?\*\*", stripped):
             continue
-        name = str(item.get("name") or item.get("filename") or "文件")
-        url = str(item.get("download_url") or "")
-        if not url and item.get("artifact_id"):
-            url = f"/api/v1/agent-artifacts/{item['artifact_id']}/download"
-        if not url:
+        if "/api/v1/agent-artifacts/" not in line:
+            kept.append(line)
             continue
-        safe_name = name.replace("\\", "\\\\").replace("]", "\\]")
-        size = item.get("size")
-        suffix = f"（{int(size)} B）" if isinstance(size, (int, float)) else ""
-        lines.append(f"- [{safe_name}]({url}){suffix}")
-    return "\n".join(lines) if len(lines) > 3 else ""
+        is_bullet = bool(re.match(r"^\s*[-*+]\s+", line))
+        if is_bullet:
+            # 整行用于罗列文件下载项时直接丢弃（文件卡片已提供下载按钮）。
+            continue
+        inline = _ARTIFACT_DOWNLOAD_LINK_RE.sub(r"\1", line)
+        if inline == line:
+            inline = _ARTIFACT_DOWNLOAD_URL_RE.sub("", inline)
+            residual = inline.strip(" \t-—:：。；;，,")
+            if not residual or re.fullmatch(
+                    r"(?:下载地址|下载链接|文件地址|地址|链接)[：:]?", residual):
+                continue
+        if re.fullmatch(r"\s*[\-*+]?\s*", inline):
+            continue
+        kept.append(inline)
+    kept = [line for line in kept if not _DOWNLOAD_LEADIN_RE.match(line.strip())]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
 def _artifact_intro_text(title: str) -> str:
@@ -1268,12 +1336,12 @@ def _fallback_extract_report_data(history_text: str, title: str) -> dict[str, An
                     "labels": [str(i + 1) for i in range(len(series_values))],
                     "series": [{"name": metric_name or "数值", "data": series_values}],
                 })
-    if len(charts) < 3:
+    if len(charts) < 6:
         charts.extend(_fallback_charts_from_tables(
-            tables, title_text, 3 - len(charts)))
-    if len(charts) < 3:
-        charts.extend(metric_extras[:3 - len(charts)])
-    charts = charts[:3]
+            tables, title_text, 6 - len(charts)))
+    if len(charts) < 6:
+        charts.extend(metric_extras[:6 - len(charts)])
+    charts = charts[:6]
 
     if not paragraphs and not tables and not sources:
         return {}
@@ -1303,6 +1371,23 @@ def _wants_docx_fallback(instruction: str, title: str) -> bool:
     if other and not has_word:
         return False
     return has_word or ("报告" in text and not other)
+
+
+def _wants_word_export_fastpath(instruction: str) -> bool:
+    """把上文报告导出 Word（可同时要 PDF）时直接走确定性排版，不再让模型写长脚本。
+
+    其他格式（PPT/Excel/CSV/图片）保持原模型写码路径，避免误伤复杂产物。
+    """
+    text = str(instruction or "").lower()
+    if not re.search(r"(?:word|docx|文档)", text):
+        return False
+    return not any(token in text for token in (
+        "pptx", ".ppt", "ppt", "powerpoint", "excel", "xlsx", ".xls", "csv",
+        ".png", ".jpg", "jpeg"))
+
+
+def _instruction_wants_pdf(instruction: str) -> bool:
+    return bool(re.search(r"pdf", str(instruction or ""), re.IGNORECASE))
 
 
 _FALLBACK_DOCX_SCRIPT = r'''# -*- coding: utf-8 -*-
@@ -1447,6 +1532,10 @@ def main():
     for index, chart in enumerate(DATA.get("charts") or [], 1):
         path = _save_chart(chart, index)
         if path and os.path.exists(path):
+            chart_heading = document.add_heading(
+                str(chart.get("title") or f"图表 {index}"), level=2)
+            for run in chart_heading.runs:
+                _set_run_font(run, "Microsoft YaHei")
             try:
                 document.add_picture(path, width=Inches(6))
             except Exception:
@@ -1605,6 +1694,7 @@ class ArtifactGenerateNode:
         rounds_used = 0
         success_code = ""
         converted = False
+        fastpath_done = False
         # Item73：把上文已有 docx 转 PDF 时，后端确定性读取+reportlab 重建，
         # 不走模型写长代码；无源/失败/超时回退原写码 PDF 路径。
         if (enabled.get(ARTIFACT_TOOL) is not False
@@ -1636,7 +1726,102 @@ class ArtifactGenerateNode:
                     "docx to pdf conversion fallback run=%s reason=%s",
                     ctx.run_pk, conversion.get("error_reason")
                     if isinstance(conversion, dict) else "invalid")
-        for round_no in ([] if converted else range(1, max_rounds + 1)):
+        # 性能优化：把上文报告导出 Word（可同时要 PDF）时，确定性模板直接排版，
+        # 不再让模型写几千行生成脚本。此前一次 156s 生成中约 150s 花在两次写码模型调用。
+        if (not converted and enabled.get(ARTIFACT_TOOL) is not False
+                and not is_docx_to_pdf_conversion_request(instruction)
+                and _wants_word_export_fastpath(instruction)):
+            fast_code = build_fallback_artifact_code(instruction, title, history_text)
+            if fast_code:
+                if await ctx.check_cancel():
+                    raise Cancelled()
+                fast_attempt: dict[str, Any] = {
+                    "round": 0, "ok": False, "fastpath": True,
+                }
+                fast_args: dict[str, Any] = {
+                    "code": fast_code, "title": title, "filename": title}
+                if isinstance(timeout_s, (int, float)) and timeout_s > 0:
+                    fast_args["timeout_s"] = timeout_s
+                try:
+                    fast_result = await self.executor.execute(
+                        ARTIFACT_TOOL, fast_args, ctx.run_token, run_id=ctx.run_pk,
+                        enabled=enabled.get(ARTIFACT_TOOL) is not False)
+                except (Cancelled, Revoked):
+                    raise
+                except ApiError as exc:
+                    last_error = _artifact_error_message(exc)
+                    fast_attempt.update({"error": last_error, "stderr": str(exc.code)})
+                    attempts.append(fast_attempt)
+                    ctx.emit("tool.completed", {
+                        "tool_name": ARTIFACT_TOOL, "status": "FAILED",
+                        "error_code": exc.code,
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    last_error = "文件生成执行失败，请稍后重试"
+                    fast_attempt.update({"error": last_error, "stderr": type(exc).__name__})
+                    attempts.append(fast_attempt)
+                    logger.warning("artifact fastpath tool crashed",
+                                   exc_info=True)
+                    ctx.emit("tool.completed", {
+                        "tool_name": ARTIFACT_TOOL, "status": "FAILED",
+                        "error_code": "COMMON-0500",
+                    })
+                else:
+                    fast_body = (fast_result.get("result")
+                                 if isinstance(fast_result, dict) else {})
+                    fast_body = fast_body if isinstance(fast_body, dict) else {}
+                    fast_got = (fast_body.get("artifacts")
+                                if isinstance(fast_body.get("artifacts"), list) else [])
+                    fast_ok = bool(fast_body.get("ok")) and bool(fast_got)
+                    fast_attempt.update({
+                        "ok": fast_ok,
+                        "error": "" if fast_ok else str(
+                            fast_body.get("message") or "文件生成失败"),
+                        "stderr": str(fast_body.get("stderr") or "")[-4000:],
+                        "exit_code": fast_body.get("exit_code"),
+                        "timed_out": bool(fast_body.get("timed_out")),
+                        "error_reason": fast_body.get("error_reason"),
+                    })
+                    attempts.append(fast_attempt)
+                    ctx.emit("tool.completed", {
+                        "tool_name": ARTIFACT_TOOL, "status": "OK" if fast_ok else "FAILED",
+                        "duration_ms": fast_result.get("duration_ms"),
+                        "summary": fast_result.get("summary"),
+                    })
+                    if fast_ok:
+                        artifacts = [dict(a) for a in fast_got if isinstance(a, dict)]
+                        fastpath_done = True
+                        success_code = fast_code
+                        last_error = ""
+                        ctx.state["artifact_fastpath"] = True
+                        if _instruction_wants_pdf(instruction):
+                            if await ctx.check_cancel():
+                                raise Cancelled()
+                            fast_conv = await self._try_convert_docx_to_pdf(
+                                ctx, instruction, title)
+                            if (isinstance(fast_conv, dict) and fast_conv.get("ok")
+                                    and isinstance(fast_conv.get("artifacts"), list)):
+                                got_pdf = [dict(a) for a in fast_conv.get("artifacts") or []
+                                           if isinstance(a, dict)]
+                                if got_pdf:
+                                    artifacts.extend(got_pdf)
+                                    fast_attempt["conversion"] = True
+                                    ctx.state["artifact_converted"] = True
+                                    ctx.state["artifact_source_artifact_id"] = (
+                                        fast_conv.get("source_artifact_id"))
+                                    ctx.state["artifact_conversion_ms"] = (
+                                        fast_conv.get("duration_ms"))
+                            else:
+                                ctx.state["artifact_conversion_fallback"] = True
+                                logger.info(
+                                    "word fastpath pdf conversion fallback run=%s reason=%s",
+                                    ctx.run_pk,
+                                    fast_conv.get("error_reason")
+                                    if isinstance(fast_conv, dict) else "invalid")
+                    else:
+                        last_error = str(fast_body.get("message") or "文件生成失败")
+        for round_no in ([] if (converted or fastpath_done)
+                         else range(1, max_rounds + 1)):
             if await ctx.check_cancel():
                 raise Cancelled()
             rounds_used = round_no

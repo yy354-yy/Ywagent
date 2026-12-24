@@ -1554,7 +1554,12 @@ class AsyncModelGateway(ModelGateway):
                     choice = ((chunk.get("choices") or [{}])[0] or {})
                     if choice.get("finish_reason") is not None:
                         finish_reason = str(choice.get("finish_reason"))
-                    piece = (choice.get("delta") or {}).get("content") or ""
+                    delta_obj = choice.get("delta") or {}
+                    reasoning = delta_obj.get("reasoning_content") or ""
+                    if reasoning:
+                        completion_chars += len(reasoning)
+                        yield {"type": "reasoning", "text": reasoning}
+                    piece = delta_obj.get("content") or ""
                     if piece:
                         completion_chars += len(piece)
                         yield {"type": "delta", "text": piece}

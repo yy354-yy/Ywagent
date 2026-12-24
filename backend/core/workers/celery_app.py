@@ -1,4 +1,4 @@
-﻿"""Celery 应用实例（01 §6 进程模型：worker/beat 同一镜像不同启动命令）。
+"""Celery 应用实例（01 §6 进程模型：worker/beat 同一镜像不同启动命令）。
 
 broker 取 OPS_REDIS_URL；缺省内存 broker 仅供本地骨架自检，生产必须配置 Redis。
 """
@@ -33,6 +33,7 @@ celery_app.conf.update(
     beat_schedule={
         **build_beat_schedule(),
         "document.index_consistency": build_beat_schedule("M2")["document.index_consistency"],
+        "agent_artifact.purge": build_beat_schedule("M4")["agent_artifact.purge"],
     },
     broker_transport_options={"visible_timeout": 3600} if settings.redis_url else {},
 )

@@ -86,6 +86,10 @@ class ArtifactStore:
         except Exception:  # noqa: BLE001
             logger.warning("remove artifact object failed key=%s", key, exc_info=True)
 
+    def remove_object_strict(self, key: str) -> None:
+        """严格删除对象：失败上抛，供到期清理任务决定是否保留 DB 记录重试。"""
+        self._client.remove_object(self.bucket, key)
+
     def presigned_get_url(self, key: str, expires_seconds: int = 300) -> str:
         """生成短时临时下载签名 URL（不公开 bucket；仅持签名可读）。"""
         from datetime import timedelta

@@ -18,7 +18,7 @@ from datetime import timedelta
 from typing import Any
 from urllib.parse import quote
 
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 
 from backend.core.infrastructure.agent_artifact import (
     ArtifactData,
@@ -49,10 +49,32 @@ ARTIFACT_BUCKET_DEFAULT = "agent-artifacts"
 DEFAULT_SIGN_TTL_S = 300
 MAX_SIGN_TTL_S = 3600
 DEFAULT_STDERR_CHARS = 1500
+DEFAULT_RETENTION_DAYS = 90
+DEFAULT_PURGE_BATCH = 200
+MAX_PURGE_BATCH = 1000
 
 
 def artifact_bucket() -> str:
     return os.environ.get("OPS_AGENT_ARTIFACT_BUCKET") or ARTIFACT_BUCKET_DEFAULT
+
+
+def artifact_retention_days() -> int:
+    """产物保留天数（默认 90 天，允许 1–3650 天）。"""
+    raw = os.environ.get("OPS_AGENT_ARTIFACT_RETENTION_DAYS")
+    try:
+        value = int(str(raw).strip()) if raw else DEFAULT_RETENTION_DAYS
+    except (TypeError, ValueError):
+        return DEFAULT_RETENTION_DAYS
+    return max(1, min(value, 3650))
+
+
+def artifact_purge_batch() -> int:
+    raw = os.environ.get("OPS_AGENT_ARTIFACT_PURGE_BATCH")
+    try:
+        value = int(str(raw).strip()) if raw else DEFAULT_PURGE_BATCH
+    except (TypeError, ValueError):
+        return DEFAULT_PURGE_BATCH
+    return max(1, min(value, MAX_PURGE_BATCH))
 
 
 def sign_ttl_s() -> int:
@@ -87,6 +109,11 @@ class AgentArtifactService:
         if self._store_obj is not None:
             return self._store_obj
         return ArtifactStore(self._bucket or artifact_bucket())
+
+    def _store_for_bucket(self, bucket: str | None) -> Any:
+        if self._store_obj is not None:
+            return self._store_obj
+        return ArtifactStore(bucket or self._bucket or artifact_bucket())
 
     def _runner_obj(self) -> SandboxRunner:
         if self._runner is not None:
@@ -441,6 +468,74 @@ class AgentArtifactService:
             **info,
             "download_url": f"/api/v1/agent-artifacts/{row.public_id}/download",
             "preview_url": f"/api/v1/agent-artifacts/{row.public_id}/preview",
+        }
+
+    # ---- 到期产物清理 --------------------------------------------------------
+
+    def purge_expired(
+        self, *, retention_days: int | None = None,
+        batch_size: int | None = None,
+    ) -> dict[str, Any]:
+        """清理超过保留期的产物：先严格删 MinIO 对象，再删 DB 行。
+
+        默认保留 90 天；对象删除失败时保留 DB 行，下一轮自动重试。
+        按 artifact_id 游标分页，单次任务清理完所有到期记录。
+        """
+        days = artifact_retention_days() if retention_days is None else int(retention_days)
+        days = max(1, min(days, 3650))
+        size = artifact_purge_batch() if batch_size is None else int(batch_size)
+        size = max(1, min(size, MAX_PURGE_BATCH))
+        cutoff = utcnow() - timedelta(days=days)
+        last_id = 0
+        scanned = 0
+        deleted = 0
+        failed = 0
+        while True:
+            with self._session() as session:
+                rows = session.execute(text(
+                    "SELECT artifact_id, public_id, bucket, object_key "
+                    "FROM public.agent_artifact "
+                    "WHERE created_at < :cutoff AND artifact_id > :last_id "
+                    "ORDER BY artifact_id LIMIT :limit"
+                ), {"cutoff": cutoff, "last_id": last_id, "limit": size}).mappings().all()
+            if not rows:
+                break
+            for row in rows:
+                scanned += 1
+                artifact_id = int(row["artifact_id"])
+                last_id = artifact_id
+                try:
+                    store = self._store_for_bucket(row.get("bucket"))
+                    remover = getattr(store, "remove_object_strict", None)
+                    if callable(remover):
+                        remover(str(row["object_key"]))
+                    else:
+                        store.remove_object(str(row["object_key"]))
+                except Exception:  # noqa: BLE001 —— 保留 DB 行，下轮重试
+                    failed += 1
+                    logger.warning(
+                        "artifact purge object delete failed id=%s key=%s",
+                        row.get("public_id"), row.get("object_key"), exc_info=True)
+                    continue
+                try:
+                    with self._session() as session, session.begin():
+                        session.execute(delete(AgentArtifact).where(
+                            AgentArtifact.artifact_id == artifact_id))
+                    deleted += 1
+                except Exception:  # noqa: BLE001 —— 对象已删，下轮会删除 DB 行
+                    failed += 1
+                    logger.warning(
+                        "artifact purge row delete failed id=%s",
+                        row.get("public_id"), exc_info=True)
+            if len(rows) < size:
+                break
+        return {
+            "retention_days": days,
+            "cutoff": cutoff.isoformat(),
+            "batch_size": size,
+            "scanned": scanned,
+            "deleted": deleted,
+            "failed": failed,
         }
 
     # ---- Item73：确定性 docx → PDF 转换 --------------------------------------
