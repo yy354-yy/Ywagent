@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import type { HistoryFile, SavedFile } from '@/composables/conversationFiles'
 import { ApiClientError, fetchOriginal, request } from '@/api/client'
 import type { Citation } from '@/api/types'
+import type { ChatFileItem } from '@/utils/chatFiles'
 import { useSessionStore } from '@/stores/session'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import CitationDetail from './CitationDetail.vue'
@@ -13,6 +14,7 @@ type Tab = {
   id: string; name: string; file?: File; text?: string; source?: Citation; target?: ReaderTarget
   hidden?: boolean; error?: string; loading?: boolean; request?: AbortController; locked?: boolean
   history?: HistoryFile; legacy?: boolean
+  artifact?: ChatFileItem; loader?: (signal: AbortSignal) => Promise<File>
   state: ReaderState
 }
 const props = defineProps<{ history?: HistoryFile[]; files?: Array<File | {file: File; text?: string}> }>()
@@ -87,12 +89,52 @@ function select(t: Tab) {
   visible.value = true
   if (t.history && !t.file && !t.loading && !t.locked && !t.legacy) void original(t)
   if (t.source && !t.file && !t.loading && !t.locked) void original(t)
+  if (t.artifact && !t.file && !t.loading && !t.locked && !t.error) void loadArtifact(t)
   void nextTick(() => root.value?.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest',inline:'nearest'}))
 }
 function add(id: string, name: string, file?: File) {
   const t = reactive<Tab>({ id, name, file, state: {} })
   tabs.push(t)
   return t
+}
+/** Item72：生成文件走鉴权下载拉取内存 File 后复用阅读区；不跳转对象存储链接。 */
+async function loadArtifact(t: Tab) {
+  if (!t.loader || t.loading || t.locked) return
+  t.error = ''
+  const controller = t.request = new AbortController()
+  t.loading = true
+  try {
+    const file = await t.loader(controller.signal)
+    if (controller.signal.aborted) return
+    t.file = file
+    t.text = undefined
+    t.legacy = false
+  } catch (err) {
+    if (controller.signal.aborted) return
+    const status = err instanceof ApiClientError ? err.status : 0
+    t.locked = status === 401 || status === 403
+    if (t.locked) t.file = undefined
+    if (t.locked) t.error = '无权预览该文件。'
+    else if (status === 404 || status === 410) t.error = '文件不存在或已失效，无法预览。'
+    else if (err instanceof Error && !(err instanceof ApiClientError) && err.message) t.error = err.message
+    else t.error = '加载文件预览失败，请重试。'
+  } finally {
+    if (!controller.signal.aborted) t.loading = false
+  }
+}
+function openArtifact(file: ChatFileItem, loader: (signal: AbortSignal) => Promise<File>) {
+  const id = `artifact-${file.id}`
+  const tab = tabs.find(t => t.id === id) ?? add(id, file.name)
+  tab.artifact = file
+  tab.loader = loader
+  tab.name = file.name
+  tab.hidden = false
+  if (!tab.file) {
+    tab.error = ''
+    tab.locked = false
+    void loadArtifact(tab)
+  }
+  select(tab)
 }
 function preview(file: File, text?: string, target?: Omit<ReaderTarget, 'nonce'>) {
   const tab = tabs.find(t => t.file === file) ?? add(`file-${++serial}`, file.name, file)
@@ -238,7 +280,7 @@ watch(modal, (enabled, _, cleanup) => {
     if (previous?.isConnected) previous.focus({preventScroll:true})
   })
 }, {flush:'post'})
-defineExpose({ preview, cite, openHistory, openFiles, toggle, reset, visible, hasFiles })
+defineExpose({ preview, openArtifact, cite, openHistory, openFiles, toggle, reset, visible, hasFiles })
 </script>
 <template>
   <Teleport to="body" :disabled="!modal">
@@ -276,8 +318,8 @@ defineExpose({ preview, cite, openHistory, openFiles, toggle, reset, visible, ha
         <CitationDetail v-if="!t.locked && t.source && (t.source.chunk_id!=null || t.source.chunk_seq!=null)" :source="t.source" @located="(text,page)=>located(t,text,page)" />
         <p v-if="t.legacy" role="status">{{ t.file ? '旧会话未保留原件，以下是当时保存的解析正文，可能不完整。' : '旧会话仅保留了附件名，没有可恢复的原件。请从本地重新选择文件。' }}</p>
         <button v-if="t.legacy && !t.file" @click="picker?.click()">打开本地文件</button>
-        <p v-if="t.loading" role="status">{{t.file?'正在下载…':'正在读取原件…'}}</p>
-        <p v-if="t.error" role="alert">{{t.error}} <button v-if="!t.locked" @click="original(t,!!t.file)">重试</button></p>
+        <p v-if="t.loading" role="status">{{t.artifact?'正在加载文件预览…':t.file?'正在下载…':'正在读取原件…'}}</p>
+        <p v-if="t.error" role="alert">{{t.error}} <button v-if="!t.locked" @click="t.artifact ? loadArtifact(t) : original(t,!!t.file)">重试</button></p>
         <FileReaderPane v-if="t.file" :file="t.file" :text="t.text" :target="t.target" :state="t.state" :active="visible && current===t.id" />
       </section>
     </aside>

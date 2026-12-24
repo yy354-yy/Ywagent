@@ -2,7 +2,7 @@
 import { computed, inject, onUnmounted, provide, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
 import { useConversationFiles } from '@/composables/conversationFiles'
 import { makeRequestId, request } from '@/api/client'
-import { cancelRun as cancelRunApi, downloadChatFile, downloadConversationAttachment, fetchConversationMessages, selectCandidateSet } from '@/api/endpoints'
+import { cancelRun as cancelRunApi, downloadChatFile, downloadConversationAttachment, fetchConversationMessages, previewChatFile, selectCandidateSet } from '@/api/endpoints'
 import { MOCK_RUN_ID } from '@/api/mock'
 import type { PreparedAttachment } from '@/composables/attachmentQueue'
 import ContentDock from '@/components/chat/ContentDock.vue'
@@ -60,6 +60,11 @@ async function downloadFileCard(file: ChatFileItem) {
   }
 }
 function preview(file: File, text?: string) { dock.value?.preview(file, text) }
+/** Item72：点击生成文件卡片，经鉴权下载端点拉取内容并在右侧工作区预览，不跳对象存储 URL。 */
+function previewFileCard(file: ChatFileItem) {
+  if (file.status !== 'ready' || !file.downloadable) return
+  dock.value?.openArtifact(file, signal => previewChatFile(file, signal))
+}
 function getParts(id: string) {
   return id === 'pending' ? pending.value?.parts ?? [] : sent.get(id) ?? []
 }
@@ -343,7 +348,7 @@ async function cancelRun() {
           <PanelRight :size="19" />
         </button>
       </header>
-      <MessageStream :sending="!!pending" :downloading-file-id="downloadingFileId" @locate="locateLog" @select-candidate="selectCandidate" @cite="dock?.cite($event)" @download-file="downloadFileCard" @file-error="showFileError">
+      <MessageStream :sending="!!pending" :downloading-file-id="downloadingFileId" @locate="locateLog" @select-candidate="selectCandidate" @cite="dock?.cite($event)" @preview-file="previewFileCard" @download-file="downloadFileCard" @file-error="showFileError">
         <template #welcome>
           <div class="welcome-title">
             <img src="/ops-logo.png" width="54" height="54" alt="" />

@@ -21,6 +21,7 @@ const emit = defineEmits<{
   selectCandidate: [setId: string, index: number]
   cite: [source: Citation]
   locate: [messageId: string, file: string, line: number]
+  previewFile: [file: ChatFileItem]
   downloadFile: [file: ChatFileItem]
   fileError: [message: string]
 }>()
@@ -83,7 +84,7 @@ watch([() => session.sessionId, () => session.messages.length], ([id], [old]) =>
                   @select="(id,index) => emit('selectCandidate',id,index)" />
                 <div v-else-if="part.kind === 'files' && visibleFiles(part.files).length" class="file-cards">
                   <ChatFileCard v-for="file in visibleFiles(part.files)" :key="file.id" :file="file"
-                    :downloading="downloadingFileId === file.id" @download="emit('downloadFile', $event)" />
+                    :downloading="downloadingFileId === file.id" @preview="emit('previewFile', $event)" @download="emit('downloadFile', $event)" />
                 </div>
               </template>
             </template>

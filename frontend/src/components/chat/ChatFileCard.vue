@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { CircleAlert, Download, FileArchive, FileImage, FileSpreadsheet, FileText, LoaderCircle, RotateCw } from 'lucide-vue-next'
+import { CircleAlert, Download, Eye, FileArchive, FileImage, FileSpreadsheet, FileText, LoaderCircle, RotateCw } from 'lucide-vue-next'
 import type { ChatFileItem } from '@/utils/chatFiles'
 
 const props = defineProps<{
@@ -8,7 +8,7 @@ const props = defineProps<{
   downloading?: boolean
   retryable?: boolean
 }>()
-const emit = defineEmits<{ download: [file: ChatFileItem]; retry: [file: ChatFileItem] }>()
+const emit = defineEmits<{ preview: [file: ChatFileItem]; download: [file: ChatFileItem]; retry: [file: ChatFileItem] }>()
 
 const icon = computed(() => {
   if (props.file.failed) return CircleAlert
@@ -19,6 +19,7 @@ const icon = computed(() => {
 })
 const meta = computed(() => [props.file.typeLabel, props.file.sizeText].filter(Boolean).join(' · '))
 const canDownload = computed(() => props.file.status === 'ready' && props.file.downloadable && !props.downloading)
+const canPreview = computed(() => props.file.status === 'ready' && props.file.downloadable && !props.file.generating && !props.file.failed)
 const downloadTitle = computed(() => {
   if (props.downloading) return '正在下载…'
   if (props.file.status === 'generating') return '文件生成后可下载'
@@ -26,6 +27,9 @@ const downloadTitle = computed(() => {
   if (!props.file.downloadable) return '暂无下载地址'
   return `下载 ${props.file.name}`
 })
+function preview() {
+  if (canPreview.value) emit('preview', props.file)
+}
 function download() {
   if (canDownload.value) emit('download', props.file)
 }
@@ -34,20 +38,27 @@ function download() {
 <template>
   <div class="chat-file-card" :class="[`is-${file.status}`, `kind-${file.kind}`]" :data-status="file.status" :data-kind="file.kind"
     role="group" :aria-label="`文件 ${file.name}`" :aria-busy="file.generating || undefined">
-    <span class="file-icon" aria-hidden="true">
-      <LoaderCircle v-if="file.generating" class="spin" :size="20" />
-      <component :is="icon" v-else :size="20" />
-    </span>
-    <span class="file-info">
-      <strong class="file-name" :title="file.name">{{ file.name }}</strong>
-      <span class="file-meta">
-        <span v-if="meta" class="file-type">{{ meta }}</span>
-        <span class="file-status" :class="`status-${file.status}`" role="status">
-          <LoaderCircle v-if="file.generating" class="spin" :size="11" aria-hidden="true" />
-          {{ file.statusText }}
+    <button type="button" class="file-open" :disabled="!canPreview"
+      :aria-label="canPreview ? `预览 ${file.name}` : `${file.name} 暂不可预览`"
+      :title="canPreview ? '点击在工作区预览' : '文件生成完成后可预览'" @click="preview">
+      <span class="file-icon" aria-hidden="true">
+        <LoaderCircle v-if="file.generating" class="spin" :size="20" />
+        <component :is="icon" v-else :size="20" />
+      </span>
+      <span class="file-info">
+        <strong class="file-name" :title="file.name">{{ file.name }}</strong>
+        <span class="file-meta">
+          <span v-if="meta" class="file-type">{{ meta }}</span>
+          <span class="file-status" :class="`status-${file.status}`" role="status">
+            <LoaderCircle v-if="file.generating" class="spin" :size="11" aria-hidden="true" />
+            {{ file.statusText }}
+          </span>
         </span>
       </span>
-    </span>
+      <span v-if="canPreview" class="file-preview-hint" aria-hidden="true">
+        <Eye :size="14" /><span>预览</span>
+      </span>
+    </button>
     <span class="file-actions">
       <button v-if="file.failed && retryable" type="button" class="icon-btn" :aria-label="`重试生成 ${file.name}`" title="重新生成" @click="emit('retry', file)">
         <RotateCw :size="16" />
@@ -65,7 +76,7 @@ function download() {
 <style scoped>
 .chat-file-card {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   width: min(360px, 100%);
@@ -82,9 +93,36 @@ function download() {
 .chat-file-card:hover { border-color: var(--line-strong); }
 .chat-file-card.is-failed { border-color: color-mix(in srgb, var(--danger, var(--sev)) 52%, var(--line)); }
 .chat-file-card.is-generating { border-style: dashed; }
+.file-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 2px;
+  text-align: left;
+  color: inherit;
+}
+.file-open:enabled { cursor: pointer; }
+.file-open:disabled { cursor: default; }
+.file-open:enabled:hover .file-name { color: var(--brand); }
+.file-preview-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  margin-left: auto;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--brand);
+  background: var(--brand-soft);
+  white-space: nowrap;
+}
 .file-icon {
   display: grid;
   place-items: center;
+  flex: none;
   width: 38px;
   height: 38px;
   border-radius: 10px;
@@ -127,7 +165,7 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 }
 .download-btn:enabled:hover { border-color: var(--brand); background: color-mix(in srgb, var(--brand-soft) 45%, var(--surface)); }
 .download-btn:disabled { cursor: not-allowed; opacity: 0.5; color: var(--text-muted, var(--txt-2)); }
-.file-error { grid-column: 2 / -1; margin: 2px 0 0; font-size: 12px; line-height: 17px; color: var(--danger, var(--sev)); overflow-wrap: anywhere; }
+.file-error { grid-column: 1 / -1; margin: 2px 0 0; font-size: 12px; line-height: 17px; color: var(--danger, var(--sev)); overflow-wrap: anywhere; }
 .spin { animation: file-spin 0.9s linear infinite; }
 @keyframes file-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {

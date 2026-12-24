@@ -1,7 +1,7 @@
 /* 真实后端端点封装（VITE_USE_MOCK=false 时由 store 调用）
  * 端点：07-接口契约 §2.0 / §3.x；错误信封经 client.ts 抛 ApiClientError */
-import { downloadFile, request, requestForm, serialize } from './client'
-import { resolveChatFileDownload, type ChatFileContext, type ChatFileItem } from '@/utils/chatFiles'
+import { downloadFile, fetchOriginal, request, requestForm, serialize } from './client'
+import { chatFilePreviewPath, resolveChatFileDownload, type ChatFileContext, type ChatFileItem } from '@/utils/chatFiles'
 import type {
   AlertSourceBody,
   AlertSourceDto,
@@ -1642,6 +1642,20 @@ export async function downloadChatFile(file: ChatFileItem, ctx: ChatFileContext 
     }
   }
   throw new Error(plan.reason || '该文件暂不支持下载')
+}
+
+/**
+ * Item72：鉴权拉取生成文件内容用于工作区预览。
+ * 只请求 /api/v1/agent-artifacts/{id}/download（Bearer），不打开/暴露对象存储签名 URL。
+ */
+export async function previewChatFile(file: ChatFileItem, signal?: AbortSignal): Promise<File> {
+  const path = chatFilePreviewPath(file)
+  if (!path) throw new Error('该文件暂不支持在线预览，请下载原件查看。')
+  const res = await fetchOriginal(path, signal)
+  const blob = await res.blob()
+  if (!blob.size) throw new Error('文件内容为空，无法预览。')
+  const type = file.mimeType || (blob.type && blob.type !== 'application/octet-stream' ? blob.type : '')
+  return new File([blob], file.name || '未命名文件', { type })
 }
 
 /* ---- 历史会话留存（管理中心 · audit:read，跨用户只读） ---- */
