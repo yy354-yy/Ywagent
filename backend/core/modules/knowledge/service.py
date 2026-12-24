@@ -2752,6 +2752,8 @@ class KnowledgeService:
         ks = _get_knowledge_set(session, ks_id)
         # 只有“仍启用”的成员才拦截删除：文档下架后版本为 DEPRECATED，
         # 成员行按三通道分离规范保持 ACTIVE，但不应再阻塞知识库删除。
+        # 同理，上传/解析失败且没有活动版本的成员不属于可检索文档；
+        # 删除知识库只清理成员关系并保留失败文档本体，不应因历史失败版本被永久卡住。
         active_members = int(session.scalar(
             select(func.count()).select_from(KnowledgeSetMember)
             .join(DocumentVersion,
@@ -2759,7 +2761,7 @@ class KnowledgeService:
             .where(
                 KnowledgeSetMember.ks_id == ks_id,
                 KnowledgeSetMember.status == "ACTIVE",
-                DocumentVersion.status != "DEPRECATED")
+                DocumentVersion.status.not_in(("DEPRECATED", "FAILED")))
         ) or 0)
         if active_members:
             raise ApiError("COMMON-0409", details={

@@ -228,14 +228,22 @@ class ModelGateway:
                     params=dict(config.params_json or {}),
                 )
 
-        # 环境变量兜底（部署一条命令可配）
-        base_url = self._settings.llm_base_url
-        model_name = getattr(self._settings, "llm_model", None)
+        # 环境变量兜底（部署一条命令可配）。
+        # Embedding 有独立配置时必须优先使用它，不能回落 CHAT 的
+        # OPS_LLM_*（DeepSeek /chat 服务不实现 /embeddings）。
+        if capability == CAPABILITY_EMBEDDING:
+            base_url = self._settings.embed_base_url
+            model_name = self._settings.embed_model
+            api_key = self._settings.embed_api_key
+        else:
+            base_url = self._settings.llm_base_url
+            model_name = getattr(self._settings, "llm_model", None)
+            api_key = self._settings.llm_api_key
         if base_url and model_name:
             return ResolvedRoute(
                 base_url=base_url.rstrip("/"),
                 model_name=model_name,
-                api_key=self._settings.llm_api_key,
+                api_key=api_key,
                 config_id=None,
                 route_key=route_key,
                 source="env",

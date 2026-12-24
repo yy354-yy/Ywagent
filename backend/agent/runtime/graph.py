@@ -608,6 +608,26 @@ def _tool_failure(exc: ApiError) -> str:
         }.get(reason, "当前角色没有执行该操作的权限。")
     if exc.code == "TOOL-1403":
         return "当前智能体未启用该工具，或角色没有获得工具授权。"
+    if exc.code == "COMMON-0422":
+        # 参数校验失败需要可自纠：把字段与候选清单原样回给模型，
+        # 否则模型只能看到笼统的“查询失败”，无法为下一次调用补上正确参数。
+        details = exc.details if isinstance(exc.details, dict) else {}
+        if details.get("field") == "datasource_id":
+            cands = details.get("candidates") if isinstance(details.get("candidates"), list) else []
+            items = []
+            for c in cands[:20]:
+                if isinstance(c, dict):
+                    items.append({
+                        "datasource_id": c.get("datasource_id"),
+                        "name": c.get("name"),
+                        "database": c.get("database"),
+                        "driver": c.get("driver"),
+                    })
+            return ("当前有多个可查询数据源，调用 datasource.query 时必须显式传 datasource_id。"
+                    "可用数据源（datasource_id/name/database）："
+                    + json.dumps(items, ensure_ascii=False))
+        return ("工具参数校验失败（COMMON-0422）："
+                + json.dumps(details, ensure_ascii=False, default=str)[:300])
     return "数据查询失败，本次分析缺少相关证据，请稍后重试。"
 
 
@@ -1567,6 +1587,13 @@ class PlanExecuteNode:
                     continue
                     break
 
+            if (ctx.state.get("_datasource_id_required")
+                    and not ctx.state.get("_datasource_id_healed")):
+                # 仅多数据源缺 datasource_id 被拒时才发生：在本次 run 内多给 1 步 + 1 次续步判定，
+                # 让模型带上错误里给出的候选 datasource_id 重试；单数据源场景永不触发（默认预算不变）。
+                ctx.state["_datasource_id_healed"] = True
+                limits = {**limits, "max_steps": limits["max_steps"] + 1,
+                          "max_replans": limits["max_replans"] + 1}
             if steps_used >= limits["max_steps"] or _time.monotonic() >= deadline:
                 break
             if plan and steps_used == before:
@@ -1665,8 +1692,13 @@ class PlanExecuteNode:
             # 错误详情（含 allowed/hint）进证据摘要 → 续步判定可见，模型可自纠参数
             detail_txt = json.dumps(exc.details, ensure_ascii=False, default=str)[:160] \
                 if isinstance(exc.details, dict) else str(exc.code)
-            entry["summary"] = (_tool_failure(exc) if exc.code in {"AUTH-1403", "TOOL-1403"}
+            entry["summary"] = (_tool_failure(exc)
+                                if exc.code in {"AUTH-1403", "TOOL-1403", "COMMON-0422"}
                                 else f"失败（{exc.code}）{detail_txt}")
+            if (exc.code == "COMMON-0422" and isinstance(exc.details, dict)
+                    and exc.details.get("field") == "datasource_id"):
+                # 多数据源未显式指定 datasource_id：本 run 可自愈一次（动态补预算，不改默认）。
+                ctx.state["_datasource_id_required"] = True
             ctx.emit("tool.completed", {
                 "tool_name": tool, "status": "FAILED", "error_code": exc.code,
             })

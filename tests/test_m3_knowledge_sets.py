@@ -212,6 +212,26 @@ def test_deprecated_documents_do_not_block_delete(client, sessionmaker_):
     assert deleted.json()["data"]["deleted"] is True
 
 
+def test_failed_documents_do_not_block_delete(client, sessionmaker_):
+    """解析/索引失败且无活动版本的成员不应阻塞删除知识库。"""
+    api = client
+    ks = _mk_set(api)
+    doc_id, version_id = _seed_version(sessionmaker_)
+    added = api.post(f"/api/v1/knowledge/sets/{ks['ks_id']}/members", headers=_hdr(),
+                     json={"document_version_id": version_id})
+    assert added.status_code == 200, added.text
+
+    with sessionmaker_() as db:
+        db.execute(text(
+            "UPDATE document_version SET status = 'FAILED', active_document_id = NULL "
+            "WHERE doc_version_id = :i"), {"i": version_id})
+        db.commit()
+
+    deleted = api.delete(f"/api/v1/knowledge/sets/{ks['ks_id']}", headers=_hdr())
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["data"]["deleted"] is True
+
+
 def test_reference_guards(client, sessionmaker_):
     from backend.core.modules.assistant.models import AssistantConfig
 
