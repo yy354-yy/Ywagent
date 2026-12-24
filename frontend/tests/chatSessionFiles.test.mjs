@@ -95,17 +95,22 @@ test('session 接入文件卡片：SSE 三态、终态收尾、历史 artifacts 
     store.mergeFiles([normalizeChatFile({ artifact_id: 'a6', filename: '季度报告.pdf', size_bytes: 4096, download_url: '/api/v1/agent-artifacts/a6/download' })])
     assert.equal(filesOf().length, 1)
 
-    // 后端真实契约：node.started artifact_generate 先显示生成中占位卡，
-    // files.ready({files:[artifact_view+status:READY]}) 替换为可下载卡片；file.failed 显示失败卡。
+    // 后端真实契约：node.started artifact_generate 只记录阶段，前置 text.delta 到达后才展示进度占位，
+    // files.ready({files:[artifact_view+status:READY]}) 替换为可下载卡片；file.failed 不落失败卡。
     store.reset()
     store.beginRun('r5')
     send(1, 'node.started', { node_id: 'artifact_generate', status: 'RUNNING' }, 'r5')
+    assert.equal(filesOf().length, 0, '文字流到达前不展示占位卡')
+    send(2, 'text.delta', { text: '好的，我将为你生成「巡检报告」，正在准备内容并执行生成，请稍候。\n\n' }, 'r5')
     files = filesOf()
     assert.equal(files.length, 1)
+    assert.equal(files[0].name, '正在准备生成文件…')
     assert.equal(files[0].status, 'generating')
     assert.equal(files[0].generating, true)
     assert.equal(files[0].downloadable, false)
-    send(2, 'files.ready', {
+    assert.ok(store.messages.flatMap(m => m.parts.map(p => p.kind)).indexOf('ai') <
+      store.messages.flatMap(m => m.parts.map(p => p.kind)).indexOf('files'))
+    send(3, 'files.ready', {
       files: [{
         artifact_id: 'pub-1', name: '巡检报告.docx', filename: '巡检报告.docx', extension: '.docx',
         content_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -120,20 +125,22 @@ test('session 接入文件卡片：SSE 三态、终态收尾、历史 artifacts 
     assert.equal(files[0].kind, 'word')
     assert.equal(files[0].downloadable, true)
     assert.equal(files[0].downloadUrl, '/api/v1/agent-artifacts/pub-1/download')
-    send(3, 'node.completed', { node_id: 'artifact_generate', status: 'SUCCEEDED' }, 'r5')
+    send(4, 'node.completed', { node_id: 'artifact_generate', status: 'SUCCEEDED' }, 'r5')
     assert.equal(filesOf().length, 1)
 
     store.reset()
     store.beginRun('r6')
     send(1, 'node.started', { node_id: 'artifact_generate', status: 'RUNNING' }, 'r6')
+    assert.equal(filesOf().length, 0, '前置文字前不显示占位')
+    send(2, 'text.delta', { text: '好的，我将为你生成「巡检报告」，正在准备内容并执行生成，请稍候。\n\n' }, 'r6')
     assert.equal(filesOf()[0].name, '正在准备生成文件…')
-    send(2, 'file.failed', {
+    send(3, 'file.failed', {
       files: [{ file_id: 'artifact-failed-9', name: '文件生成', status: 'FAILED', error: '脚本连续失败' }],
     }, 'r6')
     files = filesOf()
     assert.equal(files.length, 0, '失败降级不出现失败死卡片，生成中占位已清理')
-    send(3, 'node.completed', { node_id: 'artifact_generate', status: 'SUCCEEDED' }, 'r6')
-    send(4, 'run.completed', { final_message_id: 'm4' }, 'r6')
+    send(4, 'node.completed', { node_id: 'artifact_generate', status: 'SUCCEEDED' }, 'r6')
+    send(5, 'run.completed', { final_message_id: 'm4' }, 'r6')
     assert.equal(filesOf().length, 0, 'run.completed 后仍无失败死卡片')
 
     // 历史消息 artifact_view（无 status 字段）按 READY 展示

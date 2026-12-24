@@ -42,16 +42,19 @@ test('Item69：明确文件请求先流式文字后文件卡片，进度文案�
     const send = (id, event, data = {}, runId = 'r1') => store.applySseEvent({ id, event, data, runId })
     store.beginRun('r1')
     send(1, 'node.started', { node_id: 'artifact_generate', status: 'RUNNING' })
+    assert.equal(filesOf(store).length, 0, '前置文字到达前不展示占位卡')
+    assert.equal(partKinds(store).includes('files'), false)
     let files = filesOf(store)
-    assert.equal(files.length, 1)
-    assert.equal(files[0].status, 'generating')
-    assert.equal(files[0].name, '正在准备生成文件…', '占位不是静态“文件生成中”')
 
     // 后端 Item69 契约：ArtifactGenerateNode 写码前先流式输出引导文本，随后才执行生成/发 files.ready。
     const intro = '好的，我将为你生成「巡检报告」，正在准备内容并执行生成，请稍候。\n\n'
     send(2, 'text.delta', { text: intro })
     assert.equal(aiTexts(store).join(''), intro)
-    assert.ok(partKinds(store).indexOf('ai') < partKinds(store).indexOf('files'))
+    files = filesOf(store)
+    assert.equal(files.length, 1, '前置文字到达后才展示生成中进度占位')
+    assert.equal(files[0].status, 'generating')
+    assert.equal(files[0].name, '正在准备生成文件…', '占位不是静态“文件生成中”')
+    assert.ok(partKinds(store).indexOf('ai') < partKinds(store).indexOf('files'), '占位卡不早于文字出现')
 
     send(3, 'tool.completed', { tool_name: 'artifact.python_generate', status: 'FAILED' })
     assert.equal(filesOf(store)[0].name, '生成未完成，正在调整方案…')
@@ -122,11 +125,13 @@ test('Item69：路由误触发/空代码/工具失败优雅降级不出现生成
     const send = (id, event, data = {}, runId = 'r4') => store.applySseEvent({ id, event, data, runId })
     store.beginRun('r4')
     send(1, 'node.started', { node_id: 'artifact_generate', status: 'RUNNING' })
-    assert.equal(filesOf(store)[0].status, 'generating')
+    assert.equal(filesOf(store).length, 0, '前置引导文字前不出现占位卡')
     send(2, 'text.delta', { text: '好的，我将为你生成「巡检报告」，正在准备内容并执行生成，请稍候。\n\n' })
+    assert.equal(filesOf(store).length, 1)
+    assert.equal(filesOf(store)[0].status, 'generating')
+    assert.ok(partKinds(store).indexOf('ai') < partKinds(store).indexOf('files'))
     send(3, 'tool.completed', { tool_name: 'artifact.python_generate', status: 'FAILED' })
     assert.equal(filesOf(store)[0].name, '生成未完成，正在调整方案…')
-    assert.ok(partKinds(store).indexOf('ai') < partKinds(store).indexOf('files'))
     // 最终失败：无 file.failed，Compose 流式降级文字；节点结束清理占位，不出现失败死卡片。
     const fallback = '这次未能生成可下载文件。请稍后重试，或直接告诉我你希望包含的数据项和格式，我可以先在对话中用文字和表格为你整理。'
     send(4, 'text.delta', { text: fallback })
@@ -183,8 +188,10 @@ test('Item69：历史回放顺序为正文在前、卡片在后，且终态清�
     store.sendUser('生成报告')
     store.beginRun('r5')
     send(1, 'node.started', { node_id: 'artifact_generate', status: 'RUNNING' })
+    assert.equal(filesOf(store).length, 0, '取消前无前置文字不显示占位')
+    send(2, 'text.delta', { text: '好的，我将为你生成「巡检报告」，正在准备内容并执行生成，请稍候。\n\n' })
     assert.equal(filesOf(store).length, 1)
-    send(2, 'run.canceled', { reason: 'USER' })
+    send(3, 'run.canceled', { reason: 'USER' })
     assert.equal(filesOf(store).length, 0, '取消后清理生成中占位且不生成失败卡')
     assert.equal(partKinds(store).includes('files'), false)
   })
@@ -202,7 +209,7 @@ test('Item69：组件静态守卫（失败卡隐藏、正文与卡片顺序、�
     assert.ok(card.includes(token), `ChatFileCard.vue 缺少 ${token}`)
   }
   const session = read('../src/stores/session.ts')
-  for (const token of ['正在准备生成文件…', '生成未完成，正在调整方案…', '正在整理生成结果…', 'updateGeneratingPlaceholder', 'clearRunGeneratingFiles', 'ensureAiPart']) {
+  for (const token of ['正在准备生成文件…', '生成未完成，正在调整方案…', '正在整理生成结果…', 'artifactProgress', 'hasRunAiText', 'syncGeneratingPlaceholder', 'updateGeneratingPlaceholder', 'clearRunGeneratingFiles', 'ensureAiPart']) {
     assert.ok(session.includes(token), `session.ts 缺少 ${token}`)
   }
   assert.equal(session.includes('settleRunFiles'), false)
