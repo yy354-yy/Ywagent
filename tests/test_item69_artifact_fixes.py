@@ -503,8 +503,11 @@ def test_item70_two_round_history_injected_and_chart_embedding_prompt(monkeypatc
     assert "本会话上文" in user_prompt
     for rule in ("matplotlib", "PNG", "add_picture", "不能只写文字",
                  "不能声称", "再出一版", "即使上文只有文字/Markdown 表格",
-                 "至少 2-3 张", "不得编造上文未出现的数据点"):
+                 "至少 2-3 张", "不得编造上文未出现的数据点",
+                 "tempfile.gettempdir()", "临时目录", "顶层只保留 docx",
+                 "只有最终交付的图片文件才写工作目录顶层"):
         assert rule in system_prompt
+    assert "图表必须保存为 png 或 pdf 文件" not in system_prompt
     assert "模拟数据分析报告" in ctx.state["artifact_context"]
     assert "add_picture" in ctx.state["artifact_embed_hint"]
     assert "1 次" in ctx.state["artifact_embed_hint"]
@@ -522,6 +525,8 @@ def test_item70_two_round_history_injected_and_chart_embedding_prompt(monkeypatc
     assert "文件内容事实" in compose_system and "add_picture" in compose_system
     assert "artifact_history" in compose_system and "日请求量" in compose_system
     assert "不得说" in compose_system and "再出一版" in compose_system
+    assert "不得列出未交付的单独图表 PNG" in compose_system
+    assert "无需再单独要图片" in compose_system
     assert "已内嵌" in ctx.state["text"]
     assert "侧重文字叙述" not in ctx.state["text"]
 

@@ -24,6 +24,9 @@
    提示要求“把这个报告/这份报告/这些图表/上面的内容”必须沿用上文的主题、数据、分析结论、图表数据/代码，不得编造；
    上文含图表或要求把报告/图表转文件时必须用 matplotlib 渲染 PNG（中文字体回退）并用 python-docx `add_picture` 内嵌到 Word
    （pptx 用 `add_picture`、xlsx 用 `openpyxl.drawing.image.Image`），不能只写文字/数据罗列，不能声称图表在对话里或建议再出一版；
+   即使上文只有文字/Markdown 表格且含多个指标，也必须从表格/正文数值提取数据自行绘制 2-3 张图并内嵌 docx；
+   仅用于内嵌的中间图表 PNG 保存到临时目录 `tempfile.gettempdir()`（collector 忽略），不写工作目录顶层；
+   只有用户明确要求单独图片/同时导出 PNG 时才把图片作为顶层交付物；只要求 Word 时顶层仅保留 docx，最终回答不列单独 PNG 下载；
    无上文时明确不编造，按通用结构生成并说明缺少上文数据/提示补充；
 4. 代码经 `ToolExecutor` 调用 `artifact.python_generate`，由 `ArtifactContract` → `AgentArtifactService` 执行、收集产物、写 MinIO/DB；
 5. 失败（非 0 退出/超时/无白名单产物/收集校验失败）将 `exit_code`、`timed_out`、`error`、`stderr` 尾部回传写码模型要求修正代码重试；
@@ -32,6 +35,7 @@
 6. 成功后 `files.ready` 事件（每个文件 `status=READY`）在引导 `text.delta` 之后发出，`ctx.state["artifacts"]`、最终消息正文（引导文字+模型说明+固定 Markdown 下载链接，文字先于卡片）与顶层 `artifacts`；
    Item70：成功代码若检测到 `add_picture/add_image`/`savefig`，将事实提示与该次生成依据的上文摘要注入 `ComposeNode`，
    最终回答必须如实说明文件包含的图表/数据并明确已内嵌图表，不得出现“Word 文档侧重文字叙述/数据罗列/如需内嵌静态图片版图表可以再出一版”等偷懒话术；
+   用户只要求 Word/PPT/Excel 时，不得列出未交付的单独图表 PNG 下载链接或在“无需再单独要图片”后逐张列 PNG；
    最终失败**不发 `file.failed`/失败卡片**；`ComposeNode` 优先用模型输出可用文字回答（模型不可用时输出安全中文降级说明），
    `artifact_result={ok:false,rounds,error}` 仅用于诊断，不向用户展示“文件生成失败”死文案/内部错误；
    模型文字也不可用时确定性兜底输出包含“需求要点/文字版说明/下一步”的可用文字整理（不输出“无法生成/生成失败”死文案）；

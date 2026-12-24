@@ -507,7 +507,10 @@ class ComposeNode:
                     "上述图表/图片与对应数据，不得说“Word 文档侧重文字叙述/仅文字/"
                     "数据罗列”，不得建议“如需内嵌静态图片版图表可以再出一版”或把图表说成"
                     "只在对话里；如不确定图表数量，可依据上文报告概括主要图表名称与数据项，"
-                    "不要否认文件内已有的图表，也不要编造未生成的图表。")
+                    "不要否认文件内已有的图表，也不要编造未生成的图表。"
+                    "若用户只要求 Word/PPT/Excel 等文件，最终回答不得列出未交付的单独图表 PNG "
+                    "下载链接，不得在说“无需再单独要图片”后逐张列出 PNG 文件名/下载链接；"
+                    "只说明文件内嵌了哪些图表和数据即可。")
             artifact_history = str(ctx.state.get("artifact_context") or "")
             if artifact_history:
                 system_parts.append(
@@ -1054,8 +1057,8 @@ class ArtifactGenerateNode:
         system = [
             "你是智能运维助手的文件生成代码编写模块。只输出一个完整闭合的 ```python 代码块，"
             "不要输出解释、思考过程或其它文字。",
-            "运行环境：独立受控 Python 沙箱子进程，当前工作目录就是唯一输出目录，"
-            "Windows/Linux 同一份代码需兼容；脚本默认超时 120 秒（最大 300 秒）。",
+            "运行环境：独立受控 Python 沙箱子进程，当前工作目录是最终交付物输出目录，"
+            "临时目录用于中间文件；Windows/Linux 同一份代码需兼容；脚本默认超时 120 秒（最大 300 秒）。",
             "代码必须精简、完整、可直接运行：避免大段重复样式和超长内联数据，能用循环/函数复用；"
             "必须完整闭合 ```python 围栏，并在代码末尾调用生成入口函数真正写出最终文件"
             "（不要只定义函数不调用）；如果内容较多，优先保证代码完整和末尾调用，再精简细节。",
@@ -1064,7 +1067,9 @@ class ArtifactGenerateNode:
             "Markdown 表格、代码块/关键数据结构、图表标题/坐标轴/系列数据），不得遗漏、不得另编数据。",
             "内嵌图表：上文含任何图表/图表数据/图表代码，或用户要求把报告/图表转成文件时，"
             "必须用 matplotlib 将每张图渲染为 PNG（使用 AGENT_CJK_FONT 中文字体回退，"
-            "确保中文标题与坐标轴正常），并在 docx 用 python-docx 的 add_picture 内嵌到 Word"
+            "确保中文标题与坐标轴正常），把仅用于内嵌的中间图表 PNG 保存到临时目录 "
+            "tempfile.gettempdir()（即沙箱 .tmp/TMP，collector 会忽略），不要写到当前工作目录顶层；"
+            "再在 docx 用 python-docx 的 add_picture 内嵌到 Word"
             "（pptx 用 add_picture，xlsx 用 openpyxl.drawing.image.Image）；"
             "至少把上文出现的图表全部内嵌，不能只写文字或数据罗列，"
             "不能声称“图表在对话里”，不能建议“再出一版内嵌图片”。",
@@ -1078,16 +1083,24 @@ class ArtifactGenerateNode:
             "“这个报告/这些图表”但上文缺失，生成通用结构并在文档内明确说明未包含上文数据，"
             "或提示用户补充，不要凭空编造具体业务数值。",
             "安全与产物规则（必须遵守）：",
-            "- 只能把最终文件直接写到当前工作目录（即 AGENT_OUTPUT_DIR）顶层的相对路径"
-            "（不要创建子目录）；禁止绝对路径、.. 穿越、写系统目录、符号链接、访问网络、读取密钥、"
-            "执行 shell 或启动子进程。",
+            "- 最终交付文件直接写到当前工作目录（即 AGENT_OUTPUT_DIR）顶层的相对路径"
+            "（不要创建子目录）；中间文件（如图表 PNG、临时缓存）只写到临时目录 "
+            "tempfile.gettempdir()；禁止其它绝对路径交付、.. 穿越、写系统目录、符号链接、"
+            "访问网络、读取密钥、执行 shell 或启动子进程。",
+            "- 最终交付物范围：只有用户明确要求的最终文件才写到当前工作目录顶层；"
+            "中间图表 PNG、临时 JSON/CSV 等不得写到顶层作为交付物。"
+            "只有用户明确要求“单独给我图片/同时导出 PNG/JPG”时，才把最终图片文件写到工作目录顶层；"
+            "对“把这个报告给我生成word”这类明确只要 Word 的请求，当前工作目录顶层只保留 docx，"
+            "不要把中间图表 PNG 写到顶层，也不要额外生成未被要求的 PNG/PDF 文件。",
             "- 输出目录可用 os.environ.get('AGENT_OUTPUT_DIR')；输入数据在 "
             "os.environ.get('AGENT_INPUT_DIR')/data.json（本轮为空对象 {}）；"
             "中文字体文件路径可用 os.environ.get('AGENT_CJK_FONT')（存在时）。",
             "- 可用依赖：Python 标准库、python-docx、python-pptx、openpyxl、pandas、"
             "matplotlib、pillow；PDF 可用 matplotlib.backends.backend_pdf.PdfPages 生成"
             "多页图表报告；不要依赖未安装的第三方库，不要 pip install。",
-            "- 图表必须保存为 png 或 pdf 文件；matplotlib 中文需设置字体回退："
+            "- 图表保存：用于内嵌到 Word/PPT/Excel 的图表 PNG 必须保存到临时目录"
+            "（tempfile.gettempdir()，不要写工作目录顶层）后再 add_picture/add_image 内嵌；"
+            "只有最终交付的图片文件才写工作目录顶层；matplotlib 中文需设置字体回退："
             "['Microsoft YaHei', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'SimHei', "
             "'DejaVu Sans']，并设置 axes.unicode_minus=False。",
             "- 产物扩展名仅限 docx/pptx/xlsx/csv/pdf/png/jpg/jpeg/md/txt；单文件 ≤20MB、"
